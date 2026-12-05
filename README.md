@@ -11,7 +11,9 @@ Laika brings culling, non-destructive editing, and export into one desktop works
 
 ## Download
 
-Find [desktop preview builds on GitHub](https://github.com/s4njee/laika/releases). Choose a macOS, Linux, or Windows archive and extract it before running the app. Laika is developed first on macOS. Apple Photos integration and the Core Image RAW decoder are macOS-only. See the [release notes](docs/release-notes.md) for the platform downloads and signing status.
+**[Download Laika 0.2.0 Preview 1](https://github.com/s4njee/laika/releases/tag/v0.2.0-preview.1)**
+
+Choose a macOS (Apple Silicon or Intel), Linux, or Windows archive and extract it before running the app. Laika is developed first on macOS. Apple Photos integration and the Core Image RAW decoder are macOS-only. See the [release notes](docs/release-notes.md) for the download formats and signing status, or browse [all releases](https://github.com/s4njee/laika/releases).
 
 ## Screenshots
 

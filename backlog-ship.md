@@ -124,6 +124,12 @@ open. Milestone 3's performance items can run alongside 4 and 5.
 
 ## Milestone 1 — Anyone can build it
 
+The current source is on [`laika-v2`](https://github.com/s4njee/laika), with the previous `main`
+and its releases still available. The desktop build now includes its mkit snapshot, and the
+tag-triggered [Desktop binaries workflow](.github/workflows/release.yml) packages macOS, Linux,
+and Windows previews. These builds do not replace the notarized 1.0 release work. The site's
+HoloCSS dependency still needs an independent checkout.
+
 ### [ ] S01 — Put the tree under version control, with a tagged baseline
 
 - **Problem:** This checkout is not a git repository. `backlog.md` records dates for every item,
