@@ -1,4 +1,4 @@
-Laika desktop developer builds for macOS, Linux, and Windows.
+Laika desktop builds for macOS, Linux, and Windows.
 
 | Platform | Download |
 | --- | --- |
@@ -9,6 +9,6 @@ Laika desktop developer builds for macOS, Linux, and Windows.
 
 Extract the archive before running it. On macOS, open `Laika.app`. On Linux, run `./laika` from the extracted `Laika` directory. On Windows, run `Laika.exe` from the extracted folder. Keep the bundled `lensfun` data alongside the Linux and Windows executables.
 
-These are preview binaries, with no Windows signature or macOS Developer ID notarization. Linux builds target Ubuntu 24.04–class systems with a Vulkan-capable graphics stack. The Windows and Linux builds do not include the macOS Core Image RAW decoder, Apple Photos integration, or Apple-only metadata support.
+The Windows binary is unsigned and the macOS app is not Developer ID notarized. Linux builds target Ubuntu 24.04–class systems with a Vulkan-capable graphics stack. The Windows and Linux builds do not include the macOS Core Image RAW decoder, Apple Photos integration, or Apple-only metadata support.
 
 `SHA256SUMS.txt` covers all downloadable archives.

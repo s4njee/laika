@@ -2,8 +2,8 @@
 
 **A local-first photo library and RAW editor for macOS.**
 
-[![Development version 0.2.0](https://img.shields.io/badge/version-0.2.0-7357b5?style=flat-square)](Cargo.toml)
-[![macOS, Linux, and Windows preview builds](https://img.shields.io/badge/desktop-macOS%20%7C%20Linux%20%7C%20Windows-333b46?style=flat-square)](#download)
+[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-7357b5?style=flat-square)](Cargo.toml)
+[![macOS, Linux, and Windows downloads](https://img.shields.io/badge/desktop-macOS%20%7C%20Linux%20%7C%20Windows-333b46?style=flat-square)](#download)
 [![Rust 1.92 or newer](https://img.shields.io/badge/Rust-1.92%2B-a83f24?style=flat-square&logo=rust)](Cargo.toml)
 [![Project status: in development](https://img.shields.io/badge/status-in_development-976b16?style=flat-square)](backlog-ship.md)
 
@@ -11,7 +11,7 @@ Laika brings culling, non-destructive editing, and export into one desktop works
 
 ## Download
 
-**[Download Laika 0.2.0 Preview 1](https://github.com/s4njee/laika/releases/tag/v0.2.0-preview.1)**
+**[Download Laika 0.2.0](https://github.com/s4njee/laika/releases/tag/v0.2.0)**
 
 Choose a macOS (Apple Silicon or Intel), Linux, or Windows archive and extract it before running the app. Laika is developed first on macOS. Apple Photos integration and the Core Image RAW decoder are macOS-only. See the [release notes](docs/release-notes.md) for the download formats and signing status, or browse [all releases](https://github.com/s4njee/laika/releases).
 
