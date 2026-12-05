@@ -1,0 +1,63 @@
+[package]
+name = "laika-web"
+version = "0.1.0"
+edition = "2024"
+description = "Laika's Develop module in the browser: the proof of concept (see plan.md)."
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace: the Mac app's build does not see this crate.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mkit = { path = "../vendor/mkit/crates/mkit", version = "0.1.0", default-features = false, features = [
+    "button",
+    "precision-slider",
+    "segmented-control",
+    "switch",
+    "tooltip",
+] }
+gpui_pre = { package = "gpui-pre", version = "=0.3.5" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.5" }
+# Must match the `wasm-bindgen` CLI that scripts/build.sh runs.
+wasm-bindgen = "=0.2.126"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "DataTransfer",
+    "Document",
+    "DragEvent",
+    "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "HtmlElement",
+    "HtmlInputElement",
+    "Node",
+    "Performance",
+    "Window",
+] }
+futures = "0.3"
+log = "0.4"
+
+# What src/imaging/ needs (the Mac app's Cargo.toml has the same lines).
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+serde_json = "1"
+bytemuck = "1"
+moxcms = "0.8"
+# EXIF from a file's bytes, where ImageIO isn't there to ask (imaging/exif.rs).
+kamadak-exif = "0.6"
+# Camera RAW files from their bytes (imaging/camera_raw.rs).
+rawler = { version = "0.8", default-features = false }
+# The develop passes on WebGPU. This build has no threads, so wgpu's handles may be kept in the
+# statics src/imaging/gpu.rs keeps them in ("fragile": it stops holding with shared memory).
+wgpu = { version = "29", default-features = false, features = ["std", "wgsl", "webgpu", "fragile-send-sync-non-atomic-wasm"] }
+
+[profile.release]
+opt-level = 3
+debug = false

@@ -1,6 +1,18 @@
-# Build output
-/target/
-spikes/**/target/
-# macOS
 .DS_Store
-dist/
+.claude/
+.wrangler/
+.env
+.env.*
+
+target/
+node_modules/
+/site/dist/
+/webasm/dist/
+/webasm/.tools/
+/release-assets/
+
+*.app/
+*.dmg
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

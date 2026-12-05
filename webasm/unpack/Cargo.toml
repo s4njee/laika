@@ -1,0 +1,22 @@
+[package]
+name = "laika-unpack"
+version = "0.1.0"
+edition = "2024"
+description = "Unpacks the page's module: a brotli decoder small enough to fetch first."
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+brotli-decompressor = "5"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

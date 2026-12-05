@@ -1,0 +1,928 @@
+<!doctype html>
+<html lang="en" data-hcss-theme="shadcn-dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Laika — A home for your photographs</title>
+    <meta
+      name="description"
+      content="A native photo library and RAW development app for macOS. Find your selects, develop your look, and keep your originals yours."
+    />
+    <meta name="theme-color" content="#0a0a0f" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <link rel="stylesheet" href="/src/style.css" />
+    <!-- Entry motion starts from a closed state; show everything if scripts are off or fail. -->
+    <noscript>
+      <style>
+        [data-reveal][data-hcss-state='closed'] {
+          opacity: 1 !important;
+          visibility: visible !important;
+          transform: none !important;
+          rotate: none !important;
+          translate: none !important;
+          pointer-events: auto !important;
+        }
+      </style>
+    </noscript>
+    <script>
+      setTimeout(function () {
+        if (window.laikaReady) return;
+        document.querySelectorAll('[data-reveal]').forEach(function (el) {
+          el.dataset.hcssState = 'open';
+        });
+      }, 3000);
+    </script>
+    <script type="module" src="/src/main.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+
+    <header class="hcss-topbar site-header">
+      <a class="hcss-brand" href="#" aria-label="Laika home">
+        <img src="/logo.svg" alt="" width="26" height="26" />Laika
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#workspace">The workspace</a>
+        <a href="#detail">In detail</a>
+        <a href="#features">Features</a>
+        <a href="#questions">Good to know</a>
+        <a class="nav-start" href="#get-started">Get started</a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="hero wrap" aria-labelledby="hero-title">
+        <div class="hero-copy hcss-stagger" data-reveal-group>
+          <p
+            class="hcss-eyebrow hcss-transition hcss-fade hcss-slide-up"
+            data-reveal
+            data-hcss-state="closed"
+          >
+            <span class="aperture" aria-hidden="true"></span>A NATIVE DARKROOM
+            FOR macOS
+          </p>
+          <h1
+            id="hero-title"
+            class="hcss-transition hcss-fade hcss-slide-up"
+            data-reveal
+            data-hcss-state="closed"
+          >
+            <span class="gradient-name">Laika</span>
+            A home for your photographs.
+          </h1>
+          <p
+            class="hero-description hcss-transition hcss-fade hcss-slide-up"
+            data-reveal
+            data-hcss-state="closed"
+          >
+            From the first import to the final frame. Organize, select and
+            develop your photos in a focused workspace that keeps your
+            originals yours.
+          </p>
+          <div
+            class="hcss-cluster hcss-transition hcss-fade hcss-slide-up"
+            data-reveal
+            data-hcss-state="closed"
+          >
+            <a class="hcss-button" data-size="lg" href="#workspace"
+              >Explore the workspace</a
+            >
+            <a
+              class="hcss-button"
+              data-variant="outline"
+              data-size="lg"
+              href="#get-started"
+              >Run it from source</a
+            >
+          </div>
+          <p
+            class="hero-note hcss-transition hcss-fade hcss-slide-up"
+            data-reveal
+            data-hcss-state="closed"
+          >
+            Built with Rust, mkit &amp; GPUI <span aria-hidden="true">/</span>
+            Made for the Mac
+          </p>
+        </div>
+
+        <figure class="hero-art">
+          <div class="hero-stage hcss-3d-stage" data-reveal-group>
+            <div
+              class="hero-fold hcss-3d-stage hcss-transition hcss-fade hcss-fold"
+              data-reveal
+              data-hcss-state="closed"
+            >
+              <div class="hero-tilt hcss-tilt" id="hero-tilt">
+                <img
+                  class="capture"
+                  src="./src/assets/screenshots/develop-1440.webp"
+                  srcset="
+                    ./src/assets/screenshots/develop-1440.webp 1440w,
+                    ./src/assets/screenshots/develop-2880.webp 2880w
+                  "
+                  sizes="(min-width: 1232px) 1152px, calc(100vw - 40px)"
+                  alt="Laika's Develop workspace showing a glass office building in Brussels, with presets, ten history steps, a live histogram and the tone sliders"
+                  width="2880"
+                  height="1866"
+                  fetchpriority="high"
+                />
+                <img
+                  class="hero-float hero-float-histogram hcss-depth-layer"
+                  src="./src/assets/details/hero-histogram.webp"
+                  alt=""
+                  width="551"
+                  height="319"
+                />
+                <img
+                  class="hero-float hero-float-history hcss-depth-layer"
+                  src="./src/assets/details/hero-history.webp"
+                  alt=""
+                  width="472"
+                  height="400"
+                />
+              </div>
+            </div>
+          </div>
+          <figcaption>
+            Develop, on <code>_DSC0034.NEF</code>: ISO 100, 22 mm, ƒ/6.3,
+            1/160 s. Captured from the running app, not redrawn.
+          </figcaption>
+        </figure>
+      </section>
+
+      <div class="principles wrap" aria-label="Product principles">
+        <span><b>Native</b> macOS experience</span>
+        <span><b>RAW</b> to the final export</span>
+        <span><b>Local</b> catalogs &amp; originals</span>
+        <span><b>XMP</b> that travels with you</span>
+      </div>
+
+      <section
+        class="workspace band"
+        id="workspace"
+        aria-labelledby="workspace-title"
+      >
+        <div class="wrap">
+          <div class="section-heading">
+            <div>
+              <p class="hcss-eyebrow">IN YOUR ELEMENT</p>
+              <h2 id="workspace-title">
+                Less between you and the photograph.
+              </h2>
+            </div>
+            <p>
+              Seven views of one afternoon in Brussels, captured directly from
+              the Mac app.
+            </p>
+          </div>
+
+          <div class="hcss-tabs shots" id="shots">
+            <div class="shots-bar">
+              <div
+                role="tablist"
+                class="hcss-tab-list"
+                aria-label="Laika views"
+              >
+                <button
+                  id="tab-library"
+                  class="hcss-button"
+                  data-variant="ghost"
+                  type="button"
+                  role="tab"
+                  aria-selected="true"
+                  aria-controls="shot-library"
+                >
+                  Library
+                </button>
+                <button
+                  id="tab-loupe"
+                  class="hcss-button"
+                  data-variant="ghost"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="shot-loupe"
+                >
+                  Loupe
+                </button>
+                <button
+                  id="tab-compare"
+                  class="hcss-button"
+                  data-variant="ghost"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="shot-compare"
+                >
+                  Compare
+                </button>
+                <button
+                  id="tab-survey"
+                  class="hcss-button"
+                  data-variant="ghost"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="shot-survey"
+                >
+                  Survey
+                </button>
+                <button
+                  id="tab-develop"
+                  class="hcss-button"
+                  data-variant="ghost"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="shot-develop"
+                >
+                  Develop
+                </button>
+                <button
+                  id="tab-develop-bw"
+                  class="hcss-button"
+                  data-variant="ghost"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="shot-develop-bw"
+                >
+                  Black &amp; white
+                </button>
+                <button
+                  id="tab-gallery"
+                  class="hcss-button"
+                  data-variant="ghost"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  aria-controls="shot-gallery"
+                >
+                  Gallery
+                </button>
+              </div>
+              <a
+                class="hcss-link shots-full"
+                id="shot-full"
+                href="#workspace"
+                target="_blank"
+                rel="noopener"
+                >Open full size</a
+              >
+            </div>
+
+            <div class="shot-stack hcss-3d-stage">
+              <figure
+                class="hcss-tab-panel hcss-transition hcss-fade hcss-depth"
+                role="tabpanel"
+                id="shot-library"
+                data-shot="library"
+                aria-labelledby="tab-library"
+                tabindex="0"
+              >
+                <img
+                  class="capture"
+                  src="./src/assets/screenshots/library-1440.webp"
+                  srcset="
+                    ./src/assets/screenshots/library-1440.webp 1440w,
+                    ./src/assets/screenshots/library-2880.webp 2880w
+                  "
+                  sizes="(min-width: 1232px) 1152px, calc(100vw - 40px)"
+                  alt="Library grid of the Brussels collection filtered to three stars and up: thirty thumbnails of townhouses and glass office buildings with star ratings and pick flags, beside the histogram, quick develop, keywording and metadata panels"
+                  width="2880"
+                  height="1866"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <figcaption>
+                  <b>Library.</b> The Brussels collection filtered to three
+                  stars and up: 30 of 73 frames, each cell carrying its rating
+                  and pick flag.
+                </figcaption>
+              </figure>
+
+              <figure
+                class="hcss-tab-panel hcss-transition hcss-fade hcss-depth"
+                role="tabpanel"
+                id="shot-loupe"
+                data-shot="loupe"
+                aria-labelledby="tab-loupe"
+                tabindex="0"
+                hidden
+                inert
+              >
+                <img
+                  class="capture"
+                  src="./src/assets/screenshots/loupe-1440.webp"
+                  srcset="
+                    ./src/assets/screenshots/loupe-1440.webp 1440w,
+                    ./src/assets/screenshots/loupe-2880.webp 2880w
+                  "
+                  sizes="(min-width: 1232px) 1152px, calc(100vw - 40px)"
+                  alt="Loupe view of one photograph, a steel and glass canopy in front of office towers, with thirteen keywords and the camera metadata in the right panel"
+                  width="2880"
+                  height="1866"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <figcaption>
+                  <b>Loupe.</b> One frame large, with its keywords, exposure
+                  and histogram alongside. Z, space or a click zooms in, and a
+                  drag pans.
+                </figcaption>
+              </figure>
+
+              <figure
+                class="hcss-tab-panel hcss-transition hcss-fade hcss-depth"
+                role="tabpanel"
+                id="shot-compare"
+                data-shot="compare"
+                aria-labelledby="tab-compare"
+                tabindex="0"
+                hidden
+                inert
+              >
+                <img
+                  class="capture"
+                  src="./src/assets/screenshots/compare-1440.webp"
+                  srcset="
+                    ./src/assets/screenshots/compare-1440.webp 1440w,
+                    ./src/assets/screenshots/compare-2880.webp 2880w
+                  "
+                  sizes="(min-width: 1232px) 1152px, calc(100vw - 40px)"
+                  alt="Compare view with two nearly identical frames of the same glass building side by side, labelled Select and Candidate"
+                  width="2880"
+                  height="1866"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <figcaption>
+                  <b>Compare.</b> A select and a candidate, two frames taken
+                  seconds apart, sharing one zoom and pan. ↑ promotes the
+                  candidate, ↓ swaps the two.
+                </figcaption>
+              </figure>
+
+              <figure
+                class="hcss-tab-panel hcss-transition hcss-fade hcss-depth"
+                role="tabpanel"
+                id="shot-survey"
+                data-shot="survey"
+                aria-labelledby="tab-survey"
+                tabindex="0"
+                hidden
+                inert
+              >
+                <img
+                  class="capture"
+                  src="./src/assets/screenshots/survey-1440.webp"
+                  srcset="
+                    ./src/assets/screenshots/survey-1440.webp 1440w,
+                    ./src/assets/screenshots/survey-2880.webp 2880w
+                  "
+                  sizes="(min-width: 1232px) 1152px, calc(100vw - 40px)"
+                  alt="Survey view with four selected photographs of the same street corner tiled two by two"
+                  width="2880"
+                  height="1866"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <figcaption>
+                  <b>Survey.</b> Four frames of the same corner, tiled. ← and →
+                  move among them and / drops the weakest.
+                </figcaption>
+              </figure>
+
+              <figure
+                class="hcss-tab-panel hcss-transition hcss-fade hcss-depth"
+                role="tabpanel"
+                id="shot-develop"
+                data-shot="develop"
+                aria-labelledby="tab-develop"
+                tabindex="0"
+                hidden
+                inert
+              >
+                <img
+                  class="capture"
+                  src="./src/assets/screenshots/develop-1440.webp"
+                  srcset="
+                    ./src/assets/screenshots/develop-1440.webp 1440w,
+                    ./src/assets/screenshots/develop-2880.webp 2880w
+                  "
+                  sizes="(min-width: 1232px) 1152px, calc(100vw - 40px)"
+                  alt="Develop workspace with a color photograph of a glass office building, the Navigator, presets and history on the left and the histogram and Basic panel on the right"
+                  width="2880"
+                  height="1866"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <figcaption>
+                  <b>Develop.</b> Ten history steps on one NEF: highlights
+                  pulled back for an overcast sky, shadows opened, a cool tint
+                  graded into the shadows.
+                </figcaption>
+              </figure>
+
+              <figure
+                class="hcss-tab-panel hcss-transition hcss-fade hcss-depth"
+                role="tabpanel"
+                id="shot-develop-bw"
+                data-shot="develop-bw"
+                aria-labelledby="tab-develop-bw"
+                tabindex="0"
+                hidden
+                inert
+              >
+                <img
+                  class="capture"
+                  src="./src/assets/screenshots/develop-bw-1440.webp"
+                  srcset="
+                    ./src/assets/screenshots/develop-bw-1440.webp 1440w,
+                    ./src/assets/screenshots/develop-bw-2880.webp 2880w
+                  "
+                  sizes="(min-width: 1232px) 1152px, calc(100vw - 40px)"
+                  alt="Develop workspace with a black and white photograph of a dark stone building, the treatment set to Black and white"
+                  width="2880"
+                  height="1866"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <figcaption>
+                  <b>Black &amp; white.</b> The same panel with the treatment
+                  switched. Contrast and clarity do the work, and the color
+                  mixer becomes a B&amp;W mix.
+                </figcaption>
+              </figure>
+
+              <figure
+                class="hcss-tab-panel hcss-transition hcss-fade hcss-depth"
+                role="tabpanel"
+                id="shot-gallery"
+                data-shot="gallery"
+                aria-labelledby="tab-gallery"
+                tabindex="0"
+                hidden
+                inert
+              >
+                <img
+                  class="capture"
+                  src="./src/assets/screenshots/gallery-1440.webp"
+                  srcset="
+                    ./src/assets/screenshots/gallery-1440.webp 1440w,
+                    ./src/assets/screenshots/gallery-2880.webp 2880w
+                  "
+                  sizes="(min-width: 1232px) 1152px, calc(100vw - 40px)"
+                  alt="Gallery view: photographs of Brussels streets and buildings edge to edge in rows, with no panels or toolbars"
+                  width="2880"
+                  height="1866"
+                  loading="lazy"
+                  decoding="async"
+                />
+                <figcaption>
+                  <b>Gallery.</b> No chrome at all: justified rows that keep
+                  each photo's shape, 2 px gutters, Esc to leave.
+                </figcaption>
+              </figure>
+            </div>
+            <p class="capture-note">
+              Captured from the macOS app before the Laika rename. Photographs: Brussels,
+              21 July 2010.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="detail wrap section" id="detail" aria-labelledby="detail-title">
+        <div class="section-heading">
+          <div>
+            <p class="hcss-eyebrow">IN DETAIL</p>
+            <h2 id="detail-title">Close enough to read the numbers.</h2>
+          </div>
+          <p>
+            Three places the app earns its keep, cropped from the same
+            captures at full size.
+          </p>
+        </div>
+
+        <article class="detail-row">
+          <div class="detail-copy">
+            <h3>Make your selects without leaving the keyboard.</h3>
+            <p>
+              Pick, reject and rate as fast as you can look. With Caps Lock on,
+              every rating, flag or label moves to the next frame. The filter
+              bar then narrows the shoot to what you kept.
+            </p>
+            <ul class="keys" aria-label="Culling shortcuts">
+              <li><kbd class="hcss-key-hint">P</kbd> Pick</li>
+              <li><kbd class="hcss-key-hint">X</kbd> Reject</li>
+              <li><kbd class="hcss-key-hint">U</kbd> Unflag</li>
+              <li>
+                <span role="img" aria-label="0 to 5"
+                  ><kbd class="hcss-key-hint" aria-hidden="true">0</kbd>–<kbd
+                    class="hcss-key-hint"
+                    aria-hidden="true"
+                    >5</kbd
+                  ></span
+                >
+                Rating
+              </li>
+              <li>
+                <span role="img" aria-label="6 to 9"
+                  ><kbd class="hcss-key-hint" aria-hidden="true">6</kbd>–<kbd
+                    class="hcss-key-hint"
+                    aria-hidden="true"
+                    >9</kbd
+                  ></span
+                >
+                Color label
+              </li>
+            </ul>
+          </div>
+          <figure class="detail-art hcss-scroll-tilt">
+            <img
+              class="capture"
+              src="./src/assets/details/library-grid.webp"
+              alt="Close view of the Library grid: the filter bar set to 3 stars and up, and rows of thumbnails with file names, star ratings and pick flags"
+              width="1855"
+              height="883"
+              loading="lazy"
+              decoding="async"
+            />
+          </figure>
+        </article>
+
+        <article class="detail-row detail-row-flip">
+          <div class="detail-copy">
+            <h3>Every step stays, and every step is reversible.</h3>
+            <p>
+              Edits run as a per-pixel pipeline off the main thread, so a
+              slider drag stays live. Each one lands in a history that is kept
+              in the catalog with no limit. Hover a step to see it in the
+              Navigator; click to go back to it.
+            </p>
+            <p class="detail-facts">
+              Tone curve · Color mixer · Color grading · Detail · Crop ·
+              Presets · Snapshots
+            </p>
+          </div>
+          <figure class="detail-art detail-art-pair hcss-scroll-tilt">
+            <img
+              class="capture"
+              src="./src/assets/details/develop-history.webp"
+              alt="The Develop left panel: preset groups, snapshots and a history list of ten steps ending in Highlights color"
+              width="472"
+              height="1051"
+              loading="lazy"
+              decoding="async"
+            />
+            <img
+              class="capture"
+              src="./src/assets/details/develop-panel.webp"
+              alt="The Develop right panel: RGB histogram with exposure readout, treatment, white balance at 5100 K, and the tone sliders"
+              width="551"
+              height="1051"
+              loading="lazy"
+              decoding="async"
+            />
+          </figure>
+        </article>
+
+        <article class="detail-row">
+          <div class="detail-copy">
+            <h3>Metadata that leaves with the file.</h3>
+            <p>
+              Ratings, keywords, captions and develop settings are written the
+              way Lightroom writes them: a sidecar next to a RAW file, embedded
+              in a JPEG, TIFF or DNG without re-encoding its pixels. Lightroom
+              Classic, Bridge and Camera Raw read the changes, and Laika
+              reads theirs.
+            </p>
+            <p class="detail-facts">
+              <code>crs:Exposure2012</code> · <code>xmp:Rating</code> ·
+              <code>dc:subject</code> · <code>xmp:Label</code>
+            </p>
+          </div>
+          <figure class="detail-art detail-art-narrow hcss-scroll-tilt">
+            <img
+              class="capture"
+              src="./src/assets/details/metadata.webp"
+              alt="The Library right panel for _DSC0038.NEF: thirteen keyword chips, title and caption fields, color labels, capture time, dimensions, exposure, ISO and lens"
+              width="551"
+              height="873"
+              loading="lazy"
+              decoding="async"
+            />
+          </figure>
+        </article>
+      </section>
+
+      <section class="frames band" id="frames" aria-labelledby="frames-title">
+        <div class="wrap section-heading">
+          <div>
+            <p class="hcss-eyebrow">THE SAMPLE SHOOT</p>
+            <h2 id="frames-title">One afternoon, 73 frames.</h2>
+          </div>
+          <p>
+            Brussels, 21 July 2010. Nikon NEF files at 3872 × 2592, read in
+            place from an Apple Photos library that Laika never writes
+            to.
+          </p>
+        </div>
+        <div
+          class="hcss-cover-flow frames-flow"
+          id="frames-flow"
+          tabindex="0"
+          role="group"
+          aria-label="Ten frames from the Brussels collection. Scroll sideways to browse."
+        >
+          <figure>
+            <img src="./src/assets/strip/dsc0005.webp" alt="A cream stone corner townhouse beside a modern grey block" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0005.NEF</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0007.webp" alt="Belgian and European flags on the balconies of a stone townhouse" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0007.NEF</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0008.webp" alt="Two ornate grey and white townhouses with bay windows" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0008.NEF</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0017.webp" alt="A curved glass office building behind a tree and a green traffic light" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0017.NEF</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0019.webp" alt="The glass facade of the European Economic and Social Committee building" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0019.NEF</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0021.webp" alt="A large beige apartment building with two construction cranes behind it" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0021.NEF</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0028.webp" alt="A glass wall lettered Comité des Régions with the European Union emblem" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0028.NEF</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0029.webp" alt="A dark stone building with a mansard roof, developed in black and white" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0029.NEF · B&amp;W</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0032.webp" alt="Gabled townhouses with wrought iron balconies" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0032.NEF</figcaption>
+          </figure>
+          <figure>
+            <img src="./src/assets/strip/dsc0034.webp" alt="A glass office building with a steel lattice arching over its entrance, developed with opened shadows" width="572" height="440" loading="lazy" decoding="async" />
+            <figcaption>_DSC0034.NEF · edited</figcaption>
+          </figure>
+        </div>
+        <p class="wrap capture-note">
+          Tiles are cut from the app's Gallery view, so each one is
+          Laika's own rendering of the RAW file.
+        </p>
+      </section>
+
+      <section class="features wrap section" id="features" aria-labelledby="features-title">
+        <div class="section-heading">
+          <div>
+            <p class="hcss-eyebrow">THE WHOLE PHOTOGRAPHIC PROCESS</p>
+            <h2 id="features-title">
+              Everything around the image. Nothing in its way.
+            </h2>
+          </div>
+          <p>
+            A familiar set of tools, brought together. Spend less time managing
+            a library and more time seeing what's in it.
+          </p>
+        </div>
+        <div class="hcss-grid hcss-stagger feature-grid" data-reveal-group>
+          <article class="hcss-card feature hcss-transition hcss-fade hcss-slide-up" data-reveal data-hcss-state="closed">
+            <span class="feature-icon" aria-hidden="true"
+              ><svg viewBox="0 0 24 24">
+                <rect x="3" y="3" width="7" height="7" rx="1" />
+                <rect x="14" y="3" width="7" height="7" rx="1" />
+                <rect x="3" y="14" width="7" height="7" rx="1" />
+                <rect x="14" y="14" width="7" height="7" rx="1" /></svg
+            ></span>
+            <h3>A library that stays yours</h3>
+            <p>
+              Bring in folders, camera cards or an Apple Photos library.
+              Organize with collections, keywords, ratings and flags.
+            </p>
+            <span class="feature-detail">Folders · Collections · Timeline</span>
+          </article>
+          <article class="hcss-card feature hcss-transition hcss-fade hcss-slide-up" data-reveal data-hcss-state="closed">
+            <span class="feature-icon" aria-hidden="true"
+              ><svg viewBox="0 0 24 24">
+                <path d="M5 3v18M12 3v18M19 3v18" />
+                <path class="icon-solid" d="M3 7h4v4H3zM10 14h4v4h-4zM17 5h4v4h-4z" /></svg
+            ></span>
+            <h3>Find the feeling in a RAW</h3>
+            <p>
+              Shape light, white balance and color. Then go further with tone
+              curves, a color mixer, color grading, sharpening and noise
+              reduction.
+            </p>
+            <span class="feature-detail">Live histogram · Non-destructive edits</span>
+          </article>
+          <article class="hcss-card feature hcss-transition hcss-fade hcss-slide-up" data-reveal data-hcss-state="closed">
+            <span class="feature-icon" aria-hidden="true"
+              ><svg viewBox="0 0 24 24">
+                <rect x="2" y="5" width="9" height="14" rx="1" />
+                <rect x="13" y="5" width="9" height="14" rx="1" />
+                <path d="m5 12 2 2 2-4M16 12h3" /></svg
+            ></span>
+            <h3>Make your selects</h3>
+            <p>
+              Compare two frames with a shared zoom, survey a selection, or
+              hide the panels. Pick, reject and rate from the keyboard.
+            </p>
+            <span class="feature-detail">Loupe · Compare · Survey</span>
+          </article>
+          <article class="hcss-card feature hcss-transition hcss-fade hcss-slide-up" data-reveal data-hcss-state="closed">
+            <span class="feature-icon" aria-hidden="true"
+              ><svg viewBox="0 0 24 24">
+                <rect x="3" y="3" width="13" height="13" rx="1" />
+                <path d="M8 19v2h13V8h-2M7 8h5M7 11h3" /></svg
+            ></span>
+            <h3>One photo, more possibilities</h3>
+            <p>
+              Create virtual copies without duplicating an original. Save
+              snapshots, build your own presets, and sync a look across a
+              shoot.
+            </p>
+            <span class="feature-detail">Virtual copies · Snapshots · Sync</span>
+          </article>
+          <article class="hcss-card feature hcss-transition hcss-fade hcss-slide-up" data-reveal data-hcss-state="closed">
+            <span class="feature-icon" aria-hidden="true"
+              ><svg viewBox="0 0 24 24">
+                <path d="M8 3H4v18h4M16 3h4v18h-4m-6-11-3 2 3 2m4-4 3 2-3 2" /></svg
+            ></span>
+            <h3>Your work travels with you</h3>
+            <p>
+              Read and write Lightroom-compatible XMP. Keep ratings, keywords,
+              captions and develop settings with your files.
+            </p>
+            <span class="feature-detail">Lightroom · Bridge · Camera Raw</span>
+          </article>
+          <article class="hcss-card feature hcss-transition hcss-fade hcss-slide-up" data-reveal data-hcss-state="closed">
+            <span class="feature-icon" aria-hidden="true"
+              ><svg viewBox="0 0 24 24">
+                <path d="M12 3v12m-4-4 4 4 4-4M4 15v6h16v-6" /></svg
+            ></span>
+            <h3>Finish for the destination</h3>
+            <p>
+              Export for the web, a print or an archive. Choose size, color
+              space, sharpening, metadata and a watermark in one place.
+            </p>
+            <span class="feature-detail">JPEG · PNG · TIFF · Originals</span>
+          </article>
+        </div>
+      </section>
+
+      <section class="questions wrap section" id="questions" aria-labelledby="questions-title">
+        <div>
+          <p class="hcss-eyebrow">GOOD TO KNOW</p>
+          <h2 id="questions-title">Your photos. Your decisions.</h2>
+          <p class="questions-intro">
+            A few things about how Laika works today.
+          </p>
+        </div>
+        <div class="hcss-accordion faq" id="faq">
+          <section class="hcss-accordion-item">
+            <h3>
+              <button class="hcss-disclosure-trigger" type="button" id="faq-trigger-0" aria-expanded="true" aria-controls="faq-panel-0">
+                Where do my photographs live?
+              </button>
+            </h3>
+            <div id="faq-panel-0" class="hcss-disclosure-panel hcss-collapse" data-hcss-state="open">
+              <div class="hcss-collapse-body">
+                <div class="hcss-disclosure-content">
+                  Where you choose. Laika references your originals and
+                  keeps edits in a local SQLite catalog. During import you can
+                  add files in place, copy them or move them to a destination.
+                  Catalog backups are built in.
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="hcss-accordion-item">
+            <h3>
+              <button class="hcss-disclosure-trigger" type="button" id="faq-trigger-1" aria-expanded="false" aria-controls="faq-panel-1">
+                Can I use my Apple Photos library?
+              </button>
+            </h3>
+            <div id="faq-panel-1" class="hcss-disclosure-panel hcss-collapse" data-hcss-state="closed" hidden inert>
+              <div class="hcss-collapse-body">
+                <div class="hcss-disclosure-content">
+                  Yes, and the Brussels shoot on this page came in that way.
+                  Laika reads the library without writing to it. Albums
+                  become collections and favorites become picks. It starts
+                  from the originals; Apple Photos edits, Live Photo videos
+                  and shared albums are not imported.
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="hcss-accordion-item">
+            <h3>
+              <button class="hcss-disclosure-trigger" type="button" id="faq-trigger-2" aria-expanded="false" aria-controls="faq-panel-2">
+                Does it work with Lightroom?
+              </button>
+            </h3>
+            <div id="faq-panel-2" class="hcss-disclosure-panel hcss-collapse" data-hcss-state="closed" hidden inert>
+              <div class="hcss-collapse-body">
+                <div class="hcss-disclosure-content">
+                  Laika reads and writes Lightroom-compatible XMP for
+                  metadata and for the develop settings it supports, and it
+                  imports and exports XMP presets. Settings it can't apply are
+                  named when a preset comes in. Its rendering follows
+                  Lightroom's closely in places, such as color grading, but it
+                  is not a reproduction of Lightroom's pipeline.
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="hcss-accordion-item">
+            <h3>
+              <button class="hcss-disclosure-trigger" type="button" id="faq-trigger-3" aria-expanded="false" aria-controls="faq-panel-3">
+                Which image formats are supported?
+              </button>
+            </h3>
+            <div id="faq-panel-3" class="hcss-disclosure-panel hcss-collapse" data-hcss-state="closed" hidden inert>
+              <div class="hcss-collapse-body">
+                <div class="hcss-disclosure-content">
+                  RAW decoding uses Apple Core Image, with CR2, NEF, ARW, RAF,
+                  ORF, RW2, PEF and DNG tested. macOS ImageIO handles other
+                  images, including HEIC. Export to JPEG, PNG, TIFF or the
+                  original format.
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="hcss-accordion-item">
+            <h3>
+              <button class="hcss-disclosure-trigger" type="button" id="faq-trigger-4" aria-expanded="false" aria-controls="faq-panel-4">
+                What is available in this version?
+              </button>
+            </h3>
+            <div id="faq-panel-4" class="hcss-disclosure-panel hcss-collapse" data-hcss-state="closed" hidden inert>
+              <div class="hcss-collapse-body">
+                <div class="hcss-disclosure-content">
+                  Library management, culling, RAW development with tone
+                  curves, color mixing, color grading and detail, cropping,
+                  presets, history, virtual copies, XMP and export. Masking,
+                  spot removal and red-eye tools are still planned.
+                  Laika is in active development.
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <section class="get-started wrap section" id="get-started" aria-labelledby="start-title">
+        <div class="start-copy">
+          <p class="hcss-eyebrow">MAKE ROOM FOR YOUR NEXT SHOOT</p>
+          <h2 id="start-title">Meet your new darkroom.</h2>
+          <p>
+            Laika is in active development for macOS. Start from a local
+            source checkout and try the sample shoot, or bring a few
+            photographs of your own.
+          </p>
+          <a class="hcss-link" href="#workspace">Take another look at the workspace</a>
+        </div>
+        <section class="hcss-code-block start-panel" id="run-command" aria-label="Run from source">
+          <div class="hcss-cluster start-panel-heading">
+            <strong>RUN FROM SOURCE</strong>
+            <button class="hcss-button" data-variant="outline" data-size="sm" data-hcss-copy type="button">
+              Copy
+            </button>
+            <span role="status"></span>
+          </div>
+          <pre><code>cargo build &amp;&amp; ./scripts/bundle.sh &amp;&amp; open target/debug/Laika.app</code></pre>
+          <p class="requirements">
+            Requires Rust 1.92+, the Xcode command line tools and the
+            <a class="hcss-link" href="/mkit/">mkit</a> checkout at
+            <code>../mk7s/mkit</code>.
+          </p>
+        </section>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="wrap footer-inner">
+        <a class="hcss-brand" href="#"
+          ><img src="/logo.svg" alt="" width="21" height="21" />Laika</a
+        >
+        <span>Built with care. Developed locally.</span>
+        <nav aria-label="Related projects">
+          <a href="/mkit/">mkit</a><a href="/holocss/">HoloCSS</a
+          ><a href="/holochart/">Holochart</a><a href="/">mk7s</a>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

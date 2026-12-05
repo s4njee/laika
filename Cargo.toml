@@ -1,52 +1,169 @@
-[workspace]
-members = [
-  "crates/laika-core",
-  "crates/laika-raw",
-  "crates/laika-develop",
-  "crates/laika-export",
-  "crates/laika-app",
-]
-resolver = "2"
+[package]
+name = "laika"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.92"
+description = "A Lightroom-style photo library and develop app built on mkit."
+license = "Apache-2.0"
 
-# Keep application code debuggable while making the pixel and hashing
-# libraries run at production speed. Unoptimized JPEG resize/RAW work can be
-# an order of magnitude slower than the SD-card copy it accompanies.
-[profile.dev.package.image]
+[dependencies]
+mkit = { path = "vendor/mkit/crates/mkit", version = "0.1.0", default-features = false, features = [
+    "button",
+    "icon-button",
+    "segmented-control",
+    "precision-slider",
+    "slider",
+    "select",
+    "tooltip",
+    "disclosure",
+    "viewport",
+    "search-field",
+    "text-field",
+    "tag-input",
+    "empty-state",
+    "dialog",
+    "inline-alert",
+    "toast",
+    "sheet",
+    "checkbox",
+    "switch",
+    "progress",
+    "tree",
+    "form-layout",
+    "scrubbable-number-field",
+    "context-menu",
+    "badge",
+    "histogram",
+    "curve-editor",
+    "colour-tools",
+    "combobox",
+    "toggle-button",
+    "virtual-list",
+    "split-pane",
+    "layer-panel",
+] }
+gpui_pre = { package = "gpui-pre", version = "=0.3.5" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.5" }
+gpui-kit = "=0.6.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+serde_json = "1"
+sha2 = "0.10"
+futures = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# The GPU develop pipeline (imaging/gpu.rs): compute passes through wgpu. Which GPU API it
+# reaches them by is the target's, below.
+wgpu = { version = "29", default-features = false, features = ["std", "wgsl"] }
+bytemuck = "1"
+moxcms = "0.8"
+# EXIF from a file's bytes, where ImageIO isn't there to ask (imaging/exif.rs).
+kamadak-exif = "0.6"
+# What the app says of itself in a browser's console (GPUI's web platform sends it there).
+log = "0.4"
+# How long things take, measured by a clock a browser has too (std's stops the page there).
+web-time = "1"
+# The window's native view, to tell its layer which colour space its pixels are in (display.rs).
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+# The RAW decoder a page uses, for its tests to run on the Mac (imaging/camera_raw.rs).
+rawler = { version = "0.8", default-features = false }
+# Headless windows for tests that drive the whole app (src/app_tests.rs).
+gpui_pre = { package = "gpui-pre", version = "=0.3.5", features = ["test-support"] }
+
+# Everywhere but in a browser (see webasm/plan.md): the catalog is a SQLite file, and work
+# on the GPU is waited for.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rusqlite = { version = "0.40", features = ["bundled", "backup", "serialize"] }
+pollster = "0.4"
+
+# In a browser: WebGPU, and the clock is the page's. This build has no threads, so wgpu's
+# handles may be kept in the statics imaging/gpu.rs keeps them in ("fragile": that stops
+# holding with shared memory).
+[target.'cfg(target_family = "wasm")'.dependencies]
+wgpu = { version = "29", default-features = false, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
+chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
+# Camera RAW files from their bytes (imaging/camera_raw.rs), where Core Image isn't there.
+rawler = { version = "0.8", default-features = false }
+# SQLite in the page, for one thing: reading a Photos library's database (apple_photos.rs).
+# The catalog itself is not kept in it there (db/memory.rs).
+rusqlite = { version = "0.40", features = ["serialize"] }
+# What that SQLite is made of in a page, named for its way to read a database from wherever
+# its bytes are, a piece at a time (apple_photos/paged.rs).
+sqlite-wasm-rs = "0.5"
+# The page's own part (page.rs): the files a visitor picks or drops.
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "DataTransfer",
+    "Document",
+    "DragEvent",
+    "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "FileReaderSync",
+    "HtmlElement",
+    "HtmlInputElement",
+    "Node",
+    "Window",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "29", default-features = false, features = ["metal"] }
+core-foundation = "0.10"
+core-graphics = "0.24"
+core-text = "21"
+foreign-types = "0.5"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSFileManager", "NSError", "NSDictionary", "NSValue"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFString"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
+objc2-core-image = { version = "0.3", default-features = false, features = [
+    "std",
+    "CIContext",
+    "CIFilter",
+    "CIImage",
+    "CIRAWFilter",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+
+# The develop pipeline runs per pixel; keep it fast in debug builds too.
+[profile.dev.package.laika]
 opt-level = 3
 
+# SQLite is ~4x slower unoptimized; reading a Photos library would take seconds.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+# Smart previews are JPEGs: unoptimized, reading one back takes a second or two.
 [profile.dev.package.zune-jpeg]
 opt-level = 3
 
-[profile.dev.package.rawler]
+# Export resizes full-size photos with the image crate's Lanczos filter.
+[profile.dev.package.image]
 opt-level = 3
 
-[profile.dev.package.blake3]
+# The page's build (webasm/scripts/build-app.sh). The module is downloaded whole before
+# anything shows, so everything is built small rather than fast, but for the code that
+# works on pixels: this crate's, and the decoders'.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[profile.web.package.laika]
 opt-level = 3
 
-# Develop hot path. Every slider frame runs the readback copy + histogram
-# (laika-develop), wgpu's encode/submit/map bookkeeping (wgpu-core/hal),
-# and photo switches decode the f16 editing cache (laika-raw, half). Debug
-# builds of these made live Develop feedback dominated by CPU time that
-# release builds never pay. naga compiles the develop shader at startup.
-[profile.dev.package.laika-develop]
+[profile.web.package.image]
 opt-level = 3
 
-[profile.dev.package.laika-raw]
+[profile.web.package.zune-jpeg]
 opt-level = 3
 
-[profile.dev.package.half]
+[profile.web.package.rawler]
 opt-level = 3
-
-[profile.dev.package.wgpu-core]
-opt-level = 3
-
-[profile.dev.package.wgpu-hal]
-opt-level = 3
-
-[profile.dev.package.naga]
-opt-level = 3
-
-[workspace.dependencies]
-gpui-kit = { version = "=0.6.1", features = ["profiler"] }
-gpui-pre = "=0.3.2"
-gpui-pre-platform = "=0.3.2"

@@ -1,0 +1,93 @@
+[package]
+name = "mkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# Keep the current crate experience by enabling every registry component by default.
+default = [
+    "combobox", "scrubbable-number-field",
+    "button", "icon-button", "toggle-button", "toggle-group",
+    "checkbox", "radio-group", "switch", "slider", "progress",
+    "text-field", "text-area",
+    "breadcrumbs", "context-menu", "data-table", "dialog",
+    "dropdown-menu", "form-layout", "multi-select", "popover",
+    "scroll-area", "segmented-control", "select", "separator",
+    "sheet", "sidebar", "split-pane", "tabs", "toast",
+    "tooltip", "tree", "virtual-list", "viewport", "histogram",
+    "precision-slider", "command-palette", "curve-editor",
+    "colour-tools", "property-inspector", "layer-panel", "gradient-editor", "shortcut-editor", "timeline", "node-editor", "calendar", "disclosure", "accordion", "toolbar", "inline-alert", "empty-state", "date-picker", "time-field", "date-time-field", "search-field", "status-bar", "badge", "avatar", "key-hint", "link", "tag-input", "file-drop-zone", "file-field", "stepper", "menu-bar", "reorderable-list",
+]
+combobox = []
+scrubbable-number-field = []
+button = []
+icon-button = []
+toggle-button = []
+toggle-group = []
+checkbox = []
+radio-group = []
+switch = []
+slider = []
+progress = []
+text-field = []
+text-area = []
+breadcrumbs = []
+context-menu = ["mkit-mirror", "key-hint"]
+data-table = []
+dialog = []
+dropdown-menu = ["mkit-mirror", "key-hint"]
+form-layout = []
+multi-select = []
+popover = []
+scroll-area = []
+segmented-control = []
+select = []
+separator = []
+sheet = []
+sidebar = []
+split-pane = []
+tabs = []
+toast = []
+tooltip = []
+tree = []
+virtual-list = []
+viewport = []
+histogram = []
+precision-slider = []
+command-palette = ["mkit-mirror", "key-hint"]
+curve-editor = []
+colour-tools = []
+property-inspector = ["mkit-mirror", "disclosure"]
+layer-panel = []
+gradient-editor = []
+shortcut-editor = ["mkit-mirror", "key-hint"]
+timeline = []
+node-editor = []
+calendar = []
+disclosure = []
+accordion = []
+toolbar = []
+inline-alert = []
+empty-state = []
+date-picker = ["mkit-mirror", "calendar", "text-field"]
+time-field = []
+date-time-field = ["mkit-mirror", "date-picker", "time-field"]
+search-field = ["mkit-mirror", "text-field"]
+status-bar = []
+badge = []
+avatar = []
+key-hint = []
+link = []
+tag-input = ["mkit-mirror", "text-field"]
+file-drop-zone = []
+file-field = []
+stepper = []
+menu-bar = []
+reorderable-list = []
+mkit-mirror = []
+
+[dependencies]
+mkit-core.workspace = true
+gpui_pre.workspace = true

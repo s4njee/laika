@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photos library access</title>
+<!--
+  An experiment (2026-10-12): can a page in Chrome, with no server behind it, be handed the
+  Mac's Photos library and read what is inside? It asks for the library two ways (the folder
+  picker, and a drop from Finder), and then reads the database, an original and one of Photos'
+  own previews. Only reading is ever asked for. What it finds is on the page and in
+  `window.results`; nothing leaves the page.
+-->
+<style>
+  :root {
+    --ground: #0a0a0a;
+    --panel: #151413;
+    --text: #e9e7e4;
+    --muted: #8f8b85;
+    --line: #2b2927;
+    --good: #8fc48a;
+    --bad: #e3a857;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 16px 64px;
+    background: var(--ground);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; display: grid; gap: 20px; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  h2 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+  p { margin: 0; color: var(--muted); text-wrap: pretty; }
+  section { padding: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: grid; gap: 10px; }
+  button {
+    justify-self: start;
+    padding: 6px 12px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: #23211f;
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #2d2a28; }
+  button[hidden] { display: none; }
+  #drop {
+    display: grid;
+    place-items: center;
+    min-height: 120px;
+    border: 1px dashed #4a4642;
+    border-radius: 8px;
+    color: var(--muted);
+    text-align: center;
+    padding: 12px;
+  }
+  #drop.over { border-color: var(--text); color: var(--text); }
+  pre {
+    margin: 0;
+    padding: 12px;
+    background: #0f0e0e;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 60vh;
+    overflow: auto;
+  }
+  .good { color: var(--good); }
+  .bad { color: var(--bad); }
+</style>
+
+<main>
+  <h1>Can this page read the Photos library?</h1>
+  <p>Two ways of handing it over, tried one after the other. The page only reads. Nothing is uploaded: there is nothing to upload to.</p>
+
+  <section>
+    <h2>1. The folder picker</h2>
+    <p>Choose <b>Photos Library</b> in your Pictures folder. If it can't be chosen there (it may be greyed out, or open as a file), choose the <b>Pictures</b> folder itself instead, and say so in the results.</p>
+    <button id="pick">Choose the Photos library…</button>
+  </section>
+
+  <section>
+    <h2>2. A drop from Finder</h2>
+    <p>Open Pictures in Finder and drag <b>Photos Library</b> onto the box.</p>
+    <div id="drop">Drop the Photos library here</div>
+  </section>
+
+  <section>
+    <h2>3. On a later visit</h2>
+    <p>Reload this page after one of the two worked: the button below then asks for the same library again without choosing it.</p>
+    <button id="again" hidden>Open the library chosen before</button>
+  </section>
+
+  <section>
+    <h2>What was found</h2>
+    <button id="copy">Copy the results</button>
+    <pre id="log">Nothing tried yet.</pre>
+  </section>
+</main>
+
+<script type="module">
+  const log = document.getElementById("log");
+  window.results = [];
+
+  function show() {
+    log.textContent = window.results.length ? JSON.stringify(window.results, null, 2) : "Nothing tried yet.";
+  }
+  function note(entry) {
+    window.results.push({ at: new Date().toISOString().slice(11, 19), ...entry });
+    show();
+  }
+  const why = (error) => `${error?.name ?? "Error"}: ${error?.message ?? error}`;
+  const mb = (bytes) => Math.round(bytes / 1e5) / 10;
+
+  note({
+    step: "browser",
+    agent: navigator.userAgent.replace(/^.*?(Chrome\/[\d.]+|Version\/[\d.]+ Safari|Firefox\/[\d.]+).*$/, "$1"),
+    picker: "showDirectoryPicker" in window,
+    dropHandles: "getAsFileSystemHandle" in DataTransferItem.prototype,
+    topLevel: window === window.top,
+  });
+
+  // ---------------------------------------------------------------- kept between visits
+
+  const store = () =>
+    new Promise((resolve, reject) => {
+      const open = indexedDB.open("photos-access", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("kept");
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+  async function keep(handle) {
+    const db = await store();
+    await new Promise((resolve, reject) => {
+      const write = db.transaction("kept", "readwrite");
+      write.objectStore("kept").put(handle, "library");
+      write.oncomplete = resolve;
+      write.onerror = () => reject(write.error);
+    });
+  }
+  async function kept() {
+    const db = await store();
+    return new Promise((resolve) => {
+      const read = db.transaction("kept").objectStore("kept").get("library");
+      read.onsuccess = () => resolve(read.result ?? null);
+      read.onerror = () => resolve(null);
+    });
+  }
+
+  // ---------------------------------------------------------------- reading the library
+
+  async function names(directory, limit = Infinity) {
+    const found = [];
+    for await (const [name, handle] of directory.entries()) {
+      found.push([name, handle]);
+      if (found.length >= limit) break;
+    }
+    return found;
+  }
+
+  // The library inside what was handed over: itself, or (if a folder above it was) the
+  // library in it.
+  async function libraryIn(handle) {
+    if (handle.kind !== "directory") return { error: `what was handed over is a ${handle.kind}, not a folder` };
+    if (/\.photoslibrary$/i.test(handle.name)) return { library: handle, handed: "the library itself" };
+    for (const [name, inside] of await names(handle)) {
+      if (inside.kind === "directory" && /\.photoslibrary$/i.test(name)) return { library: inside, handed: `the folder above it (${handle.name})` };
+    }
+    return { error: `no .photoslibrary in ${handle.name}` };
+  }
+
+  async function database(library) {
+    const folder = await library.getDirectoryHandle("database");
+    const file = await (await folder.getFileHandle("Photos.sqlite")).getFile();
+    const head = new DataView(await file.slice(0, 100).arrayBuffer());
+    const found = {
+      megabytes: mb(file.size),
+      modified: new Date(file.lastModified).toISOString().slice(0, 16),
+      isSqlite: new TextDecoder().decode(new Uint8Array(head.buffer, 0, 15)) === "SQLite format 3",
+      pageSize: head.getUint16(16),
+      pages: head.getUint32(28),
+      journal: head.getUint8(18) === 2 ? "WAL" : "rollback",
+    };
+    try {
+      const journal = await (await folder.getFileHandle("Photos.sqlite-wal")).getFile();
+      found.journalMegabytes = mb(journal.size);
+    } catch (error) {
+      found.journalFile = why(error);
+    }
+    // The whole of it, as reading the library through would take.
+    const started = performance.now();
+    let read = 0;
+    const reader = file.stream().getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      read += value.length;
+    }
+    found.readWholeMs = Math.round(performance.now() - started);
+    found.readWholeMegabytes = mb(read);
+    return found;
+  }
+
+  async function originals(library) {
+    const folder = await library.getDirectoryHandle("originals");
+    const started = performance.now();
+    const kinds = {};
+    let files = 0;
+    const firsts = {};
+    for (const [, shelf] of await names(folder)) {
+      if (shelf.kind !== "directory") continue;
+      for (const [name, handle] of await names(shelf)) {
+        if (handle.kind !== "file") continue;
+        files += 1;
+        const kind = (name.split(".").pop() ?? "").toLowerCase();
+        kinds[kind] = (kinds[kind] ?? 0) + 1;
+        firsts[kind] ??= handle;
+      }
+    }
+    const found = { files, kinds, listMs: Math.round(performance.now() - started), read: {} };
+    // One of each kind: read whole, and shown to the browser's own decoder.
+    for (const [kind, handle] of Object.entries(firsts).slice(0, 8)) {
+      const tried = {};
+      try {
+        const began = performance.now();
+        const file = await handle.getFile();
+        const bytes = await file.arrayBuffer();
+        tried.megabytes = mb(bytes.byteLength);
+        tried.readMs = Math.round(performance.now() - began);
+        try {
+          const bitmap = await createImageBitmap(new Blob([bytes]));
+          tried.browserDecodes = `${bitmap.width} × ${bitmap.height}`;
+          bitmap.close();
+        } catch (error) {
+          tried.browserDecodes = false;
+        }
+      } catch (error) {
+        tried.error = why(error);
+      }
+      found.read[kind] = tried;
+    }
+    return found;
+  }
+
+  async function previews(library) {
+    const resources = await library.getDirectoryHandle("resources");
+    const folder = await resources.getDirectoryHandle("derivatives");
+    const started = performance.now();
+    const sorts = {};
+    const firsts = {};
+    for (const [, shelf] of await names(folder)) {
+      if (shelf.kind !== "directory") continue;
+      for (const [name, handle] of await names(shelf)) {
+        if (handle.kind !== "file") continue;
+        // Photos names them <id>_<sort>.<ending>: the sort says which size it is.
+        const sort = name.replace(/^[^_]*_/, "").replace(/\.[^.]*$/, "");
+        sorts[sort] = (sorts[sort] ?? 0) + 1;
+        firsts[sort] ??= handle;
+      }
+    }
+    const found = { listMs: Math.round(performance.now() - started), sorts: {} };
+    for (const [sort, handle] of Object.entries(firsts).slice(0, 8)) {
+      const tried = { files: sorts[sort] };
+      try {
+        const file = await handle.getFile();
+        tried.kilobytes = Math.round(file.size / 1000);
+        const bitmap = await createImageBitmap(file);
+        tried.browserDecodes = `${bitmap.width} × ${bitmap.height}`;
+        bitmap.close();
+      } catch (error) {
+        tried.error = why(error);
+      }
+      found.sorts[sort] = tried;
+    }
+    return found;
+  }
+
+  async function inspect(handle, how) {
+    const entry = { step: how, name: handle.name, kind: handle.kind };
+    try {
+      entry.permission = await handle.queryPermission({ mode: "read" });
+      const { library, handed, error } = await libraryIn(handle);
+      if (error) {
+        entry.result = error;
+        return note(entry);
+      }
+      entry.handed = handed;
+      entry.inside = (await names(library)).map(([name, inside]) => name + (inside.kind === "directory" ? "/" : "")).sort();
+      for (const [part, read] of [["database", database], ["originals", originals], ["previews", previews]]) {
+        try {
+          entry[part] = await read(library);
+        } catch (error) {
+          entry[part] = { error: why(error) };
+        }
+      }
+      try {
+        await keep(handle);
+        entry.keptForNextVisit = true;
+      } catch (error) {
+        entry.keptForNextVisit = why(error);
+      }
+    } catch (error) {
+      entry.result = why(error);
+    }
+    note(entry);
+  }
+
+  // ---------------------------------------------------------------- the two ways in
+
+  document.getElementById("pick").addEventListener("click", async () => {
+    try {
+      const handle = await window.showDirectoryPicker({ id: "photos-library", mode: "read", startIn: "pictures" });
+      await inspect(handle, "picker");
+    } catch (error) {
+      note({ step: "picker", result: why(error) });
+    }
+  });
+
+  const drop = document.getElementById("drop");
+  for (const kind of ["dragenter", "dragover"]) {
+    window.addEventListener(kind, (event) => {
+      event.preventDefault();
+      drop.classList.add("over");
+    });
+  }
+  window.addEventListener("dragleave", () => drop.classList.remove("over"));
+  window.addEventListener("drop", async (event) => {
+    event.preventDefault();
+    drop.classList.remove("over");
+    const items = [...event.dataTransfer.items].filter((item) => item.kind === "file");
+    // What a drop says of itself has to be asked for before the first wait.
+    const asked = items.map((item) => ({
+      type: item.type,
+      entry: item.webkitGetAsEntry?.(),
+      handle: item.getAsFileSystemHandle?.(),
+      file: item.getAsFile(),
+    }));
+    if (!asked.length) return note({ step: "drop", result: "nothing that is a file or folder was dropped" });
+    for (const { type, entry, handle, file } of asked) {
+      const seen = {
+        step: "drop: what arrived",
+        type: type || "(none)",
+        asEntry: entry ? (entry.isDirectory ? "a folder" : "a file") : "nothing",
+        asFile: file ? `${file.name}, ${mb(file.size)} MB` : "nothing",
+      };
+      try {
+        const got = await handle;
+        seen.asHandle = got ? got.kind : "nothing";
+        note(seen);
+        if (got) await inspect(got, "drop");
+      } catch (error) {
+        seen.asHandle = why(error);
+        note(seen);
+      }
+    }
+  });
+
+  const again = document.getElementById("again");
+  const before = await kept();
+  if (before) {
+    again.hidden = false;
+    note({ step: "later visit: found", name: before.name, permission: await before.queryPermission({ mode: "read" }) });
+    again.addEventListener("click", async () => {
+      try {
+        const answer = await before.requestPermission({ mode: "read" });
+        note({ step: "later visit: asked", permission: answer });
+        if (answer === "granted") await inspect(before, "later visit");
+      } catch (error) {
+        note({ step: "later visit", result: why(error) });
+      }
+    });
+  }
+
+  document.getElementById("copy").addEventListener("click", async () => {
+    await navigator.clipboard.writeText(JSON.stringify(window.results, null, 2));
+  });
+</script>
+</html>

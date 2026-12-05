@@ -1,0 +1,4 @@
+# GPUI's web backend pulls in `wasm_thread`, which needs an unstable feature.
+[toolchain]
+channel = "nightly"
+targets = ["wasm32-unknown-unknown"]

@@ -1,0 +1,202 @@
+<title>Laika Web</title>
+<style>
+  /* One dark screen, as the app is: its canvas fills the page, and this is only what shows
+     until it does (or instead, if the module can't start). */
+  :root {
+    --ground: #0a0a0a;
+    --text: #e9e7e4;
+    --muted: #8f8b85;
+    --line: #2b2927;
+    --alert: #e3a857;
+    --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    color-scheme: dark;
+  }
+  html,
+  body {
+    height: 100%;
+  }
+  body {
+    overflow: hidden;
+    background: var(--ground);
+    color: var(--text);
+    font-family: var(--sans);
+  }
+  #status {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding-inline: 24px;
+    background: var(--ground);
+  }
+  #status > div {
+    display: grid;
+    gap: 10px;
+    max-width: 44ch;
+    text-align: center;
+  }
+  #status-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 500;
+    text-wrap: balance;
+  }
+  #status-detail {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--muted);
+    text-wrap: pretty;
+  }
+  #status-meter {
+    height: 2px;
+    background: var(--line);
+    overflow: hidden;
+  }
+  #status-meter > span {
+    display: block;
+    width: 0%;
+    height: 100%;
+    background: var(--text);
+    transition: width 120ms linear;
+  }
+  #status.failed #status-title {
+    color: var(--alert);
+  }
+  #status.failed #status-meter {
+    display: none;
+  }
+  #status-detail code {
+    font-family: var(--mono);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #status-meter > span {
+      transition: none;
+    }
+  }
+</style>
+
+<div id="status" role="status" aria-live="polite">
+  <div>
+    <p id="status-title">Loading Laika</p>
+    <div id="status-meter" aria-hidden="true"><span></span></div>
+    <p id="status-detail">Fetching the app.</p>
+  </div>
+</div>
+
+<script type="module">
+  const status = document.getElementById("status");
+  const title = document.getElementById("status-title");
+  const detail = document.getElementById("status-detail");
+  const meter = document.querySelector("#status-meter > span");
+
+  // Where the page has got to, for whoever shows it to hear (and for finding out, from
+  // outside, where a slow start spends its time).
+  const tell = (stage) => {
+    try {
+      parent.postMessage({ laika: stage, at: Math.round(performance.now()) }, "*");
+    } catch {}
+  };
+  tell("script");
+
+  function fail(what, error) {
+    status.hidden = false;
+    status.classList.add("failed");
+    title.textContent = what;
+    detail.textContent = "";
+    const code = document.createElement("code");
+    code.textContent = String(error && error.message ? error.message : error);
+    detail.append(code);
+  }
+
+  // The module's bytes, with the meter following them in. It is published packed (brotli),
+  // and in parts when it is more than a published file may be (15 MB); parts.json says how
+  // many bytes, packed how, to how many unpacked, and names the parts in order.
+  async function download(folder) {
+    const listing = await fetch(`${folder}parts.json`);
+    if (!listing.ok) throw new Error(`parts.json: ${listing.status}`);
+    const { bytes: total, unpacked, packing, parts } = await listing.json();
+    detail.textContent = `Fetching the app, ${(total / 1e6).toFixed(1)} MB.`;
+    tell("listing");
+    const whole = new Uint8Array(total);
+    let got = 0;
+    // One after another: the meter moves evenly, and a part is never asked for twice.
+    for (const part of parts) {
+      const response = await fetch(folder + part);
+      if (!response.ok) throw new Error(`${part}: ${response.status}`);
+      const reader = response.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        whole.set(value, got);
+        got += value.length;
+        meter.style.width = `${Math.min(100, (got / total) * 100).toFixed(1)}%`;
+      }
+      tell(`part ${part}`);
+    }
+    if (got !== total) throw new Error(`the module came to ${got} bytes of ${total}`);
+    return { packed: whole, unpacked, packing };
+  }
+
+  // Browsers have no brotli a page can call: a small module of ours does it (webasm/unpack).
+  async function unpack(unpacker, packed, expect) {
+    const { instance } = await WebAssembly.instantiate(unpacker, {});
+    const { memory, room, unpack, unpacked } = instance.exports;
+    const at = room(packed.length);
+    new Uint8Array(memory.buffer, at, packed.length).set(packed);
+    const length = unpack(at, packed.length, expect);
+    if (length !== expect) throw new Error(`the module unpacked to ${length} bytes of ${expect}`);
+    return new Uint8Array(memory.buffer, unpacked(), length).slice().buffer;
+  }
+
+  // The app starts on the page's one thread, which a browser slows to a crawl in a tab that
+  // isn't in front, and it draws nothing there at all.
+  let starting = false;
+  function waiting() {
+    if (starting) detail.textContent = document.hidden ? "It finishes starting when this tab is in front." : "";
+  }
+  document.addEventListener("visibilitychange", waiting);
+
+  // Not waited for at the top of the script: the page counts as loaded only once its
+  // scripts have run, and whoever shows this page may wait for that before showing anything.
+  async function start() {
+    try {
+      const [{ default: init }, fetched, unpacker] = await Promise.all([
+        import("./pkg/laika_web.js"),
+        download("./pkg/"),
+        fetch("./pkg/unpack.wasm").then((response) => (response.ok ? response.arrayBuffer() : null)),
+      ]);
+      // How much came over the wire for how much was fetched.
+      tell("sizes " + JSON.stringify(performance.getEntriesByType("resource").filter((r) => /pkg\//.test(r.name)).map((r) => [r.name.split("/").pop(), r.transferSize, r.encodedBodySize, r.decodedBodySize, Math.round(r.duration)])));
+      title.textContent = "Starting";
+      meter.style.width = "100%";
+      let module = fetched.packed.buffer;
+      if (fetched.packing === "brotli") {
+        if (!unpacker) throw new Error("the unpacker (unpack.wasm) is missing");
+        module = await unpack(unpacker, fetched.packed, fetched.unpacked);
+      }
+      tell("starting");
+      starting = true;
+      waiting();
+      // This stays up, over the app's canvas, until the app says it has drawn (`page::ready`).
+      window.addEventListener("laika-ready", () => {
+        tell("ready");
+        starting = false;
+        status.hidden = true;
+      }, { once: true });
+      // A start that stops partway shows here, not as an empty page.
+      const stopped = (event) => {
+        if (starting) fail("Laika stopped while starting", event.reason ?? event.message ?? event);
+      };
+      window.addEventListener("error", stopped);
+      window.addEventListener("unhandledrejection", stopped);
+      await init({ module_or_path: module });
+    } catch (error) {
+      fail("Laika couldn't start here", error);
+    }
+  }
+  start();
+</script>
