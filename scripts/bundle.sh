@@ -11,6 +11,7 @@ build_dir="$target_dir/$profile"
 app="$build_dir/Laika.app"
 version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' "$root/Cargo.toml")"
 test -n "$version"
+build_number=${LAIKA_MAC_BUILD_NUMBER:-$version}
 mkdir -p "$app/Contents/MacOS"
 # Replace (not overwrite) the binary: macOS caches signatures per inode and
 # SIGKILLs a bundle whose executable changed underneath it.
@@ -36,7 +37,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
-  <key>CFBundleVersion</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$build_number</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © Laika contributors</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>CFBundleDocumentTypes</key>
   <array>
@@ -56,6 +58,15 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$app" >/dev/null 2>&1
-codesign --verify --strict "$app"
+if [ -n "${LAIKA_MAC_SIGN_IDENTITY:-}" ]; then
+  if [ -n "${LAIKA_MAC_KEYCHAIN:-}" ]; then
+    set -- --keychain "$LAIKA_MAC_KEYCHAIN"
+  else
+    set --
+  fi
+  codesign --force --options runtime --timestamp --sign "$LAIKA_MAC_SIGN_IDENTITY" "$@" "$app" >&2
+else
+  codesign --force --sign - "$app" >&2
+fi
+codesign --verify --deep --strict "$app"
 echo "$app"

@@ -13,7 +13,25 @@ Laika brings culling, non-destructive editing, and export into one desktop works
 
 **[Download Laika 0.2.0](https://github.com/s4njee/laika/releases/tag/v0.2.0)**
 
-Choose a macOS (Apple Silicon or Intel), Linux, or Windows archive and extract it before running the app. Laika is developed first on macOS. Apple Photos integration and the Core Image RAW decoder are macOS-only. See the [release notes](docs/release-notes.md) for the download formats and signing status, or browse [all releases](https://github.com/s4njee/laika/releases).
+The published 0.2.0 release uses a `.zip` on macOS and Windows and a `.tar.gz` on Linux.
+For the macOS ZIP, choose the Apple Silicon or Intel build for your Mac. Releases built with the
+new packaging workflow offer one universal `.dmg` for both kinds of Mac and an `.AppImage` on Linux.
+See the [release notes](docs/release-notes.md) for package instructions or browse [all releases](https://github.com/s4njee/laika/releases).
+
+- **macOS.** Open the DMG and drag Laika into Applications. For the 0.2.0 ZIP, extract it and move
+  `Laika.app` into Applications. If macOS blocks an unnotarized preview, choose **Done**, open
+  **System Settings → Privacy & Security**, scroll to **Security**, then click **Open Anyway**.
+  Confirm **Open Anyway** and authenticate if prompted. On macOS 14 and earlier, Control-click
+  Laika in Finder, choose **Open**, then click **Open** in the confirmation. Approve only the app
+  you downloaded from the Laika release page. [Apple’s first-launch instructions and screenshot](https://support.apple.com/en-us/102445#openanyway)
+- **Linux.** Keep the AppImage where you want it to live. In its file properties, enable
+  executable permission, then double-click it. The first launch adds **Laika** to your apps menu.
+  The `.tar.gz` and [Flatpak build instructions](packaging/README.md#linux-flatpak) are available
+  for packagers.
+
+![Apple’s screenshot of the Open Anyway button in Privacy & Security](https://cdsassets.apple.com/live/7WUAS350/images/macos/sequoia/macos-sequoia-system-settings-privacy-and-security-open-app-anyway.png)
+
+Core Image RAW decoding and Apple Photos integration are available on macOS.
 
 ## Screenshots
 

@@ -161,10 +161,31 @@ fn main() {
     }
     // Files and folders opened with Laika (Finder "Open With", `open -a`) start an import.
     // They can arrive before the window exists, so they queue on a channel.
-    let (opened_tx, opened_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    let (opened_tx, opened_rx) = futures::channel::mpsc::unbounded::<Vec<std::path::PathBuf>>();
+    #[cfg(target_os = "linux")]
+    {
+        // Desktop entries pass local paths as argv. Keep their native encoding.
+        let mut paths_only = false;
+        let paths = std::env::args_os()
+            .skip(1)
+            .filter_map(|arg| {
+                if !paths_only && arg == "--" {
+                    paths_only = true;
+                    return None;
+                }
+                (paths_only || !arg.as_encoded_bytes().starts_with(b"-")).then(|| arg.into())
+            })
+            .collect::<Vec<_>>();
+        if !paths.is_empty() {
+            let _ = opened_tx.unbounded_send(paths);
+        }
+    }
     let app = platform().with_assets(assets::Assets);
     app.on_open_urls(move |urls| {
-        let _ = opened_tx.unbounded_send(urls);
+        let paths: Vec<_> = urls.iter().filter_map(|url| file_url_path(url)).collect();
+        if !paths.is_empty() {
+            let _ = opened_tx.unbounded_send(paths);
+        }
     });
     app.run(move |cx: &mut App| {
         init(cx);
@@ -182,12 +203,14 @@ fn main() {
 }
 
 /// Open the app's one window, and start taking what is opened with the app.
-fn open_window(cx: &mut App, mut opened_rx: futures::channel::mpsc::UnboundedReceiver<Vec<String>>) {
+fn open_window(cx: &mut App, mut opened_rx: futures::channel::mpsc::UnboundedReceiver<Vec<std::path::PathBuf>>) {
     let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(1100.0), px(700.0))),
         titlebar: Some(TitlebarOptions { title: Some("Laika".into()), ..Default::default() }),
+        #[cfg(target_os = "linux")]
+        app_id: Some("dev.laika.app".into()),
         ..Default::default()
     };
     let window = cx
@@ -199,11 +222,7 @@ fn open_window(cx: &mut App, mut opened_rx: futures::channel::mpsc::UnboundedRec
     let _ = window.update(cx, |_, window, _| window.on_next_frame(|window, _| window.on_next_frame(|_, _| page::ready())));
     cx.spawn(async move |cx| {
         use futures::StreamExt;
-        while let Some(urls) = opened_rx.next().await {
-            let paths: Vec<std::path::PathBuf> = urls.iter().filter_map(|u| file_url_path(u)).collect();
-            if paths.is_empty() {
-                continue;
-            }
+        while let Some(paths) = opened_rx.next().await {
             let _ = window.update(cx, |view, _, cx| view.open_import_with(paths, cx));
         }
     })

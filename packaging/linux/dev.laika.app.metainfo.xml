@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.laika.app</id>
+  <name>Laika</name>
+  <summary>Organize photos and develop RAW files</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer id="com.github.s4njee">
+    <name>Laika contributors</name>
+  </developer>
+  <description>
+    <p>Laika is a local photo library and RAW editor. Cull and organize a shoot, develop photos without changing the originals, and export JPEG, PNG, or TIFF.</p>
+  </description>
+  <launchable type="desktop-id">dev.laika.app.desktop</launchable>
+  <url type="homepage">https://github.com/s4njee/laika</url>
+  <url type="bugtracker">https://github.com/s4njee/laika/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>

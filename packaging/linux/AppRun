@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+appdir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+
+register_launcher() (
+    # A desktop entry cannot represent paths containing control characters.
+    test "$APPIMAGE" = "$(printf '%s' "$APPIMAGE" | LC_ALL=C tr -d '[:cntrl:]')" || return 0
+    case "$APPIMAGE" in /*) ;; *) return 0 ;; esac
+    test -x "$APPIMAGE" || return 0
+    data_dir=${XDG_DATA_HOME:-$HOME/.local/share}
+    case "$data_dir" in /*) ;; *) data_dir=$HOME/.local/share ;; esac
+    applications=$data_dir/applications
+    icons=$data_dir/icons/hicolor/512x512/apps
+    mkdir -p "$applications" "$icons" || return 1
+
+    # Exec quoting is applied after desktop entry string unescaping. Percent
+    # signs escape field codes, and the quoted command is run without a shell.
+    quoted_path=$(printf '%s' "$APPIMAGE" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')
+    launcher=$(mktemp "$applications/.dev.laika.app.XXXXXX") || return 1
+    trap 'rm -f "$launcher"' EXIT
+    while IFS= read -r line; do
+        case "$line" in
+            Exec=*) printf 'Exec=env -- "%s" -- %%F\n' "$quoted_path" ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done < "$appdir/dev.laika.app.desktop" > "$launcher" || return 1
+    if ! cmp -s "$appdir/dev.laika.app.png" "$icons/dev.laika.app.png"; then
+        install -m 644 "$appdir/dev.laika.app.png" "$icons/dev.laika.app.png" || return 1
+    fi
+    desktop=$applications/dev.laika.app.desktop
+    if ! cmp -s "$launcher" "$desktop"; then
+        chmod 644 "$launcher" && mv -f "$launcher" "$desktop" || return 1
+        if command -v update-desktop-database >/dev/null; then
+            update-desktop-database "$applications" || return 1
+        fi
+    fi
+)
+
+if [ -n "${APPIMAGE:-}" ] && ! register_launcher; then
+    printf '%s\n' 'Laika could not register its desktop launcher.' >&2
+fi
+exec "$appdir/usr/bin/laika" "$@"

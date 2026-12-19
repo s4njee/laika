@@ -21,12 +21,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-arm64
+          - platform: macos-universal
             runner: macos-15
             target: aarch64-apple-darwin
-          - platform: macos-x64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
           - platform: linux-x64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -65,7 +62,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libclang-dev libfontconfig1-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libx11-dev libx11-xcb-dev libwayland-dev libegl1-mesa-dev libvulkan-dev
+            libx11-dev libx11-xcb-dev libwayland-dev libegl1-mesa-dev libvulkan-dev \
+            desktop-file-utils
 
       - name: Build locked release binary
         shell: bash
@@ -74,34 +72,95 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$LAIKA_TARGET"
           cargo +"$RUST_TOOLCHAIN" build --locked --release --bin laika --target "$LAIKA_TARGET"
 
-      - name: Package macOS app
+      - name: Assemble universal macOS executable
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          app=$(./scripts/bundle.sh release "$LAIKA_TARGET")
-          file "$app/Contents/MacOS/laika"
-          ditto -c -k --sequesterRsrc --keepParent "$app" "release-assets/$LAIKA_ASSET.zip"
-          unzip -l "release-assets/$LAIKA_ASSET.zip" | grep -F 'Laika.app/Contents/MacOS/laika'
+          rustup target add --toolchain "$RUST_TOOLCHAIN" x86_64-apple-darwin
+          cargo +"$RUST_TOOLCHAIN" build --locked --release --bin laika --target x86_64-apple-darwin
+          mkdir -p target/universal-apple-darwin/release
+          xcrun lipo -create "target/$LAIKA_TARGET/release/laika" target/x86_64-apple-darwin/release/laika \
+            -output target/universal-apple-darwin/release/laika
+          architectures=$(xcrun lipo -archs target/universal-apple-darwin/release/laika)
+          [[ " $architectures " == *' arm64 '* && " $architectures " == *' x86_64 '* ]]
 
-      - name: Package Linux executable
+      - name: Package macOS DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          LAIKA_MAC_BUILD_NUMBER: ${{ github.run_number }}
+          CERTIFICATE_B64: ${{ secrets.LAIKA_MAC_CERTIFICATE_B64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.LAIKA_MAC_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY_B64: ${{ secrets.LAIKA_MAC_NOTARY_KEY_B64 }}
+          NOTARY_KEY_ID: ${{ secrets.LAIKA_MAC_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.LAIKA_MAC_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/dmgbuild"
+          "$RUNNER_TEMP/dmgbuild/bin/pip" install --require-hashes --only-binary=:all: \
+            -r packaging/macos/requirements.txt
+          export LAIKA_DMGBUILD="$RUNNER_TEMP/dmgbuild/bin/dmgbuild"
+          if [[ -n "$CERTIFICATE_B64$CERTIFICATE_PASSWORD$NOTARY_KEY_B64$NOTARY_KEY_ID$NOTARY_ISSUER" ]]; then
+            : "${CERTIFICATE_B64:?}" "${CERTIFICATE_PASSWORD:?}" "${NOTARY_KEY_B64:?}" \
+              "${NOTARY_KEY_ID:?}" "${NOTARY_ISSUER:?}"
+            umask 077
+            signing=$(mktemp -d "$RUNNER_TEMP/laika-signing.XXXXXX")
+            export LAIKA_MAC_KEYCHAIN="$signing/laika.keychain-db"
+            trap 'security delete-keychain "$LAIKA_MAC_KEYCHAIN" || true; rm -rf "$signing"' EXIT
+            printf '%s' "$CERTIFICATE_B64" | base64 -D > "$signing/identity.p12"
+            printf '%s' "$NOTARY_KEY_B64" | base64 -D > "$signing/AuthKey.p8"
+            password=$(openssl rand -hex 24)
+            security create-keychain -p "$password" "$LAIKA_MAC_KEYCHAIN"
+            security set-keychain-settings -lut 7200 "$LAIKA_MAC_KEYCHAIN"
+            security unlock-keychain -p "$password" "$LAIKA_MAC_KEYCHAIN"
+            security import "$signing/identity.p12" -k "$LAIKA_MAC_KEYCHAIN" \
+              -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$LAIKA_MAC_KEYCHAIN"
+            export LAIKA_MAC_SIGN_IDENTITY
+            LAIKA_MAC_SIGN_IDENTITY=$(security find-identity -v -p codesigning "$LAIKA_MAC_KEYCHAIN" |
+              awk '/"Developer ID Application:/ && !found { print $2; found=1 }')
+            test -n "$LAIKA_MAC_SIGN_IDENTITY"
+            export LAIKA_MAC_NOTARY_PROFILE=Laika
+            export LAIKA_MAC_NOTARY_LOG_DIR="$RUNNER_TEMP/notary"
+            xcrun notarytool store-credentials "$LAIKA_MAC_NOTARY_PROFILE" \
+              --key "$signing/AuthKey.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" \
+              --keychain "$LAIKA_MAC_KEYCHAIN"
+            umask 022
+          fi
+          ./scripts/package-macos.sh release universal-apple-darwin "release-assets/$LAIKA_ASSET.dmg"
+
+      - name: Keep macOS notarization logs
+        if: ${{ always() && runner.os == 'macOS' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notary-${{ matrix.platform }}
+          path: ${{ runner.temp }}/notary/*.json
+          if-no-files-found: ignore
+
+      - name: Package Linux AppImage and tarball
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release-assets "$RUNNER_TEMP/package/Laika/licenses"
           binary="target/$LAIKA_TARGET/release/laika"
           file "$binary"
           dependencies=$(ldd "$binary")
           printf '%s\n' "$dependencies"
           if grep -q 'not found' <<< "$dependencies"; then exit 1; fi
-          install -m 755 "$binary" "$RUNNER_TEMP/package/Laika/laika"
-          cp -R assets/lensfun "$RUNNER_TEMP/package/Laika/"
-          cp LICENSE THIRD-PARTY-NOTICES.md "$RUNNER_TEMP/package/Laika/"
-          cp assets/fonts/LICENSE-* vendor/mkit/NOTICE "$RUNNER_TEMP/package/Laika/licenses/"
-          tar -czf "release-assets/$LAIKA_ASSET.tar.gz" -C "$RUNNER_TEMP/package" Laika
+          desktop-file-validate packaging/linux/dev.laika.app.desktop
+          ./scripts/package-linux.sh "$binary" "release-assets/$LAIKA_ASSET"
           tar -tzf "release-assets/$LAIKA_ASSET.tar.gz" | grep -Fx 'Laika/laika'
+          appimage="$PWD/release-assets/$LAIKA_ASSET.AppImage"
+          (
+            cd "$RUNNER_TEMP"
+            "$appimage" --appimage-extract >/dev/null
+            test -x squashfs-root/AppRun
+            test -x squashfs-root/usr/bin/laika
+            test -f squashfs-root/dev.laika.app.png
+            test -f squashfs-root/dev.laika.app.desktop
+            test -f squashfs-root/usr/bin/lensfun/generic.xml
+          )
 
       - name: Package Windows executable
         if: runner.os == 'Windows'
@@ -151,24 +210,32 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LAIKA_TAG: ${{ github.ref_name }}
+          LAIKA_NOTARIZED: ${{ secrets.LAIKA_MAC_CERTIFICATE_B64 != '' }}
         run: |
           set -euo pipefail
           version=${LAIKA_TAG#v}
-          archives=(
-            "Laika-$version-macos-arm64.zip"
-            "Laika-$version-macos-x64.zip"
+          packages=(
+            "Laika-$version-macos-universal.dmg"
+            "Laika-$version-linux-x64.AppImage"
             "Laika-$version-linux-x64.tar.gz"
             "Laika-$version-windows-x64.zip"
           )
           (
             cd release-assets
-            for archive in "${archives[@]}"; do test -s "$archive"; done
-            sha256sum "${archives[@]}" > SHA256SUMS.txt
+            for package in "${packages[@]}"; do test -s "$package"; done
+            sha256sum "${packages[@]}" > SHA256SUMS.txt
             sha256sum --check SHA256SUMS.txt
           )
           assets=()
-          for archive in "${archives[@]}"; do assets+=("release-assets/$archive"); done
+          for package in "${packages[@]}"; do assets+=("release-assets/$package"); done
           prerelease=()
           if [[ "$LAIKA_TAG" = *-* ]]; then prerelease+=(--prerelease); fi
+          notes="$RUNNER_TEMP/laika-release-notes.md"
+          if [[ "$LAIKA_NOTARIZED" == true ]]; then
+            printf '%s\n\n' 'The macOS disk images are Developer ID signed and notarized.' > "$notes"
+          else
+            printf '%s\n\n' 'The macOS disk images contain ad hoc signed preview builds. Follow the macOS first-launch steps below.' > "$notes"
+          fi
+          cat docs/release-notes.md >> "$notes"
           gh release create "$LAIKA_TAG" "${assets[@]}" release-assets/SHA256SUMS.txt \
-            --verify-tag --title "Laika $version" --notes-file docs/release-notes.md "${prerelease[@]}"
+            --verify-tag --title "Laika $version" --notes-file "$notes" "${prerelease[@]}"
