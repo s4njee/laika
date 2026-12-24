@@ -19,6 +19,6 @@ fi
 
 mkdir -p dist
 "$BINDGEN" --target web --no-typescript --out-dir dist/pkg \
-    target/wasm32-unknown-unknown/release/laika_web.wasm
+    target/wasm32-unknown-unknown/release/silverprint_web.wasm
 cp index.html dist/
-ls -lh dist/pkg/laika_web_bg.wasm | awk '{print "built dist (" $5 " of wasm)"}'
+ls -lh dist/pkg/silverprint_web_bg.wasm | awk '{print "built dist (" $5 " of wasm)"}'

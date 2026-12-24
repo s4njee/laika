@@ -281,13 +281,15 @@ impl Space {
         let world = self.transform.screen_to_world(local);
         let (w, h) = self.warp.size();
         let (x, y) = self.warp.to_photo_at(self.crop.left * w + world.x, self.crop.top * h + world.y, self.crop.angle);
-        [x / w, y / h]
+        let (sw, sh) = self.warp.source_size();
+        [x / sw, y / sh]
     }
 
     /// Where a place on the photo is in the loupe's world: pixels of the photo as shown.
     pub fn to_world(&self, at: [f32; 2]) -> Point<f32> {
         let (w, h) = self.warp.size();
-        let (cx, cy) = self.warp.to_canvas(at[0] * w, at[1] * h, self.crop.angle);
+        let (sw, sh) = self.warp.source_size();
+        let (cx, cy) = self.warp.to_canvas(at[0] * sw, at[1] * sh, self.crop.angle);
         point(cx - self.crop.left * w, cy - self.crop.top * h)
     }
 
@@ -299,13 +301,13 @@ impl Space {
 
     /// The photo's width over its height.
     pub fn aspect(&self) -> f32 {
-        let (w, h) = self.warp.size();
+        let (w, h) = self.warp.source_size();
         w / h.max(1.0)
     }
 
     /// A length given in widths of the photo, in world pixels (before any bending).
     pub fn in_world(&self, widths: f32) -> f32 {
-        widths * self.warp.size().0
+        widths * self.warp.source_size().0
     }
 }
 
@@ -385,13 +387,15 @@ impl Laika {
 
     /// ⇧W: open the Masks panel, or put it away.
     pub fn toggle_masking(&mut self, cx: &mut Context<Self>) {
-        if !self.has_photos() {
+        self.close_annotate(cx);
+        if !self.has_photos() || self.photo().exif.video.is_some() {
             return;
         }
         if self.masking.on {
             return self.close_masking(cx);
         }
         // One tool has the photo at a time.
+        self.close_retouch(cx);
         if self.crop_tool.is_some() {
             self.close_crop_tool(true, cx);
         }
@@ -415,6 +419,9 @@ impl Laika {
         }
         self.finish_mask_drag(cx);
         self.masking.on = false;
+        if matches!(self.target, Some(crate::target::TargetTool::PointColour(crate::point_colour_panel::ColourScope::Mask(_)))) {
+            self.cancel_point_picker(cx);
+        }
         self.masking.pending = None;
         self.masking.picking = None;
         self.masking.pointer = None;
@@ -425,6 +432,9 @@ impl Laika {
     /// What the loupe shows in place of the plain photo while the tool is on: the selected
     /// mask, tinted.
     pub fn mask_show(&self) -> Option<Show> {
+        if matches!(self.target, Some(crate::target::TargetTool::PointColour(_))) {
+            return None;
+        }
         let mask = self.selected_mask().filter(|_| self.masking.on && self.masking.overlay && self.module == Module::Develop)?;
         let (_, _, colour) = OVERLAYS[self.masking.overlay_colour.min(OVERLAYS.len() - 1)];
         let opacity = (self.masking.overlay_opacity.clamp(0.0, 100.0) * 2.55).round() as u8;
@@ -448,7 +458,15 @@ impl Laika {
     /// Select a mask (and one of its components, or its first).
     pub fn select_mask(&mut self, mask: Option<usize>, component: Option<usize>, cx: &mut Context<Self>) {
         self.finish_mask_drag(cx);
+        if self.masking.mask != mask
+            && matches!(self.target, Some(crate::target::TargetTool::PointColour(crate::point_colour_panel::ColourScope::Mask(_))))
+        {
+            self.cancel_point_picker(cx);
+        }
         self.masking.mask = mask;
+        if let Some(index) = mask {
+            self.sync_point_colours(crate::point_colour_panel::ColourScope::Mask(index), cx);
+        }
         self.masking.component = mask.map(|_| component.unwrap_or(0));
         self.masking.pending = None;
         self.masking.picking = None;
@@ -518,6 +536,12 @@ impl Laika {
         let Some(mask) = self.selected_mask() else { return };
         let masks = self.masks();
         let mut copy = masks.masks[mask].clone();
+        // A duplicate is a local adjustment mask; only the original controls transparency.
+        for part in &mut copy.components {
+            if let Shape::Detected { what, .. } = &mut part.shape && *what == Detect::CutoutSubject {
+                *what = Detect::Subject;
+            }
+        }
         copy.name = format!("{} copy", copy.name);
         let name = copy.name.clone();
         self.edit_masks(format!("mask-duplicate-{}", self.photo().history.len()), format!("Duplicate as {name}"), cx, |masks| masks.masks.insert(mask + 1, copy));
@@ -621,6 +645,46 @@ impl Laika {
         self.finder.look_again();
     }
 
+    pub(crate) fn remove_background(&mut self, cx: &mut Context<Self>) {
+        let what = Detect::CutoutSubject;
+        if !self.has_photos() || self.photo().exif.video.is_some() || !crate::imaging::detect::supported(&what) {
+            return;
+        }
+        self.set_module(Module::Develop, cx);
+        if !self.masking.on {
+            self.toggle_masking(cx);
+        }
+        self.finish_mask_drag(cx);
+        self.masking.overlay = false;
+        self.masking.pending = None;
+        self.masking.picking = None;
+        let stamp = self.source_stamp(self.selected);
+        self.finder.failed.remove(&(stamp.clone(), what.key()));
+        if let Some(index) = crate::imaging::cutout::mask_index(&self.masks()) {
+            if !self.masks().masks[index].on {
+                self.set_mask_on(index, true, cx);
+            }
+            self.select_mask(Some(index), None, cx);
+            self.masking.into = Destination::Selected(Blend::Add);
+        } else {
+            let map = crate::imaging::masks::known_map(&stamp, &what.key());
+            self.add_component(Shape::Detected { what, map, of: stamp }, Destination::NewMask, cx);
+        }
+        self.finder.look_again();
+        self.ensure_found(self.selected, cx);
+        self.request_develop(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_cutout_background(&mut self, background: crate::imaging::cutout::Background, cx: &mut Context<Self>) {
+        if self.photo().settings.cutout_background != background {
+            self.edit(cx, |photo| {
+                photo.settings.cutout_background = background;
+                photo.record("cutout-background", "Cutout background", "");
+            });
+        }
+    }
+
     /// The Object button: the next drag on the photo is a box around the thing to find.
     pub fn start_object(&mut self, cx: &mut Context<Self>) {
         self.finish_mask_drag(cx);
@@ -722,7 +786,9 @@ impl Laika {
 
     /// The source's colour at a place on the photo, for auto mask.
     fn colour_at(&self, at: [f32; 2]) -> Option<[u8; 3]> {
-        let prepared = self.preview.prepared.as_ref()?;
+        let prepared = self.preview.prepared.as_ref().filter(|_| self.preview.photo == Some(self.selected))?;
+        let positive = prepared.positive(&self.photo().settings);
+        let prepared = positive.as_deref().unwrap_or(prepared);
         let (w, h) = (prepared.width(), prepared.height());
         let light = crate::imaging::geometry::light_at(&prepared.source.rgb, (w, h), (at[0] * w as f32, at[1] * h as f32))?;
         Some(light.map(|c| c.round().clamp(0.0, 255.0) as u8))
@@ -734,7 +800,7 @@ impl Laika {
 
     /// The viewport says what the pointer is doing over the photo.
     pub(crate) fn mask_pointer(&mut self, e: &PointerInput, cx: &mut Context<Self>) {
-        if !self.masking.on || self.before {
+        if !self.masking.on || self.loupe.show_before.get() {
             return;
         }
         let Some(bounds) = self.loupe.bounds.get() else { return };
@@ -954,7 +1020,8 @@ impl Laika {
             return self.sync_mask_marks(cx);
         }
         // Another tool has the photo, or there is no photo to mask.
-        let blocked = !self.has_photos() || self.module != Module::Develop || self.crop_tool.is_some() || self.target.is_some() || self.lens_panel.guided || self.picker.on;
+        let another_target = self.target.is_some_and(|tool| !matches!(tool, crate::target::TargetTool::PointColour(_)));
+        let blocked = !self.has_photos() || self.module != Module::Develop || self.crop_tool.is_some() || another_target || self.lens_panel.guided || self.picker.on;
         if blocked {
             self.masking.on = false;
             self.masking.pending = None;
@@ -967,6 +1034,9 @@ impl Laika {
         if self.masking.mask.is_some_and(|m| m >= count) {
             self.masking.mask = count.checked_sub(1);
             self.masking.component = self.masking.mask.map(|_| 0);
+            if matches!(self.target, Some(crate::target::TargetTool::PointColour(crate::point_colour_panel::ColourScope::Mask(_)))) {
+                self.cancel_point_picker(cx);
+            }
         }
         if let Some(mask) = self.masking.mask {
             let components = self.masks().masks[mask].components.len();

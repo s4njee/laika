@@ -16,9 +16,15 @@
 //! saturation, a grade) and run through the pipeline's own colour stage to fill its table,
 //! so a profile can do what the panels can and nothing they can't.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::creative_lut::CreativeLut;
+pub use super::creative_lut::LutSpace;
+pub(crate) use super::creative_lut::MAX_BYTES as MAX_CUBE_BYTES;
 use super::curve::{Channel, PointCurve};
 use super::develop::{ColourStage, Param, Settings};
 use super::grading::{Part, Zone};
@@ -94,11 +100,113 @@ pub fn find(id: &str) -> Option<&'static ProfileInfo> {
 
 /// The profile `id` names, as the id settings keep; one that isn't known is the default.
 pub fn known(id: &str) -> &'static str {
-    find(id).map_or(DEFAULT, |profile| profile.id)
+    if let Some(info) = find(id) {
+        return info.id;
+    }
+    // Keep references from another machine so importing its settings can restore the look.
+    if id.strip_prefix("cube-").is_some_and(|hash| {
+        hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) {
+        return creative().intern(id);
+    }
+    DEFAULT
 }
 
 pub fn name(id: &str) -> &'static str {
-    find(id).map_or("Color", |profile| profile.name)
+    if let Some(info) = find(id) {
+        return info.name;
+    }
+    if id.starts_with("cube-") {
+        return creative().profiles.get(id).map_or("Missing LUT", |(name, _)| *name);
+    }
+    "Color"
+}
+
+#[derive(Default)]
+struct Registry {
+    ids: HashSet<&'static str>,
+    profiles: HashMap<&'static str, (&'static str, Arc<Lut3>)>,
+}
+
+impl Registry {
+    fn intern(&mut self, id: &str) -> &'static str {
+        if let Some(&existing) = self.ids.get(id) {
+            return existing;
+        }
+        let id = Box::leak(id.to_owned().into_boxed_str());
+        self.ids.insert(id);
+        id
+    }
+}
+
+fn creative() -> std::sync::MutexGuard<'static, Registry> {
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An imported profile and the portable data needed to recreate it.
+#[derive(Clone)]
+pub struct CreativeProfile {
+    id: String,
+    pub name: String,
+    pub space: LutSpace,
+    source: Arc<str>,
+    lut: Arc<Lut3>,
+}
+
+impl std::fmt::Debug for CreativeProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreativeProfile").field("id", &self.id).field("name", &self.name).field("space", &self.space).finish()
+    }
+}
+
+impl PartialEq for CreativeProfile {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl CreativeProfile {
+    pub fn from_cube(source: &str, fallback: &str, space: LutSpace) -> Result<Self, String> {
+        let (title, source, table) = CreativeLut::parse(source, space)?;
+        let valid = |name: &str| !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control);
+        let name = title.filter(|s| valid(s)).or_else(|| valid(fallback).then(|| fallback.to_owned()))
+            .unwrap_or_else(|| "Creative LUT".into());
+        let mut digest = Sha256::new();
+        digest.update(space.id());
+        digest.update([0]);
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(source.as_bytes());
+        let id = format!("cube-{:x}", digest.finalize());
+        Ok(Self { id, name, space, source: source.into(), lut: Arc::new(Lut3 { table: Vec::new(), creative: Some(table) }) })
+    }
+
+    pub fn id(&self) -> &'static str {
+        creative().intern(&self.id)
+    }
+
+    pub fn key(&self) -> &str {
+        &self.id
+    }
+
+    /// Publish a profile after the owning store has loaded or saved it.
+    pub fn register(&self) {
+        let mut registry = creative();
+        let id = registry.intern(&self.id);
+        registry.profiles.entry(id).or_insert_with(|| (Box::leak(self.name.clone().into_boxed_str()), self.lut.clone()));
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        json!({ "id": self.id, "name": self.name, "space": self.space.id(), "cube": &*self.source })
+    }
+
+    pub(crate) fn from_json(value: &Value) -> Option<Self> {
+        let name = value["name"].as_str()?;
+        let space = LutSpace::from_id(value["space"].as_str()?)?;
+        let profile = Self::from_cube(value["cube"].as_str()?, name, space).ok()?;
+        (value["id"].as_str()? == profile.id && name == profile.name).then_some(profile)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -110,7 +218,8 @@ const EDGE: usize = 33;
 
 /// A colour-to-colour table over display values 0 to 1, read with trilinear interpolation.
 pub struct Lut3 {
-    pub(crate) table: Vec<[f32; 3]>,
+    table: Vec<[f32; 3]>,
+    creative: Option<CreativeLut>,
 }
 
 impl Lut3 {
@@ -124,7 +233,7 @@ impl Lut3 {
                 }
             }
         }
-        Lut3 { table }
+        Lut3 { table, creative: None }
     }
 
     #[inline]
@@ -150,6 +259,9 @@ impl Lut3 {
     /// `v` with `amount` of the look on it (1 is the look as made).
     #[inline]
     pub fn apply(&self, v: [f32; 3], amount: f32) -> [f32; 3] {
+        if let Some(creative) = &self.creative {
+            return creative.apply(v, amount);
+        }
         let look = self.lookup(v);
         // Anything past white stays as far past it as it was.
         let inside = v.map(|c| c.clamp(0.0, 1.0));
@@ -165,6 +277,17 @@ impl Lut3 {
             }
         }
         out
+    }
+
+    pub(crate) fn pack_gpu(&self, values: &mut Vec<f32>) {
+        if let Some(creative) = &self.creative {
+            creative.pack(values);
+        } else {
+            // Same layout as a creative LUT. Encoding 0 selects the built-in interpolation.
+            values.extend([0.0, 0.0, EDGE as f32]);
+            values.extend([0.0; 12]);
+            values.extend(self.table.iter().flatten());
+        }
     }
 }
 
@@ -286,6 +409,9 @@ fn recipe(id: &str) -> Option<Settings> {
 /// A built-in profile's table, made the first time it is asked for. `None` for the default
 /// (which has no table) and for the camera's (see [`fit_camera`]).
 pub fn table(id: &str) -> Option<Arc<Lut3>> {
+    if id.starts_with("cube-") {
+        return creative().profiles.get(id).map(|(_, lut)| lut.clone());
+    }
     static TABLES: OnceLock<Mutex<HashMap<&'static str, Arc<Lut3>>>> = OnceLock::new();
     let id = find(id)?.id;
     let mut tables = TABLES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
@@ -548,6 +674,7 @@ mod tests {
     /// How close the camera's profile brings real RAW files to their own camera's rendering:
     /// `RAW_SAMPLES=<dir> cargo test camera_profiles_on_real_files -- --ignored --nocapture`
     /// (with `PROFILE_OUT=<dir>` it also writes ours, the camera's and the match side by side).
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
     fn camera_profiles_on_real_files() {

@@ -1,0 +1,54 @@
+name: Catalog performance
+
+on:
+  push:
+    branches: [main, laika-v2]
+    paths: ['src/**', 'vendor/mkit/**', 'assets/**', 'Cargo.*', '.github/workflows/catalog-performance.yml']
+  pull_request:
+    paths: ['src/**', 'vendor/mkit/**', 'assets/**', 'Cargo.*', '.github/workflows/catalog-performance.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  large-catalog:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      RUST_TOOLCHAIN: 1.98.0
+      CARGO_INCREMENTAL: '0'
+      LAIKA_GPU: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libclang-dev libfontconfig1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libx11-xcb-dev libwayland-dev libegl1-mesa-dev libvulkan-dev libdav1d-dev libglib2.0-dev
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+      - name: Run desktop catalog performance budgets
+        shell: bash
+        run: |
+          set -euo pipefail
+          result=0
+          for benchmark in large_catalog_performance timeline_large_catalog_performance map_large_catalog_performance album_canvas_performance similarity_large_catalog_performance; do
+            cargo +"$RUST_TOOLCHAIN" test --release --locked --bin laika "performance::tests::$benchmark" \
+              -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/catalog-performance.log" || result=1
+          done
+          exit "$result"
+      - name: Keep the timing report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: catalog-performance-${{ matrix.runner }}
+          path: ${{ runner.temp }}/catalog-performance.log

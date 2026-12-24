@@ -21,6 +21,10 @@ tar -czf "$work/Laika.tar.gz" -C "$work" Laika
 appdir=$work/Laika.AppDir
 mkdir -p "$appdir/usr" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/512x512/apps"
 mv "$stage" "$appdir/usr/bin"
+# AVIF uses dav1d. The AppImage carries this decoder so opening AVIF does not depend on a host package.
+read -r av1_library av1_path < <(ldd "$binary" | awk '$1 ~ /^libdav1d\.so\.[0-9]+$/ && $2 == "=>" && $3 ~ /^\// { print $1, $3; exit }')
+install -Dm755 "$av1_path" "$appdir/usr/lib/$av1_library"
+install -Dm644 "/usr/share/doc/libdav1d${av1_library##*.}/copyright" "$appdir/usr/bin/licenses/dav1d-copyright"
 install -m 644 "$root/packaging/linux/AppImage-NOTICES.txt" "$appdir/usr/bin/licenses/"
 install -m 755 "$root/packaging/linux/AppRun" "$appdir/"
 install -m 644 "$root/packaging/linux/dev.laika.app.desktop" "$appdir/usr/share/applications/"

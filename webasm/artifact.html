@@ -1,4 +1,4 @@
-<title>Laika Web</title>
+<title>Silverprint Web</title>
 <style>
   /* One dark screen, as the app is: its canvas fills the page, and this is only what shows
      until it does (or instead, if the module can't start). */
@@ -81,7 +81,7 @@
 
 <div id="status" role="status" aria-live="polite">
   <div>
-    <p id="status-title">Loading Laika</p>
+    <p id="status-title">Loading Silverprint</p>
     <div id="status-meter" aria-hidden="true"><span></span></div>
     <p id="status-detail">Fetching the app.</p>
   </div>
@@ -97,7 +97,7 @@
   // outside, where a slow start spends its time).
   const tell = (stage) => {
     try {
-      parent.postMessage({ laika: stage, at: Math.round(performance.now()) }, "*");
+      parent.postMessage({ silverprint: stage, at: Math.round(performance.now()) }, "*");
     } catch {}
   };
   tell("script");
@@ -165,7 +165,7 @@
   async function start() {
     try {
       const [{ default: init }, fetched, unpacker] = await Promise.all([
-        import("./pkg/laika_web.js"),
+        import("./pkg/silverprint_web.js"),
         download("./pkg/"),
         fetch("./pkg/unpack.wasm").then((response) => (response.ok ? response.arrayBuffer() : null)),
       ]);
@@ -182,20 +182,20 @@
       starting = true;
       waiting();
       // This stays up, over the app's canvas, until the app says it has drawn (`page::ready`).
-      window.addEventListener("laika-ready", () => {
+      window.addEventListener("silverprint-ready", () => {
         tell("ready");
         starting = false;
         status.hidden = true;
       }, { once: true });
       // A start that stops partway shows here, not as an empty page.
       const stopped = (event) => {
-        if (starting) fail("Laika stopped while starting", event.reason ?? event.message ?? event);
+        if (starting) fail("Silverprint stopped while starting", event.reason ?? event.message ?? event);
       };
       window.addEventListener("error", stopped);
       window.addEventListener("unhandledrejection", stopped);
       await init({ module_or_path: module });
     } catch (error) {
-      fail("Laika couldn't start here", error);
+      fail("Silverprint couldn't start here", error);
     }
   }
   start();

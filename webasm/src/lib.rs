@@ -1,4 +1,4 @@
-//! Laika's Develop module in the browser: the proof of concept (see ../plan.md).
+//! Silverprint's Develop module in the browser: the proof of concept (see ../plan.md).
 
 use std::borrow::Cow;
 

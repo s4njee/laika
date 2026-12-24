@@ -2,6 +2,7 @@
 //! import by reference, copy or move (see `ingest`), and Apple Photos libraries read in place.
 //! Nothing in a Photos library is ever written.
 
+use crate::settings::{ACCEPT_PLACE_NAMES, METADATA_PRESETS, STACK_RAW_JPEG};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -21,22 +22,25 @@ use mkit::progress::Progress as ProgressBar;
 use mkit::segmented_control::{self, Item as Segment, SegmentedControl};
 use mkit::select::{self, OptionItem, Select};
 use mkit::sheet::{OpenChanged, Sheet};
-use mkit::tag_input::TagInput;
+use mkit::tag_input::{Tag, TagInput};
 use mkit::text_field::TextField;
 
-use crate::app::{Module, Laika, format_unix, render_image, today};
+use crate::app::{Module, Laika, render_image, today};
+use crate::capture_time::CaptureTime;
+use crate::activity::{Failure, Id as ActivityId, Meter, Note};
 use crate::apple_photos::{self, ApplePhoto, LibraryContents, MediaKind, ReadError};
 use crate::assets::Icon;
 use crate::catalog::{Collection, HistoryEntry, Origin, Photo, PhotoId, Source};
+#[cfg(test)]
 use crate::db::Db;
 use crate::host;
+use crate::import_sources::ImportSource;
+use crate::import_sources::devices::{self, Device};
 use crate::imaging::{Developed, Histogram, Settings, SourceImage};
-use crate::ingest::{self, Candidate, Card, Known, Mode, Naming, Phase, Plan, Report};
+use crate::ingest::{self, Candidate, Known, Mode, Naming, Phase, Plan, Report};
 use crate::ui::{self, MONO, icon, layout, palette, theme};
 use serde_json::{Value, json};
 
-pub(crate) const FULL_DISK_ACCESS_URL: &str =
-    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles";
 /// Review-grid tile size and thumbnail resolution.
 const TILE: f32 = 112.0;
 const TILE_EDGE: u32 = 240;
@@ -45,6 +49,8 @@ const TILE_EDGE: u32 = 240;
 #[derive(Clone, PartialEq)]
 enum From {
     Paths(Vec<PathBuf>, String),
+    Volume(ImportSource),
+    Device(Device),
     ApplePhotos,
 }
 
@@ -54,13 +60,38 @@ enum Stage {
     Scanning,
     Review,
     Importing,
-    Done { summary: String, problems: Vec<String> },
+    Ejecting,
+    Done { summary: String, problems: Vec<String>, card_note: Option<Note> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportEntry {
+    Standard,
+    WelcomeFolder,
+    WelcomeApplePhotos,
 }
 
 /// The import sheet's content.
+#[derive(Default)]
+pub(crate) struct ImportEdits {
+    pub(crate) develop: Option<String>,
+    pub(crate) keywords: Vec<String>,
+    pub(crate) metadata: Option<crate::photo_metadata::Values>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl ImportEdits {
+    pub(crate) fn watched(develop: Option<String>, metadata: Option<crate::photo_metadata::Values>) -> Self {
+        Self { develop, metadata, ..Default::default() }
+    }
+}
+
 pub struct ImportView {
     app: WeakEntity<Laika>,
-    cards: Vec<Card>,
+    sources: Vec<ImportSource>,
+    devices: Vec<Device>,
+    device_listing: Option<devices::Listing>,
+    scan_error: Option<String>,
     apple_library: Option<PathBuf>,
     apple_status: Option<(String, bool)>,
     /// Go on following the Photos library once it is imported (see `photos_sync`).
@@ -75,13 +106,28 @@ pub struct ImportView {
     thumbs_pending: HashSet<usize>,
     thumb_workers: usize,
     // Options.
+    welcome_folder: bool,
     mode: Mode,
     mode_control: Entity<SegmentedControl>,
     destination: Option<PathBuf>,
-    dated: Entity<Checkbox>,
-    naming: Entity<Select>,
+    date_pattern: Entity<TextField>,
+    naming: Entity<TextField>,
+    initial_naming: Naming,
     custom_name: Entity<TextField>,
+    second_copy: Entity<Checkbox>,
+    second_folder: Option<PathBuf>,
+    verify_copies: Entity<Checkbox>,
+    pair_raw_jpeg: Entity<Checkbox>,
+    stack_cover: Entity<Select>,
+    ignore_patterns: Entity<TextField>,
+    minimum_kb: Entity<TextField>,
+    hide_folders: Entity<Checkbox>,
+    include_video: Entity<Checkbox>,
+    open_card: Entity<Checkbox>,
+    eject_card: Entity<Checkbox>,
+    last_scan: Option<ingest::ScanOptions>,
     preset: Entity<Select>,
+    metadata_preset: Entity<Select>,
     keywords: Entity<TagInput>,
     skip_duplicates: Entity<Checkbox>,
     /// Build smart previews of what was imported, once it is in the catalog.
@@ -99,24 +145,32 @@ impl ImportView {
         known: Known,
         saved: Option<Value>,
         develop_presets: Vec<(String, String)>,
+        metadata_presets: Vec<String>,
+        stack_default: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         // Start from the options last used with this catalog, as Lightroom does.
         let saved = saved.unwrap_or(Value::Null);
         let text = |key: &str| saved.get(key).and_then(Value::as_str).map(str::to_string);
         let flag = |key: &str, default: bool| saved.get(key).and_then(Value::as_bool).unwrap_or(default);
-        let mode = match text("mode").as_deref() {
-            Some("copy") => Mode::Copy,
-            Some("move") => Mode::Move,
-            _ => Mode::Add,
-        };
-        let mode_id = mode_id(mode);
-        let naming_id = text("naming").unwrap_or_else(|| "original".into());
+        let mode = text("mode").as_deref().and_then(Mode::from_id).unwrap_or_default();
+        let mode_id = mode.id();
         let custom_text = text("custom_name").unwrap_or_default();
+        let initial_naming = text("name_template").map_or_else(
+            || Naming::from_id(text("naming").as_deref().unwrap_or_default(), &custom_text),
+            |pattern| Naming::Template { pattern, text: custom_text.clone() },
+        );
         let preset_id = text("preset")
             .filter(|id| develop_presets.iter().any(|(known, _)| known == id))
             .unwrap_or_else(|| "none".into());
-        let (dated_on, skip_on) = (flag("dated_folders", true), flag("skip_duplicates", true));
+        let date_pattern = text("date_pattern").unwrap_or_else(|| {
+            if flag("dated_folders", true) { ingest::DATED_PATTERN.into() } else { String::new() }
+        });
+        let field = |cx: &mut Context<Self>, label, value: &str| cx.new(|cx| {
+            let mut input = TextField::new(cx).with_label(label).with_placeholder(label);
+            input.set_value(value, cx);
+            input
+        });
         let mode_control = cx.new(|_| {
             SegmentedControl::controlled(
                 "Import as",
@@ -128,31 +182,43 @@ impl ImportView {
                 Some(mode_id.into()),
             )
         });
-        let dated = cx.new(|_| Checkbox::new("Into dated folders", dated_on));
-        let naming = cx.new(|_| {
-            Select::controlled(
-                "File names",
-                vec![
-                    OptionItem::new("original", "Original name"),
-                    OptionItem::new("date", "Date + original name"),
-                    OptionItem::new("custom", "Custom name + number"),
-                ],
-                Some(naming_id),
-            )
-        });
-        let custom_name = cx.new(|cx| {
-            let mut field = TextField::new(cx).with_placeholder("Custom name");
-            field.set_value(custom_text, cx);
-            field
-        });
+        let date_pattern = field(cx, "Dated folder pattern", &date_pattern);
+        let naming = field(cx, "Filename template", initial_naming.pattern());
+        let custom_name = field(cx, "Custom text", &custom_text);
+        let ignore_patterns = field(cx, "Ignore filename patterns", &text("ignore_patterns").unwrap_or_default());
+        let minimum_kb = field(cx, "Minimum file size (KiB)", &saved["minimum_kb"].as_u64().unwrap_or_default().to_string());
+        let second_copy = cx.new(|_| Checkbox::new("Make a second copy", flag("second_copy", false)));
+        let verify_copies = cx.new(|_| Checkbox::new("Verify copies", flag("verify_copies", true)));
+        let pair_raw_jpeg = cx.new(|_| Checkbox::new("Stack RAW and JPEG", flag("pair_raw_jpeg", stack_default)));
+        let stack_cover = cx.new(|_| Select::controlled("RAW and JPEG stack cover",
+            vec![OptionItem::new("raw", "RAW on top"), OptionItem::new("jpeg", "JPEG on top")],
+            Some(if flag("jpeg_on_top", false) { "jpeg" } else { "raw" }.into())));
+        let hide_folders = cx.new(|_| Checkbox::new("Ignore hidden folders", flag("hide_folders", true)));
+        let include_video = cx.new(|_| Checkbox::new("Include video", flag("include_video", true)));
+        let open_card = cx.new(|_| Checkbox::new("Open Import for new cards", flag("open_card", false)));
+        let eject_card = cx.new(|_| Checkbox::new("Eject card after import", flag("eject_card", false)));
         let mut presets = vec![OptionItem::new("none", "None")];
         presets.extend(develop_presets.into_iter().map(|(id, name)| OptionItem::new(id, name)));
         let preset = cx.new(|_| Select::controlled("Develop preset", presets, Some(preset_id)));
-        let keywords = cx.new(|_| TagInput::new("Keywords").placeholder("Add keywords"));
-        let skip_duplicates = cx.new(|_| Checkbox::new("Don't import suspected duplicates", skip_on));
+        let selected = text("metadata_preset").filter(|id| metadata_presets.contains(id)).unwrap_or_default();
+        let mut options = vec![OptionItem::new("", "None")];
+        options.extend(metadata_presets.into_iter().map(|name| OptionItem::new(name.clone(), name)));
+        let metadata_preset = cx.new(|_| Select::controlled("Metadata preset", options, Some(selected)));
+        let terms: Vec<&str> = match &saved["keywords"] {
+            Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
+            Value::String(value) => value.split(',').map(str::trim).filter(|term| !term.is_empty()).collect(),
+            _ => Vec::new(),
+        };
+        let keywords = cx.new(|cx| {
+            let mut input = TagInput::new("Keywords").placeholder("Add keywords");
+            input.set_tags(terms.into_iter().map(Tag::new).collect(), cx);
+            input
+        });
+        let skip_duplicates = cx.new(|_| Checkbox::new("Don't import suspected duplicates", flag("skip_duplicates", true)));
         let smart_previews = cx.new(|_| Checkbox::new("Build smart previews", flag("smart_previews", false)));
         let follow = cx.new(|_| Checkbox::new("Keep this catalog in sync with the library", true));
-        let subscriptions = vec![
+        #[allow(unused_mut)]
+        let mut subscriptions = vec![
             cx.subscribe(&mode_control, |view, control, e: &segmented_control::ValueChanged, cx| {
                 view.mode = match e.0.as_deref() {
                     Some("copy") => Mode::Copy,
@@ -162,11 +228,25 @@ impl ImportView {
                 control.update(cx, |c, cx| c.set_value(e.0.clone(), cx));
                 cx.notify();
             }),
-            cx.subscribe(&naming, |_, select, e: &select::ValueChanged, cx| {
+            cx.subscribe(&stack_cover, |_, select, e: &select::ValueChanged, cx| {
                 select.update(cx, |s, cx| s.set_value(e.0.clone(), cx));
                 cx.notify();
             }),
+            cx.subscribe(&open_card, |view, _, e: &checkbox::ChangeRequested, cx| {
+                view.app.update(cx, |app, cx| app.remember_card_dialog(e.0, cx)).ok();
+            }),
+            cx.subscribe(&naming, |_, _, _: &mkit::text_field::InputChanged, cx| cx.notify()),
+            cx.subscribe(&date_pattern, |_, _, _: &mkit::text_field::InputChanged, cx| cx.notify()),
+            cx.subscribe(&ignore_patterns, |_, _, _: &mkit::text_field::InputChanged, cx| cx.notify()),
+            cx.subscribe(&minimum_kb, |_, _, _: &mkit::text_field::InputChanged, cx| cx.notify()),
+            cx.subscribe(&hide_folders, |_, _, _: &checkbox::ChangeRequested, cx| cx.notify()),
+            cx.subscribe(&include_video, |_, _, _: &checkbox::ChangeRequested, cx| cx.notify()),
+            cx.subscribe(&second_copy, |_, _, _: &checkbox::ChangeRequested, cx| cx.notify()),
+            cx.subscribe(&pair_raw_jpeg, |_, _, _: &checkbox::ChangeRequested, cx| cx.notify()),
             cx.subscribe(&preset, |_, select, e: &select::ValueChanged, cx| {
+                select.update(cx, |s, cx| s.set_value(e.0.clone(), cx));
+            }),
+            cx.subscribe(&metadata_preset, |_, select, e: &select::ValueChanged, cx| {
                 select.update(cx, |s, cx| s.set_value(e.0.clone(), cx));
             }),
             cx.subscribe(&skip_duplicates, |view, _, e: &checkbox::ChangeRequested, cx| {
@@ -179,9 +259,16 @@ impl ImportView {
                 cx.notify();
             }),
         ];
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(owner) = app.upgrade() {
+            subscriptions.push(cx.observe(&owner, |_, _, cx| cx.notify()));
+        }
         Self {
             app,
-            cards: ingest::cards(),
+            sources: Vec::new(),
+            devices: Vec::new(),
+            device_listing: None,
+            scan_error: None,
             apple_library: apple_photos::default_library(),
             apple_status: None,
             follow,
@@ -194,13 +281,28 @@ impl ImportView {
             thumbs: HashMap::new(),
             thumbs_pending: HashSet::new(),
             thumb_workers: 0,
+            welcome_folder: false,
             mode,
             mode_control,
             destination: text("destination").map(PathBuf::from),
-            dated,
+            date_pattern,
             naming,
+            initial_naming,
             custom_name,
+            second_copy,
+            second_folder: text("second_folder").map(PathBuf::from),
+            verify_copies,
+            pair_raw_jpeg,
+            stack_cover,
+            ignore_patterns,
+            minimum_kb,
+            hide_folders,
+            include_video,
+            open_card,
+            eject_card,
+            last_scan: None,
             preset,
+            metadata_preset,
             keywords,
             skip_duplicates,
             smart_previews,
@@ -212,32 +314,106 @@ impl ImportView {
     }
 
     fn busy(&self) -> bool {
-        matches!(self.stage, Stage::Scanning | Stage::Importing)
+        matches!(self.stage, Stage::Scanning | Stage::Importing | Stage::Ejecting)
     }
 
     /// Look for photos under `paths` and show them for review.
     pub fn scan(&mut self, paths: Vec<PathBuf>, label: String, cx: &mut Context<Self>) {
-        if self.busy() {
-            return;
+        let from = From::Paths(paths.clone(), label);
+        self.scan_from(paths, from, cx);
+    }
+
+    fn scan_volume(&mut self, source: ImportSource, cx: &mut Context<Self>) {
+        self.scan_from(vec![source.folder.clone()], From::Volume(source), cx);
+    }
+
+    pub(crate) fn set_import_sources(&mut self, sources: Vec<ImportSource>, cx: &mut Context<Self>) {
+        self.sources = sources;
+        if matches!(self.stage, Stage::Importing) && !self.source_available() {
+            self.cancel.store(true, Ordering::Relaxed);
         }
+        cx.notify();
+    }
+
+    fn source_available(&self) -> bool {
+        match &self.from {
+            Some(From::Volume(source)) => self.sources.contains(source),
+            Some(From::Device(source)) => self.devices.iter().any(|device| device.same_device(source)),
+            _ => true,
+        }
+    }
+
+    #[cfg(all(not(test), any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    pub(crate) fn set_import_devices(&mut self, devices: Vec<Device>, cx: &mut Context<Self>) {
+        self.devices = devices;
+        if matches!(self.from, Some(From::Device(_))) && !self.source_available() {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.device_listing = None;
+            if matches!(self.stage, Stage::Review) {
+                self.scan_error = Some("Reconnect the device and select it again.".into());
+                self.review_scan(Vec::new(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn begin_scan(&mut self, from: From, cx: &mut Context<Self>) -> Option<ingest::ScanOptions> {
+        if self.busy() {
+            return None;
+        }
+        let options = match self.scan_options(cx) {
+            Ok(options) => options,
+            Err(error) => {
+                self.app.update(cx, |app, cx| app.show_notice(error, cx)).ok();
+                return None;
+            }
+        };
+        self.last_scan = Some(options.clone());
         self.cancel = Arc::new(AtomicBool::new(false));
-        self.from = Some(From::Paths(paths.clone(), label));
+        self.from = Some(from);
+        self.scan_error = None;
+        self.device_listing = None;
         self.stage = Stage::Scanning;
         self.thumbs.clear();
         self.thumbs_pending.clear();
+        cx.notify();
+        Some(options)
+    }
+
+    fn review_scan(&mut self, found: Vec<Candidate>, cx: &mut Context<Self>) {
+        let skip = self.skip_duplicates.read(cx).is_checked();
+        self.suspected = found.iter().map(|c| self.known.suspected(c)).collect();
+        self.included = self.suspected.iter().map(|s| !(skip && *s)).collect();
+        self.candidates = Rc::new(found);
+        self.stage = Stage::Review;
+        cx.notify();
+    }
+
+    fn scan_device(&mut self, device: Device, cx: &mut Context<Self>) {
+        let Some(options) = self.begin_scan(From::Device(device.clone()), cx) else { return };
         let cancel = self.cancel.clone();
-        let job = cx.background_executor().spawn(async move { ingest::scan(&paths, &cancel) });
+        cx.spawn(async move |view, cx| {
+            let found = devices::scan(device, options, cancel.clone(), cx).await;
+            view.update(cx, |view, cx| match found {
+                Ok((candidates, listing)) if !cancel.load(Ordering::Relaxed) => {
+                    view.device_listing = Some(listing);
+                    view.review_scan(candidates, cx);
+                }
+                other => {
+                    view.scan_error = Some(other.err().unwrap_or_else(|| "The device disconnected.".into()));
+                    view.review_scan(Vec::new(), cx);
+                }
+            }).ok();
+        }).detach();
+    }
+
+    fn scan_from(&mut self, paths: Vec<PathBuf>, from: From, cx: &mut Context<Self>) {
+        let Some(options) = self.begin_scan(from, cx) else { return };
+        let cancel = self.cancel.clone();
+        let job = cx.background_executor().spawn(async move { ingest::scan_with(&paths, &options, &cancel) });
         cx.spawn(async move |view, cx| {
             let found = job.await;
-            view.update(cx, |view, cx| {
-                let skip = view.skip_duplicates.read(cx).is_checked();
-                view.suspected = found.iter().map(|c| view.known.suspected(c)).collect();
-                view.included = view.suspected.iter().map(|s| !(skip && *s)).collect();
-                view.candidates = Rc::new(found);
-                view.stage = Stage::Review;
-                cx.notify();
-            })
-            .ok();
+            view.update(cx, |view, cx| view.review_scan(found, cx)).ok();
         })
         .detach();
         cx.notify();
@@ -261,7 +437,7 @@ impl ImportView {
         .detach();
     }
 
-    fn choose_destination(&mut self, cx: &mut Context<Self>) {
+    fn choose_destination(&mut self, second: bool, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -271,7 +447,8 @@ impl ImportView {
         cx.spawn(async move |view, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             view.update(cx, |view, cx| {
-                view.destination = paths.into_iter().next();
+                let destination = if second { &mut view.second_folder } else { &mut view.destination };
+                *destination = paths.into_iter().next();
                 cx.notify();
             })
             .ok();
@@ -283,21 +460,74 @@ impl ImportView {
         self.included.iter().filter(|i| **i).count()
     }
 
-    fn plan(&self, cx: &Context<Self>) -> Result<Plan, String> {
-        let naming = match self.naming.read(cx).value() {
-            Some("date") => Naming::DateAndOriginal,
-            Some("custom") => Naming::Custom(self.custom_name.read(cx).text().to_string()),
-            _ => Naming::Original,
+    fn scan_options(&self, cx: &Context<Self>) -> Result<ingest::ScanOptions, String> {
+        let minimum = self.minimum_kb.read(cx).text().trim();
+        let minimum_kb = if minimum.is_empty() { 0 } else {
+            minimum.parse::<u64>().map_err(|_| "Enter a whole file size in KiB.")?
         };
-        if self.mode != Mode::Add && self.destination.is_none() {
+        Ok(ingest::ScanOptions {
+            minimum_kb,
+            patterns: self.ignore_patterns.read(cx).text().to_owned(),
+            hide_folders: self.hide_folders.read(cx).is_checked(),
+            video: self.include_video.read(cx).is_checked(),
+        })
+    }
+
+    fn refresh_scan(&mut self, cx: &mut Context<Self>) {
+        match self.from.clone() {
+            Some(From::Paths(paths, label)) => self.scan(paths, label, cx),
+            Some(From::Volume(source)) => self.scan_volume(source, cx),
+            Some(From::Device(source)) if self.source_available() => self.scan_device(source, cx),
+            _ => {}
+        }
+    }
+
+    fn import_mode(&self) -> Mode {
+        match self.from {
+            Some(From::Device(_)) => Mode::Copy,
+            _ if self.welcome_folder => Mode::Add,
+            _ => self.mode,
+        }
+    }
+
+    fn plan(&self, cx: &Context<Self>) -> Result<Plan, String> {
+        let mode = self.import_mode();
+        let include_motion = self.include_video.read(cx).is_checked();
+        let skip_duplicates = self.skip_duplicates.read(cx).is_checked();
+        if mode == Mode::Add {
+            return Ok(Plan { skip_duplicates, include_motion, ..Default::default() });
+        }
+        if self.destination.is_none() {
             return Err("Choose a destination folder to copy or move into.".into());
         }
+        let pattern = self.naming.read(cx).text().trim();
+        let text = self.custom_name.read(cx).text();
+        if pattern.is_empty() || !crate::filename::valid(pattern, crate::filename::FILE_TOKENS) {
+            return Err("Enter a filename template using the listed tokens.".into());
+        }
+        let naming = if pattern == self.initial_naming.pattern() && text == self.initial_naming.prefix() {
+            self.initial_naming.clone()
+        } else {
+            Naming::Template { pattern: pattern.to_owned(), text: text.to_owned() }
+        };
+        let date_pattern = self.date_pattern.read(cx).text().trim();
+        if !crate::filename::valid_folder(date_pattern) {
+            return Err("Use a relative folder pattern with the listed date tokens.".into());
+        }
+        let backup = if self.second_copy.read(cx).is_checked() {
+            Some(self.second_folder.clone().ok_or("Choose the destination for the second copy.")?)
+        } else { None };
         Ok(Plan {
-            mode: self.mode,
+            mode,
             destination: self.destination.clone(),
-            dated_folders: self.dated.read(cx).is_checked(),
+            dated_folders: !date_pattern.is_empty(),
+            date_pattern: Some(date_pattern.to_owned()),
             naming,
-            skip_duplicates: self.skip_duplicates.read(cx).is_checked(),
+            skip_duplicates,
+            backup,
+            verify: self.verify_copies.read(cx).is_checked(),
+            source_is_staged: matches!(self.from, Some(From::Device(_))),
+            include_motion,
         })
     }
 
@@ -307,56 +537,109 @@ impl ImportView {
             self.close_sheet(cx);
             return;
         }
-        if !matches!(self.stage, Stage::Review) || self.selected_count() == 0 {
+        if !matches!(self.stage, Stage::Review) || self.selected_count() == 0 || !self.source_available() {
             return;
         }
+        let scan = match self.scan_options(cx) {
+            Ok(scan) if Some(&scan) == self.last_scan.as_ref() => scan,
+            _ => {
+                self.refresh_scan(cx);
+                return;
+            }
+        };
         let plan = match self.plan(cx) {
             Ok(plan) => plan,
-            Err(_) => {
-                self.app.update(cx, |app, cx| app.show_notice(message_for(&self.destination), cx)).ok();
+            Err(error) => {
+                self.app.update(cx, |app, cx| app.show_notice(error, cx)).ok();
                 return;
             }
         };
         let chosen: Vec<Candidate> =
             self.candidates.iter().zip(&self.included).filter(|(_, i)| **i).map(|(c, _)| c.clone()).collect();
         let preset = self.preset.read(cx).value().filter(|id| *id != "none").map(str::to_string);
-        let keywords: Vec<String> = self.keywords.read(cx).tags().iter().map(|t| t.value.clone()).collect();
+        let keywords = self.keywords.read(cx).tags().iter().map(|t| t.value.clone()).collect();
+        let name = self.metadata_preset.read(cx).value().filter(|id| !id.is_empty()).map(str::to_owned);
+        let metadata = name.as_ref().and_then(|name| self.app.upgrade()?.read(cx).prefs.get(&METADATA_PRESETS).get(name).cloned());
+        let edits = ImportEdits { develop: preset.clone(), keywords, metadata };
         let smart_previews = self.smart_previews.read(cx).is_checked();
+        let pair_raw_jpeg = self.pair_raw_jpeg.read(cx).is_checked();
+        let jpeg_on_top = self.stack_cover.read(cx).value() == Some("jpeg");
+        let eject = self.eject_card.read(cx).is_checked();
+        let template = self.naming.read(cx).text().trim();
+        let custom = self.custom_name.read(cx).text();
+        let use_legacy = template == self.initial_naming.pattern() && custom == self.initial_naming.prefix();
         let options = json!({
-            "mode": mode_id(plan.mode),
-            "destination": plan.destination.as_ref().map(|d| d.to_string_lossy()),
-            "dated_folders": plan.dated_folders,
-            "naming": self.naming.read(cx).value(),
-            "custom_name": self.custom_name.read(cx).text(),
+            "mode": self.mode.id(),
+            "destination": self.destination.as_ref().map(|d| d.to_string_lossy()),
+            "date_pattern": self.date_pattern.read(cx).text().trim(),
+            "naming": if use_legacy { self.initial_naming.id() } else { "template" },
+            "name_template": (!use_legacy || self.initial_naming.id() == "template").then_some(template),
+            "custom_name": custom,
             "preset": preset,
+            "metadata_preset": name,
+            "keywords": edits.keywords,
             "skip_duplicates": plan.skip_duplicates,
             "smart_previews": smart_previews,
+            "pair_raw_jpeg": pair_raw_jpeg,
+            "jpeg_on_top": jpeg_on_top,
+            "ignore_patterns": scan.patterns,
+            "minimum_kb": scan.minimum_kb,
+            "hide_folders": scan.hide_folders,
+            "include_video": scan.video,
+            "open_card": self.open_card.read(cx).is_checked(),
+            "eject_card": eject,
+            "second_copy": self.second_copy.read(cx).is_checked(),
+            "second_folder": self.second_folder.as_ref().map(|path| path.to_string_lossy()),
+            "verify_copies": self.verify_copies.read(cx).is_checked(),
         });
-        self.app.update(cx, |app, cx| app.save_import_options(&options, cx)).ok();
+        if !self.welcome_folder {
+            self.app.update(cx, |app, cx| app.save_import_options(&options, cx)).ok();
+        }
         self.cancel = Arc::new(AtomicBool::new(false));
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) =
-            ingest::Progress { phase: Phase::Importing, done: 0, total: chosen.len() };
+            ingest::Progress {
+                phase: if self.device_listing.is_some() { Phase::Transferring } else { Phase::Importing },
+                done: 0,
+                total: chosen.len(),
+            };
+        let Ok(Some((generation, activity, treatment))) = self.app.update(cx, |app, cx| {
+            if app.activity.running("Import") { return None; }
+            let activity = app.start_activity("Import", Meter::Import(self.progress.clone(), self.cancel.clone()), cx);
+            Some((app.generation, activity, crate::develop_defaults::ImportDevelop::new(app)))
+        }) else { return };
         self.stage = Stage::Importing;
         let (cancel, progress, known) = (self.cancel.clone(), self.progress.clone(), self.known.clone());
         let job_plan = plan.clone();
-        let job = cx.background_executor().spawn(async move {
-            let set = |p| *progress.lock().unwrap_or_else(|e| e.into_inner()) = p;
-            let mut report = ingest::run(&chosen, &job_plan, &known, &cancel, &set);
-            // Build previews now so the grid is ready the moment the import lands.
-            let total = report.imported.len();
-            for (i, file) in report.imported.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
+        let card_root = self.card_source().and_then(ImportSource::card_root).map(Path::to_path_buf);
+        let listing = self.device_listing.take();
+        let job = cx.spawn(async move |_, cx| {
+            let (chosen, failed) = if let Some(listing) = listing.as_ref() {
+                listing.prepare(chosen, cancel.clone(), cx, progress.clone()).await
+            } else {
+                (chosen, Vec::new())
+            };
+            cx.background_executor().spawn(async move {
+                let set = |p| *progress.lock().unwrap_or_else(|e| e.into_inner()) = p;
+                let mut report = ingest::run(&chosen, &job_plan, &known, &cancel, &set);
+                report.failed.extend(failed);
+                report.pair_raw_jpeg = Some(pair_raw_jpeg);
+                report.jpeg_on_top = Some(jpeg_on_top);
+                // Prepare the RAW starting point and cache previews before the photos appear.
+                let total = report.imported.len();
+                treatment.prepare_files(&mut report, &cancel, |i, file| {
+                    set(ingest::Progress { phase: Phase::Previews, done: i, total });
+                    let _ = crate::thumbs::cache_preview(&Origin::File { path: file.path.clone() });
+                });
+                if cancel.load(Ordering::Relaxed) && !report.cancelled {
+                    ingest::rollback(&mut report, &job_plan);
+                    report.cancelled = true;
                 }
-                set(ingest::Progress { phase: Phase::Previews, done: i, total });
-                let _ = crate::thumbs::cache_preview(&Origin::File { path: file.path.clone() });
-            }
-            if cancel.load(Ordering::Relaxed) && !report.cancelled {
-                ingest::rollback(&report.imported, job_plan.destination.as_deref());
-                report.imported.clear();
-                report.cancelled = true;
-            }
-            report
+                let card_check = card_root.map(|root| {
+                    set(ingest::Progress { phase: Phase::CheckingCard, done: 0, total: 0 });
+                    ingest::check_card(&root, &job_plan, &report, &cancel)
+                });
+                (report, card_check)
+            }).await
         });
         // Repaint the progress bar while the job runs.
         self.poll = Some(cx.spawn(async move |view, cx| {
@@ -367,9 +650,11 @@ impl ImportView {
                 }
             }
         }));
-        cx.spawn(async move |view, cx| {
-            let report = job.await;
-            view.update(cx, |view, cx| view.finish(report, plan, preset, keywords, smart_previews, cx)).ok();
+        // Keep the importer alive if its sheet is put away while the worker still owns copies.
+        let view = cx.entity();
+        cx.spawn(async move |_, cx| {
+            let (report, card_check) = job.await;
+            view.update(cx, |view, cx| view.finish(report, card_check, plan, edits, smart_previews, generation, activity, cx));
         })
         .detach();
         cx.notify();
@@ -398,84 +683,226 @@ impl ImportView {
         cx.notify();
     }
 
+    fn card_source(&self) -> Option<&ImportSource> {
+        match &self.from {
+            Some(From::Volume(card)) if card.card_root().is_some() => Some(card),
+            _ => None,
+        }
+    }
+
+    fn card_in_use(&self, card: &ImportSource, plan: &Plan, cx: &Context<Self>) -> bool {
+        plan.backup.as_deref().is_some_and(|path| card.contains(path))
+            || self.app.upgrade().is_some_and(|app| {
+                let app = app.read(cx);
+                card.contains(&app.catalog_path) || app.catalog.photos().iter()
+                    .any(|photo| photo.origin.path().is_some_and(|path| card.contains(path)))
+            })
+    }
+
     fn finish(
         &mut self,
-        report: Report,
+        mut report: Report,
+        mut card_check: Option<Result<(), String>>,
         plan: Plan,
-        preset: Option<String>,
-        keywords: Vec<String>,
+        edits: ImportEdits,
         smart_previews: bool,
+        generation: u64,
+        activity: Option<ActivityId>,
         cx: &mut Context<Self>,
     ) {
         self.poll = None;
         let mut problems: Vec<String> = report
             .failed
             .iter()
-            .map(|(path, why)| format!("{}: {why}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()))
+            .map(|(path, why)| ingest::import_failure(path, why))
             .collect();
-        if report.cancelled {
-            self.stage = Stage::Done { summary: "Import cancelled. Nothing was imported or left behind.".into(), problems };
-            cx.notify();
+        let mut failures: Vec<_> = report.failed.iter().map(|(path, why)| Failure::file(path.clone(), why.clone())).collect();
+        let current = self.app.upgrade().is_some_and(|app| app.read(cx).generation == generation);
+        if !current || !self.source_available() || report.cancelled || self.cancel.load(Ordering::Relaxed) {
+            ingest::rollback(&mut report, &plan);
+            let summary = if current && !self.source_available() {
+                let reason = "The import source disconnected. Reconnect it and import again.";
+                failures.push(Failure::new(None, "Import source", reason));
+                "Import stopped when the source disconnected."
+            } else { "Import cancelled. No files were added." };
+            let card_check = card_check.map(|_| Err("The import stopped before it was recorded.".into()));
+            self.finish_file_activity(activity, summary.into(), problems, failures, card_check, cx);
             return;
         }
         let committed = self
             .app
-            .update(cx, |app, cx| app.commit_file_import(&report, preset, keywords, cx))
+            .update(cx, |app, cx| app.commit_file_import(&report, edits, Module::Library, cx))
             .unwrap_or_else(|_| Err("The window closed".into()));
         let summary = match committed {
             Ok(count) => {
                 if plan.mode == Mode::Move {
-                    problems.extend(
-                        ingest::finish_move(&report.imported)
-                            .into_iter()
-                            .map(|(path, why)| format!("Couldn't remove original {}: {why}", path.display())),
-                    );
+                    for (path, why) in ingest::finish_move(&report, &plan) {
+                        let reason = format!("Couldn't remove the original ({why}). Check the imported copy before removing the original manually.");
+                        problems.push(format!("{}: {reason}", path.display()));
+                        failures.push(Failure::file(path, reason));
+                        if let Some(check @ Ok(())) = &mut card_check {
+                            *check = Err("Some originals couldn’t be removed from the card.".into());
+                        }
+                    }
                 }
                 if smart_previews {
                     // In the background, from the files where the import left them: the photos
                     // are in the catalog and usable meanwhile.
-                    let imported = report.imported.iter().map(|file| Origin::File { path: file.path.clone() }).collect();
-                    self.app.update(cx, |app, cx| app.build_smart_previews_for(imported, cx)).ok();
+                    let imported = report.imported.iter().filter(|file| file.info.exif.video.is_none())
+                        .map(|file| Origin::File { path: file.path.clone() }).collect();
+                    self.app.update(cx, |app, cx| app.build_smart_previews_for(imported, true, cx)).ok();
                 }
                 let verb = match plan.mode {
                     Mode::Add => "Added",
                     Mode::Copy => "Copied and added",
                     Mode::Move => "Moved and added",
                 };
-                let mut summary = format!("{verb} {count} photo{}", plural(count));
+                let videos = report.imported.iter().filter(|file| file.info.exif.video.is_some()).count();
+                let photos = count.saturating_sub(videos);
+                let mut summary = match (photos, videos) {
+                    (0, n) if n > 0 => format!("{verb} {n} video{}", plural(n)),
+                    (n, 0) => format!("{verb} {n} photo{}", plural(n)),
+                    (n, clips) => format!("{verb} {n} photo{} and {clips} video{}", plural(n), plural(clips)),
+                };
+                if !report.backups.is_empty() {
+                    summary.push_str(&format!(" · {} second cop{}", report.backups.len(),
+                        if report.backups.len() == 1 { "y" } else { "ies" }));
+                }
                 if !report.duplicates.is_empty() {
                     summary.push_str(&format!(" · {} duplicate{} skipped", report.duplicates.len(), plural(report.duplicates.len())));
                 }
                 if !report.failed.is_empty() {
-                    summary.push_str(&format!(" · {} couldn't be read", report.failed.len()));
+                    summary.push_str(&format!(" · {} failed", report.failed.len()));
+                }
+                let card = self.card_source();
+                let in_use = card.is_some_and(|card| self.card_in_use(card, &plan, cx));
+                if in_use && let Some(check @ Ok(())) = &mut card_check {
+                    *check = Err("The card still holds files used by this catalog or a second copy.".into());
+                }
+                if self.welcome_folder && count > 0 {
+                    self.app.update(cx, |app, cx| {
+                        app.set_module(Module::Develop, cx);
+                        if problems.is_empty() {
+                            app.show_notice(summary.clone(), cx);
+                        }
+                    }).ok();
+                    if problems.is_empty() {
+                        self.finish_file_activity(activity, summary, problems, failures, card_check, cx);
+                        self.close_sheet(cx);
+                        return;
+                    }
+                }
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if count > 0 && plan.mode != Mode::Add && problems.is_empty()
+                    && self.eject_card.read(cx).is_checked()
+                    && let Some(card) = card
+                {
+                    let card = card.clone();
+                    if in_use {
+                        let reason = "The card still holds files used by this catalog or a second copy.";
+                        problems.push(reason.into());
+                        failures.push(Failure::new(None, "Card ejection", reason));
+                    } else {
+                        self.stage = Stage::Ejecting;
+                        let job = cx.background_executor().spawn(async move { card.eject() });
+                        let view = cx.entity();
+                        cx.spawn(async move |_, cx| {
+                            let outcome = job.await;
+                            view.update(cx, |view, cx| {
+                                match outcome {
+                                    Ok(()) => summary.push_str(" · Card ready to remove"),
+                                    Err(reason) => {
+                                        if let Some(check @ Ok(())) = &mut card_check {
+                                            *check = Err("The card couldn’t be ejected.".into());
+                                        }
+                                        problems.push(reason.clone());
+                                        failures.push(Failure::new(None, "Card ejection", reason));
+                                    }
+                                }
+                                view.finish_file_activity(activity, summary, problems, failures, card_check, cx);
+                            });
+                        }).detach();
+                        cx.notify();
+                        return;
+                    }
                 }
                 summary
             }
             Err(error) => {
-                ingest::rollback(&report.imported, plan.destination.as_deref());
-                format!("The catalog couldn't record the import, so nothing was imported: {error}")
+                ingest::rollback(&mut report, &plan);
+                if let Some(check) = &mut card_check {
+                    *check = Err("The catalog couldn’t record the import.".into());
+                }
+                let reason = format!("The catalog couldn't record the import ({error}). Check that the catalog folder is writable, then try again.");
+                problems.push(reason.clone());
+                failures.push(Failure::new(None, "Catalog", reason));
+                "Import could not be recorded".into()
             }
         };
-        self.stage = Stage::Done { summary, problems };
+        self.finish_file_activity(activity, summary, problems, failures, card_check, cx);
+    }
+
+    fn finish_file_activity(
+        &mut self,
+        activity: Option<ActivityId>,
+        summary: String,
+        problems: Vec<String>,
+        failures: Vec<Failure>,
+        card_check: Option<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let card_note = card_check.zip(self.card_source()).map(|(result, card)| {
+            let (subject, detail) = match result {
+                Ok(()) => ("Safe to format", "This import verified copies of all files on the card.".into()),
+                Err(reason) => ("Do not format", reason),
+            };
+            Note { subject: subject.into(), detail: format!("{} · {detail}", card.name) }
+        });
+        self.app.update(cx, |app, cx| {
+            app.activity_notes(activity, card_note.clone().into_iter().collect());
+            app.finish_activity(activity, summary.clone(), failures, None, cx);
+        }).ok();
+        self.stage = Stage::Done { summary, problems, card_note };
         cx.notify();
+    }
+
+    fn show_activity(&mut self, cx: &mut Context<Self>) {
+        let app = self.app.clone();
+        cx.defer(move |cx| {
+            app.update(cx, |app, cx| {
+                app.close_import(cx);
+                app.open_activity(cx);
+            }).ok();
+        });
     }
 
     /// Ask for the thumbnail of candidate `index`, decoding a small one in the background.
     fn thumb(&mut self, index: usize, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        if matches!(self.from, Some(From::Device(_))) {
+            return None;
+        }
         if let Some(image) = self.thumbs.get(&index) {
             return Some(image.clone());
         }
         if self.thumb_workers < 4 && self.thumbs_pending.insert(index) {
             self.thumb_workers += 1;
+            let candidates = self.candidates.clone();
             let path = self.candidates[index].path.clone();
             let job = cx.background_executor().spawn(async move {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if crate::video::is_clip(&path) {
+                    return crate::video::poster(&path, TILE_EDGE).ok().map(|s| rgb_image(&s));
+                }
                 crate::imaging::decode::decode_file(&path, Some(TILE_EDGE)).ok().map(|s| rgb_image(&s))
             });
             cx.spawn(async move |view, cx| {
                 let image = job.await;
                 view.update(cx, |view, cx| {
                     view.thumb_workers -= 1;
-                    if let Some(image) = image {
+                    if let Some(image) = image
+                        && Rc::ptr_eq(&view.candidates, &candidates)
+                        && !matches!(view.stage, Stage::Scanning)
+                    {
                         view.thumbs.insert(index, image);
                     }
                     cx.notify();
@@ -492,29 +919,62 @@ impl ImportView {
         let t = theme(cx);
         let busy = self.busy();
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (i, card) in self.cards.clone().into_iter().enumerate() {
-            let active = matches!(&self.from, Some(From::Paths(paths, _)) if paths == &vec![card.path.clone()]);
+        for (i, source) in self.sources.iter().cloned().enumerate() {
+            let active = match &self.from {
+                Some(From::Volume(selected)) => selected == &source,
+                Some(From::Paths(paths, _)) => paths.as_slice() == std::slice::from_ref(&source.folder),
+                _ => false,
+            };
             rows.push(
-                ui::list_row(format!("card-{i}"), active, cx)
+                ui::list_row(format!("import-volume-{i}"), active, cx)
                     .justify_start()
                     .child(icon(Icon::HardDrive, layout::ICON_SMALL, p.text_muted))
-                    .child(div().truncate().child(card.name.clone()))
+                    .child(div().truncate().child(source.name.clone()))
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        if !busy {
-                            view.scan(vec![card.path.clone()], card.name.clone(), cx);
+                        if !busy && view.sources.contains(&source) {
+                            view.scan_volume(source.clone(), cx);
                         }
                     }))
                     .into_any_element(),
             );
         }
-        if let Some(From::Paths(paths, label)) = &self.from
-            && !self.cards.iter().any(|c| paths == &vec![c.path.clone()])
-        {
+        if !self.welcome_folder {
+            for (i, device) in self.devices.iter().cloned().enumerate() {
+                let active = matches!(&self.from, Some(From::Device(selected)) if selected.same_device(&device));
+                rows.push(
+                    ui::list_row(format!("import-device-{i}"), active, cx)
+                        .justify_start()
+                        .child(icon(Icon::Aperture, layout::ICON_SMALL, p.text_muted))
+                        .child(div().truncate().child(device.name.clone()))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if !busy && view.devices.iter().any(|found| found.same_device(&device)) {
+                                view.scan_device(device.clone(), cx);
+                            }
+                        }))
+                        .into_any_element(),
+                );
+            }
+        }
+        let chosen = match &self.from {
+            Some(From::Paths(paths, label))
+                if !self.sources.iter().any(|s| paths.as_slice() == std::slice::from_ref(&s.folder)) =>
+            {
+                Some((Icon::Folder, label.clone()))
+            }
+            Some(From::Volume(source)) if !self.source_available() => {
+                Some((Icon::HardDrive, format!("{} (disconnected)", source.name)))
+            }
+            Some(From::Device(source)) if !self.source_available() => {
+                Some((Icon::Aperture, format!("{} (disconnected)", source.name)))
+            }
+            _ => None,
+        };
+        if let Some((source_icon, label)) = chosen {
             rows.push(
                 ui::list_row("chosen-source", true, cx)
                     .justify_start()
-                    .child(icon(Icon::Folder, layout::ICON_SMALL, p.text_muted))
-                    .child(div().truncate().child(label.clone()))
+                    .child(icon(source_icon, layout::ICON_SMALL, p.text_muted))
+                    .child(div().truncate().child(label))
                     .into_any_element(),
             );
         }
@@ -539,6 +999,7 @@ impl ImportView {
                     .child("Apple Photos library")
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if !busy {
+                            view.device_listing = None;
                             view.from = Some(From::ApplePhotos);
                             cx.notify();
                         }
@@ -547,20 +1008,23 @@ impl ImportView {
             );
         }
         div()
+            .id("import-sources")
             .w(px(200.0))
             .flex_none()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
+            .overflow_y_scroll()
             .gap(px(2.0))
             .child(div().text_size(px(t.typography.caption)).text_color(p.text_muted).pb(px(t.spacing.xsmall)).child("From"))
-            .when(self.cards.is_empty(), |e| {
+            .when(self.sources.is_empty() && (self.devices.is_empty() || self.welcome_folder), |e| {
                 e.child(
                     div()
                         .px(px(t.spacing.small))
                         .pb(px(t.spacing.xsmall))
                         .text_size(px(t.typography.caption))
                         .text_color(p.text_muted)
-                        .child("No camera cards found"),
+                        .child("No connected import devices found"),
                 )
             })
             .children(rows)
@@ -588,7 +1052,7 @@ impl ImportView {
                         EmptyState::new("Choose where to import from")
                             .id(ui::id("import-choose"))
                             .icon(icon(Icon::Upload, 24.0, p.text_muted))
-                            .description("Pick a camera card or a folder, or drop folders and photos onto the window."),
+                            .description("Choose a device, card, drive or folder, or drop folders and photos onto the window."),
                     )
                     .into_any_element();
             }
@@ -599,7 +1063,7 @@ impl ImportView {
                     .items_center()
                     .justify_center()
                     .text_color(p.text_muted)
-                    .child("Looking for photos…")
+                    .child("Looking for photos and videos…")
                     .into_any_element();
             }
             _ => {}
@@ -611,10 +1075,10 @@ impl ImportView {
                 .items_center()
                 .justify_center()
                 .child(
-                    EmptyState::new("No photos here")
+                    EmptyState::new(if self.scan_error.is_some() { "Couldn’t read the device" } else { "No supported files here" })
                         .id(ui::id("import-none"))
                         .icon(icon(Icon::Search, 24.0, p.text_muted))
-                        .description("This folder has no photo files Laika can read."),
+                        .description(self.scan_error.clone().unwrap_or_else(|| "This source has no photos or videos Laika can import.".into())),
                 )
                 .into_any_element();
         }
@@ -640,7 +1104,7 @@ impl ImportView {
             }),
         )
         .size_full();
-        let mut summary = format!("{total} photo{} · {selected} selected", plural(total));
+        let mut summary = format!("{total} file{} · {selected} selected", plural(total));
         if suspected > 0 {
             summary.push_str(&format!(" · {suspected} suspected duplicate{}", plural(suspected)));
         }
@@ -761,57 +1225,79 @@ impl ImportView {
     fn render_options(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = palette(cx);
         let t = theme(cx);
-        let copying = self.mode != Mode::Add;
-        let custom = self.naming.read(cx).value() == Some("custom");
-        let destination = self
-            .destination
-            .as_ref()
-            .map_or_else(|| "No folder chosen".to_string(), |d| d.display().to_string());
+        let device = matches!(self.from, Some(From::Device(_)));
+        let copying = self.import_mode() != Mode::Add;
+        let native = cfg!(any(target_os = "macos", target_os = "linux"));
         let field = |label: &'static str| {
             div().flex().flex_col().gap(px(t.spacing.xsmall)).child(
                 div().text_size(px(t.typography.caption)).text_color(p.text_muted).child(label),
             )
         };
+        let folder = |second: bool, path: Option<&Path>| {
+            let name = path.map_or_else(|| "No folder chosen".to_owned(), |path| path.display().to_string());
+            div().flex().items_center().gap(px(t.spacing.small)).child(
+                div().flex_1().min_w(px(0.0)).font_family(MONO).text_size(px(t.typography.caption)).truncate().child(name),
+            ).child(
+                Button::new("Choose…")
+                    .id(ui::id(if second { "import-second-folder" } else { "import-destination" }))
+                    .variant(ButtonVariant::Outline).size(ButtonSize::Small)
+                    .on_click(cx.listener(move |view, _, _, cx| view.choose_destination(second, cx))),
+            )
+        };
+        let changed = self.scan_options(cx).ok().as_ref() != self.last_scan.as_ref();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let video_status = self.include_video.read(cx).is_checked().then(|| {
+            use crate::video::{Tool, availability};
+            availability::notice(self.app.clone(), &[Tool::Ffprobe, Tool::Ffmpeg], false, cx)
+        }).flatten();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let video_status: Option<gpui_pre::Div> = None;
         div()
+            .id("import-options")
             .w(px(300.0))
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr(px(t.spacing.small))
             .flex_none()
             .flex()
             .flex_col()
             .gap(px(t.spacing.large))
-            .child(field("Import as").child(self.mode_control.clone()))
-            .when(copying, |e| {
-                e.child(
-                    field("Destination")
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(t.spacing.small))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .font_family(MONO)
-                                        .text_size(px(t.typography.caption))
-                                        .truncate()
-                                        .child(destination),
-                                )
-                                .child(
-                                    Button::new("Choose…")
-                                        .id(ui::id("import-destination"))
-                                        .variant(ButtonVariant::Outline)
-                                        .size(ButtonSize::Small)
-                                        .on_click(cx.listener(|view, _, _, cx| view.choose_destination(cx))),
-                                ),
-                        )
-                        .child(self.dated.clone()),
-                )
-                .child(field("File names").child(self.naming.clone()).when(custom, |e| e.child(self.custom_name.clone())))
-            })
+            .children(video_status)
+            .when(!self.welcome_folder && !device, |e| e.child(field("Import as").child(self.mode_control.clone())))
+            .when(device, |e| e.child(field("Import as").child("Copy from device")))
+            .when(self.welcome_folder, |e| e.child(field("Import as").child("Add by reference")))
+            .when(copying, |e| e
+                .child(field("Destination").child(folder(false, self.destination.as_deref())))
+                .child(field("Dated subfolders").child(crate::filename::editor(
+                    self.date_pattern.clone(), crate::filename::DATE_TOKENS, cx,
+                )))
+                .child(field("File names")
+                    .child(crate::filename::editor(self.naming.clone(), crate::filename::FILE_TOKENS, cx))
+                    .when(self.naming.read(cx).text().contains("{text}"), |e| e.child(self.custom_name.clone())))
+                .when(native, |e| e
+                    .child(self.verify_copies.clone())
+                    .child(self.second_copy.clone())
+                    .when(self.second_copy.read(cx).is_checked(), |e| e.child(folder(true, self.second_folder.as_deref())))))
             .child(field("Develop preset").child(self.preset.clone()))
+            .when(crate::photo_metadata::SUPPORTED, |e| e.child(field("Metadata preset").child(self.metadata_preset.clone())))
             .child(field("Keywords").child(self.keywords.clone()))
             .child(self.skip_duplicates.clone())
             .child(div().debug_selector(|| "import-smart-previews".into()).child(self.smart_previews.clone()))
+            .when(native && !self.welcome_folder, |e| e
+                .child(self.pair_raw_jpeg.clone())
+                .when(self.pair_raw_jpeg.read(cx).is_checked(), |e| e.child(self.stack_cover.clone()))
+                .child(self.open_card.clone())
+                .when(copying && matches!(self.from, Some(From::Volume(_))), |e| e.child(self.eject_card.clone()))
+                .child(field("Source filters")
+                    .child(self.include_video.clone())
+                    .child(self.hide_folders.clone())
+                    .child(self.ignore_patterns.clone())
+                    .child(self.minimum_kb.clone())
+                    .when(changed && matches!(self.stage, Stage::Review), |e| e.child(
+                        Button::new("Apply filters").id(ui::id("import-apply-filters"))
+                            .variant(ButtonVariant::Outline).size(ButtonSize::Small)
+                            .on_click(cx.listener(|view, _, _, cx| view.refresh_scan(cx))),
+                    ))))
     }
 
     fn render_apple(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -896,7 +1382,7 @@ impl ImportView {
                                     .id(ui::id("open-fda"))
                                     .variant(ButtonVariant::Outline)
                                     .size(ButtonSize::Small)
-                                    .on_click(|_, _, cx| cx.open_url(FULL_DISK_ACCESS_URL)),
+                                    .on_click(|_, _, cx| crate::web_link::open_full_disk_access(cx)),
                             ))
                         }),
                 )
@@ -929,31 +1415,41 @@ impl ImportView {
         let (status, bar): (String, Option<f32>) = match &self.stage {
             Stage::Importing if self.from == Some(From::ApplePhotos) => ("Reading the Photos library…".into(), None),
             Stage::Importing => {
-                let verb = match (progress.phase, self.mode) {
+                let verb = match (progress.phase, self.import_mode()) {
                     (_, _) if cancelling => "Cancelling",
                     (Phase::Previews, _) => "Building previews",
+                    (Phase::Transferring, _) => "Reading the device",
+                    (Phase::CheckingCard, _) => "Checking card contents",
                     (_, Mode::Add) => "Checking",
                     (_, Mode::Copy) => "Copying",
                     (_, Mode::Move) => "Moving",
                 };
                 let fraction = if progress.total == 0 { 0.0 } else { progress.done as f32 / progress.total as f32 };
-                (format!("{verb} {} of {}", (progress.done + 1).min(progress.total), progress.total), Some(fraction * 100.0))
+                if progress.total == 0 {
+                    (format!("{verb}…"), None)
+                } else {
+                    (format!("{verb} {} of {}", (progress.done + 1).min(progress.total), progress.total), Some(fraction * 100.0))
+                }
             }
+            Stage::Ejecting => ("Ejecting card…".into(), None),
             Stage::Done { summary, .. } => (summary.clone(), None),
-            Stage::Review if self.mode != Mode::Add && self.destination.is_none() => {
-                ("Choose a destination folder to copy or move into.".into(), None)
+            Stage::Review if !self.source_available() => ("The import source was disconnected.".into(), None),
+            Stage::Review if self.plan(cx).is_err() => (self.plan(cx).unwrap_err(), None),
+            Stage::Review if self.scan_options(cx).ok().as_ref() != self.last_scan.as_ref() => {
+                ("Apply the filters to update the import list.".into(), None)
             }
             _ => (String::new(), None),
         };
-        let problems = match &self.stage {
-            Stage::Done { problems, .. } => problems.clone(),
-            _ => Vec::new(),
+        let (problems, card_note) = match &self.stage {
+            Stage::Done { problems, card_note, .. } => (problems.clone(), card_note.clone()),
+            _ => (Vec::new(), None),
         };
         let importing = matches!(self.stage, Stage::Importing) && self.from != Some(From::ApplePhotos);
         let done = matches!(self.stage, Stage::Done { .. });
-        let can_import = matches!(self.stage, Stage::Review)
+        let can_import = matches!(self.stage, Stage::Review) && self.source_available()
             && selected > 0
-            && !(self.mode != Mode::Add && self.destination.is_none());
+            && self.plan(cx).is_ok()
+            && self.scan_options(cx).ok().as_ref() == self.last_scan.as_ref();
         div()
             .flex()
             .flex_col()
@@ -961,9 +1457,19 @@ impl ImportView {
             .pt(px(t.spacing.medium))
             .border_t_1()
             .border_color(p.border)
-            .children(problems.into_iter().take(4).map(move |line| {
-                div().text_size(px(t.typography.caption)).text_color(p.text_muted).truncate().child(line)
-            }))
+            .when_some(card_note, |e, note| {
+                e.child(div().debug_selector(|| "import-card-format".into())
+                    .text_size(px(t.typography.caption))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(note.subject))
+                    .child(div().text_color(p.text_muted).child(note.detail)))
+            })
+            .when(!problems.is_empty(), |e| {
+                e.child(div().id("import-problems").max_h(px(120.0)).overflow_y_scroll()
+                    .flex().flex_col().gap(px(t.spacing.xsmall))
+                    .children(problems.into_iter().map(|line| {
+                        div().text_size(px(t.typography.caption)).text_color(p.text_muted).child(line)
+                    })))
+            })
             .child(
                 div()
                     .flex()
@@ -971,6 +1477,12 @@ impl ImportView {
                     .gap(px(t.spacing.medium))
                     .child(div().flex_1().min_w(px(0.0)).truncate().child(status))
                     .when_some(bar, |e, value| e.child(div().w(px(220.0)).child(ProgressBar::new("Import progress", value))))
+                    .when(crate::activity::SUPPORTED && (importing || done), |e| e.child(
+                        div().debug_selector(|| "import-activity".into()).child(
+                            Button::new("Activity").id(ui::id("import-activity")).size(ButtonSize::Small)
+                                .variant(ButtonVariant::Ghost).on_click(cx.listener(|view, _, _, cx| view.show_activity(cx))),
+                        ),
+                    ))
                     .when(importing, |e| {
                         e.child(
                             Button::new("Cancel")
@@ -981,31 +1493,18 @@ impl ImportView {
                                 .on_click(cx.listener(|view, _, _, cx| view.cancel(cx))),
                         )
                     })
-                    .when(!importing && self.from != Some(From::ApplePhotos), |e| {
+                    .when(!importing && !matches!(self.stage, Stage::Ejecting) && self.from != Some(From::ApplePhotos), |e| {
                         e.child(
-                            Button::new(if done { "Done".to_string() } else { format!("Import {selected} photo{}", plural(selected)) })
+                            div().debug_selector(|| "import-start".into()).child(
+                            Button::new(if done { "Done".to_string() } else { format!("Import {selected} file{}", plural(selected)) })
                                 .id(ui::id("import-start"))
                                 .size(ButtonSize::Small)
                                 .disabled(!(can_import || done))
                                 .on_click(cx.listener(|view, _, _, cx| view.start(cx))),
+                            ),
                         )
                     }),
             )
-    }
-}
-
-fn mode_id(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Add => "add",
-        Mode::Copy => "copy",
-        Mode::Move => "move",
-    }
-}
-
-fn message_for(destination: &Option<PathBuf>) -> String {
-    match destination {
-        None => "Choose a destination folder to copy or move into.".into(),
-        Some(_) => "Check the import options.".into(),
     }
 }
 
@@ -1057,11 +1556,198 @@ pub(crate) struct AppleImport {
 }
 
 impl Laika {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn pick_open_paths(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: cfg!(target_os = "macos"),
+            multiple: true,
+            prompt: Some("Open".into()),
+        });
+        let generation = self.generation;
+        cx.spawn(async move |app, cx| {
+            let picked = picked.await;
+            app.update(cx, |app, cx| {
+                if app.generation != generation {
+                    return;
+                }
+                match picked {
+                    Ok(Ok(Some(paths))) => app.open_paths(paths, cx),
+                    Ok(Err(error)) => app.show_notice(format!("Couldn't open the file chooser: {error}"), cx),
+                    _ => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Handle paths from the file chooser, a desktop open event, or a window drop.
+    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            if self.welcome_pending {
+                return;
+            }
+            if self.sample_session.is_some() {
+                self.close_sample_catalog(cx);
+                if self.sample_session.is_some() {
+                    return;
+                }
+            }
+            if self.db.is_none() {
+                self.open_catalogs(cx);
+                return;
+            }
+            match paths.as_slice() {
+                [path] if !path.is_dir() => {
+                    if ingest::is_media(path) {
+                        let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+                        self.open_photo(path, cx);
+                    } else if crate::preset_panel::is_preset_file(path) {
+                        self.open_import_with(paths, cx);
+                    } else {
+                        self.show_notice(ingest::import_failure(path, "This file type is unsupported. Choose a photo or a video such as MP4 or MOV."), cx);
+                    }
+                    return;
+                }
+                _ if self.on_welcome_screen() && self.import_dialog.is_none() => {
+                    self.open_import_entry(paths, ImportEntry::WelcomeFolder, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.open_import_with(paths, cx);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn open_photo(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.reopen_photo(&path, cx) {
+            return;
+        }
+        let generation = self.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let media = if crate::video::is_clip(&path) { "video" } else { "photo" };
+        let activity = self.start_activity(&format!("Open {media}"), Meter::Unknown(cancel.clone()), cx);
+        let worker_cancel = cancel.clone();
+        let treatment = crate::develop_defaults::ImportDevelop::new(self);
+        let job = cx.background_executor().spawn(async move {
+            let plan = Plan {
+                mode: Mode::Add,
+                destination: None,
+                dated_folders: false,
+                naming: Naming::Original,
+                ..Default::default()
+            };
+            let mut report = match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    let candidate = Candidate {
+                        name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                        path: path.clone(),
+                        size: meta.len(),
+                    };
+                    ingest::run(&[candidate], &plan, &Known::default(), &worker_cancel, &|_| {})
+                }
+                Ok(_) => Report { failed: vec![(path.clone(), "Choose a media file and try again.".into())], ..Report::default() },
+                Err(error) => Report { failed: vec![(path.clone(), ingest::source_read_error(&error))], ..Report::default() },
+            };
+            treatment.prepare_files(&mut report, &worker_cancel, |_, _| {});
+            (path, report)
+        });
+        cx.spawn(async move |app, cx| {
+            let (path, report) = job.await;
+            app.update(cx, |app, cx| {
+                // The catalog may have changed, or another open may have added this path.
+                if app.generation != generation || cancel.load(Ordering::Relaxed) {
+                    app.finish_activity(activity, format!("Opening {media} cancelled"), Vec::new(), None, cx);
+                    return;
+                }
+                if app.reopen_photo(&path, cx) {
+                    app.finish_activity(activity, format!("Opened a {media} already in this catalog"), Vec::new(), None, cx);
+                    return;
+                }
+                if report.imported.is_empty() {
+                    let reason = report.failed.first().map_or("Check that the file is accessible, then try again.", |(_, error)| error);
+                    app.show_notice(ingest::import_failure(&path, reason), cx);
+                    app.finish_activity(activity, format!("Couldn't open {media}"), vec![Failure::file(path, reason)], None, cx);
+                    return;
+                }
+                match app.commit_file_import(&report, ImportEdits::default(), Module::Develop, cx) {
+                    Ok(_) => {
+                        app.close_idle_import(cx);
+                        app.show_notice("Added to the catalog. Original untouched.", cx);
+                        app.finish_activity(activity, format!("Added one {media}"), Vec::new(), None, cx);
+                    }
+                    Err(error) => {
+                        app.show_notice(error.clone(), cx);
+                        app.finish_activity(activity, format!("Couldn't add {media}"), vec![Failure::file(path, error)], None, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn reopen_photo(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let existing = self.catalog.photos().iter().find(|photo| {
+            photo.copy_of.is_none()
+                && matches!(&photo.origin, Origin::File { path: original } if original == path)
+        });
+        let Some(id) = existing.map(|photo| photo.id) else { return false };
+        if !self.visible_photos().contains(&id) {
+            self.set_source(Source::All, cx);
+            self.set_filter(self.filter.switched_off(), cx);
+        }
+        self.select(id, cx);
+        self.set_module(Module::Develop, cx);
+        self.close_idle_import(cx);
+        true
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn close_idle_import(&mut self, cx: &mut Context<Self>) {
+        if self.import_dialog.as_ref().is_some_and(|(_, view, _)| !view.read(cx).busy()) {
+            self.close_import(cx);
+        }
+    }
+
     /// Open the import sheet, optionally starting from files or folders (dropped on the window
     /// or opened with Laika).
     pub fn open_import_with(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.open_import_entry(paths, ImportEntry::Standard, cx);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn open_welcome_apple_photos(&mut self, cx: &mut Context<Self>) {
+        self.open_import_entry(Vec::new(), ImportEntry::WelcomeApplePhotos, cx);
+    }
+
+    fn open_import_entry(&mut self, paths: Vec<PathBuf>, entry: ImportEntry, cx: &mut Context<Self>) {
         // Without files there is nothing to import from: the button, ⌘⇧I and a drop all end here.
         if !host::FILES {
+            return;
+        }
+        if self.import_dialog.is_none() && self.activity.running("Import") {
+            self.open_activity(cx);
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.welcome_pending {
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.sample_session.is_some() {
+            self.show_notice("Return to your catalog to import your photos.", cx);
+            return;
+        }
+        if host::CATALOG_FILES && self.db.is_none() {
+            self.open_catalogs(cx);
             return;
         }
         // Lightroom presets among the files go to the Presets panel, not the import sheet.
@@ -1073,13 +1759,24 @@ impl Laika {
         if self.import_dialog.is_none() {
             let app = cx.entity().downgrade();
             let known = self.known_files();
-            let saved = self
-                .db
-                .as_ref()
-                .and_then(|store| crate::save::lock(store).meta("import_options"))
-                .and_then(|text| serde_json::from_str(&text).ok());
+            let saved = if entry == ImportEntry::WelcomeFolder { None } else { self.last_import_options() };
+            let saved = self.catalog.settings.resolve(&self.prefs).import_defaults().apply(saved);
+            let stack_default = self.catalog_setting(&STACK_RAW_JPEG);
             let develop_presets = self.preset_options();
-            let view = cx.new(|cx| ImportView::new(app, known, saved, develop_presets, cx));
+            let metadata_presets = self.prefs.get(&METADATA_PRESETS).keys().cloned().collect();
+            let sources = self.import_sources.clone().unwrap_or_default();
+            let devices = self.import_devices.clone();
+            let view = cx.new(|cx| {
+                let mut view = ImportView::new(app, known, saved, develop_presets, metadata_presets, stack_default, cx);
+                view.sources = sources;
+                view.devices = devices;
+                view.welcome_folder = entry == ImportEntry::WelcomeFolder;
+                if view.welcome_folder { view.mode = Mode::Add; }
+                if entry == ImportEntry::WelcomeApplePhotos {
+                    view.from = Some(From::ApplePhotos);
+                }
+                view
+            });
             let content = view.clone();
             let focus = self.focus.clone();
             let sheet = cx.new(|_| Sheet::with_content("Import", move || content.clone()).return_focus_to(&focus));
@@ -1110,6 +1807,25 @@ impl Laika {
         self.open_import_with(Vec::new(), cx);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn open_import_source(&mut self, source: &ImportSource, cx: &mut Context<Self>) {
+        if !self.import_sources.as_ref().is_some_and(|sources| sources.contains(source)) {
+            self.show_notice("The camera card was disconnected.", cx);
+            return;
+        }
+        if self.sample_session.is_some() {
+            self.close_sample_catalog(cx);
+        }
+        self.open_import_with(Vec::new(), cx);
+        if let Some((_, view, _)) = &self.import_dialog {
+            if view.read(cx).busy() {
+                self.show_notice("Wait for the current scan or import to finish.", cx);
+            } else {
+                view.update(cx, |view, cx| view.scan_volume(source.clone(), cx));
+            }
+        }
+    }
+
     pub fn close_import(&mut self, cx: &mut Context<Self>) {
         if let Some((_, view, _)) = self.import_dialog.take() {
             let thumbs: Vec<_> = view.update(cx, |view, _| view.thumbs.drain().map(|(_, i)| i).collect());
@@ -1120,6 +1836,17 @@ impl Laika {
         cx.notify();
     }
 
+    pub(crate) fn last_import_options(&self) -> Option<Value> {
+        self.db.as_ref().and_then(|store| crate::save::lock(store).meta("import_options"))
+            .and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    fn remember_card_dialog(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut options = self.last_import_options().and_then(|value| value.as_object().cloned()).unwrap_or_default();
+        options.insert("open_card".into(), json!(enabled));
+        self.save_import_options(&Value::Object(options), cx);
+    }
+
     pub fn save_import_options(&mut self, options: &Value, cx: &mut Context<Self>) {
         let result = self.db.as_ref().map(|store| crate::save::lock(store).set_meta("import_options", &options.to_string()));
         if let Some(Err(e)) = result {
@@ -1128,109 +1855,80 @@ impl Laika {
     }
 
     /// What the catalog already holds, for the import's duplicate checks.
-    fn known_files(&self) -> Known {
-        let mut known = Known::default();
-        for photo in self.catalog.photos() {
-            if let Some(hash) = &photo.content_hash {
-                known.hashes.insert(hash.clone());
-            }
-            if let Some(size) = photo.file_size {
-                known.name_size.insert((photo.name.to_lowercase(), size));
-            }
-            if let Origin::File { path } = &photo.origin {
-                known.paths.insert(path.clone());
-            }
-        }
-        known
+    pub(crate) fn known_files(&self) -> Known {
+        Known::from_catalog(&self.catalog)
     }
 
     /// Record a finished file import in the catalog. Returns how many photos were added.
-    pub fn commit_file_import(
+    pub(crate) fn commit_file_import(
         &mut self,
         report: &Report,
-        preset_id: Option<String>,
-        keywords: Vec<String>,
+        edits: ImportEdits,
+        module: Module,
         cx: &mut Context<Self>,
     ) -> Result<usize, String> {
-        let batch = self.catalog.next_batch;
-        let first = self.catalog.next_id();
-        let today = today();
-        let develop_preset = preset_id.as_deref().and_then(|id| self.presets.get(id));
-        let photos: Vec<Photo> = report
-            .imported
-            .iter()
-            .enumerate()
-            .map(|(i, file)| {
-                let mut photo = Photo {
-                    id: first + i,
-                    name: file.path.file_name().map_or("Untitled".into(), |n| n.to_string_lossy().into_owned()),
-                    folder: file
-                        .path
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .map_or("Imported".into(), |n| n.to_string_lossy().into_owned()),
-                    captured: file.info.captured.clone(),
-                    captured_at: file.info.captured_at,
-                    exif: file.info.exif.clone(),
-                    origin: Origin::File { path: file.path.clone() },
-                    settings: Settings::default(),
-                    rating: 0,
-                    flag: crate::catalog::Flag::Unflagged,
-                    label: file.info.xmp.as_ref().map(|m| m.label.clone()).unwrap_or_default(),
-                    quick_collection: false,
-                    keywords: keywords.clone(),
-                    title: String::new(),
-                    caption: String::new(),
-                    history: vec![import_entry(today.clone())],
-                    history_cursor: 0,
-                    snapshots: Vec::new(),
-                    copy_of: None,
-                    copy_name: String::new(),
-                    edited_at: None,
-                    proof: None,
-                    import_batch: batch,
-                    file_size: Some(file.size),
-                    content_hash: Some(file.hash.clone()),
-                    as_shot: file.info.as_shot,
-                    xmp: Default::default(),
-                };
-                // What the file already says (from another app, or IPTC from the camera or agency)
-                // comes in first; the import's keywords and preset go on top, as in Lightroom.
-                if let Some(file_meta) = &file.info.xmp {
-                    photo.rating = file_meta.rating;
-                    photo.title = file_meta.title.clone();
-                    photo.caption = file_meta.caption.clone();
-                    let mut merged = file_meta.keywords.clone();
-                    merged.extend(keywords.iter().filter(|k| !file_meta.keywords.contains(k)).cloned());
-                    photo.keywords = merged;
-                    if !file_meta.settings.is_default() {
-                        photo.settings = file_meta.settings;
-                        photo.record("read-metadata", "Settings from file", "");
-                    }
-                }
-                if let Some(p) = &develop_preset {
-                    photo.settings = p.apply(&photo.settings, photo.as_shot);
-                    let key = crate::presets::history_key(&p.id, photo.history.len());
-                    photo.record(key, format!("Preset: {}", p.name), "");
-                }
-                if let Some(file_meta) = &file.info.xmp {
-                    crate::xmp_sync::mark_synced(&mut photo, file_meta, crate::metadata::stamp(&file.path));
-                }
-                photo
-            })
-            .collect();
+        self.commit_file_import_with_view(report, edits, Some(module), cx)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn commit_watched_import(
+        &mut self, report: &Report, edits: ImportEdits, cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        self.commit_file_import_with_view(report, edits, None, cx)
+    }
+
+    fn commit_file_import_with_view(
+        &mut self, report: &Report, edits: ImportEdits, view: Option<Module>, cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        let mut edits = edits;
+        if crate::keywords::SUPPORTED {
+            edits.keywords = self.canonical_keywords(std::mem::take(&mut edits.keywords));
+        }
+        let with_metadata = edits.metadata.is_some();
+        let prefs = self.catalog.settings.resolve(&self.prefs);
+        let (photos, credited) = imported_photos(&self.catalog, &prefs, &self.presets, report, edits);
         if photos.is_empty() {
             return Ok(0);
         }
         // Record the import before anything else happens to the files (a move's originals are
         // removed only after this succeeds).
-        if let Some(store) = &self.db {
-            crate::save::lock(store).insert_photos(&photos)?;
-        }
         let ids: Vec<PhotoId> = photos.iter().map(|p| p.id).collect();
+        let stacks = import_stacks(&self.catalog, &prefs, report, &photos);
+        let paired = stacks.is_some();
+        if paired {
+            // A queued save may still contain the previous stack list.
+            self.flush_blocking()?;
+        }
+        if let Some(store) = &self.db {
+            let mut db = crate::save::lock(store);
+            if let Some(stacks) = &stacks {
+                let mut meta = crate::db::CatalogMeta::of(&self.catalog);
+                meta.stacks = stacks.clone();
+                db.write(&crate::db::WriteBatch { photos: photos.clone(), meta: Some(meta), ..Default::default() })?;
+            } else {
+                db.insert_photos(&photos)?;
+            }
+        }
+        if let Some(stacks) = stacks {
+            self.catalog.stacks = stacks;
+        }
         let count = ids.len();
         self.catalog.add_photos(photos);
-        self.after_import(ids, cx);
+        if with_metadata {
+            self.after_catalog_write(&ids, cx);
+        } else if !credited.is_empty() {
+            self.after_catalog_write(&credited, cx);
+        }
+        if let Some(module) = view {
+            self.after_import(ids, module, cx);
+        } else {
+            self.record_import_batch();
+            // Keep the current source, filters, and active photo during background work.
+            if self.catalog.photos().len() == ids.len() {
+                self.select(ids[0], cx);
+            }
+            self.refresh_import_views(&ids, cx);
+        }
         self.save_now(cx);
         Ok(count)
     }
@@ -1242,21 +1940,38 @@ impl Laika {
         let existing = self.catalog.library_photos();
         let first_id = self.catalog.next_id();
         let batch = self.catalog.next_batch;
-        let db_path = self.db.as_ref().map(|store| crate::save::lock(store).path().to_path_buf());
+        let store = self.db.clone();
         let generation = self.generation;
+        let activity = self.start_activity("Import from Apple Photos", Meter::ReadOnly, cx);
+        let source = library.clone();
+        let credit = crate::metadata_policy::ImportCredit::for_app(self);
+        let treatment = crate::develop_defaults::ImportDevelop::new(self);
         let job = cx.background_executor().spawn(async move {
             let contents = apple_photos::read_library(&library)?;
             // Asked for by hand, this brings back what was taken out of the catalog too.
             let mut import = map_library(&library, contents, &existing, &Default::default(), first_id, batch);
-            // Write the new rows on a separate connection so a large import doesn't stall the UI.
-            if let Some(path) = db_path {
-                import.write_error = Db::open(&path).and_then(|mut db| db.insert_photos(&import.photos)).err();
+            for photo in &mut import.photos {
+                treatment.initialize_photo(photo);
+                credit.apply(photo);
+            }
+            // Write through the Laika session that owns the lock, even if the user has moved
+            // to another catalog by the time Photos returns its rows.
+            if let Some(store) = store {
+                import.write_error = crate::save::lock(&store).insert_photos(&import.photos).err();
             }
             Ok::<_, ReadError>((library, import))
         });
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| {
+                let (summary, failures) = match &result {
+                    Ok((_, import)) => (
+                        format!("Read {} photos from Apple Photos", import.photos.len()),
+                        import.write_error.as_ref().map(|why| Failure::new(None, "Catalog save", why.clone())).into_iter().collect(),
+                    ),
+                    Err(error) => ("Couldn't read the Photos library".into(), vec![Failure::file(source, error.to_string())]),
+                };
+                this.finish_activity(activity, summary, failures, None, cx);
                 if this.generation == generation {
                     this.finish_apple_import(result, follow, cx);
                 } else {
@@ -1299,7 +2014,7 @@ impl Laika {
         self.catalog_dirty = true;
         let added = ids.len();
         if added > 0 {
-            self.after_import(ids, cx);
+            self.after_import(ids, Module::Library, cx);
         }
         self.imported_photos_library(library, follow, cx);
         let mut notes = Vec::new();
@@ -1313,30 +2028,194 @@ impl Laika {
             notes.push(format!("{skipped_hidden} hidden skipped"));
         }
         if not_downloaded > 0 {
-            notes.push(format!("{not_downloaded} only in iCloud"));
+            notes.push(format!("{not_downloaded} need their originals downloaded in Photos before import"));
         }
         let notes = if notes.is_empty() { String::new() } else { format!(" · {}", notes.join(", ")) };
         self.show_notice(format!("Imported {added} photo{} from Apple Photos{notes}", plural(added)), cx);
     }
 
     /// Show what was just imported.
-    fn after_import(&mut self, ids: Vec<PhotoId>, cx: &mut Context<Self>) {
-        self.catalog.next_batch += 1;
-        self.catalog_dirty = true;
+    pub(crate) fn after_import(&mut self, ids: Vec<PhotoId>, module: Module, cx: &mut Context<Self>) {
+        self.record_import_batch();
         self.source = Source::PreviousImport;
         // Everything that came in shows, whatever was being filtered for.
         self.set_filter(self.filter.switched_off(), cx);
-        self.set_module(Module::Library, cx);
         let first = self.visible_photos().first().copied().or(ids.first().copied());
         if let Some(first) = first {
             self.select(first, cx);
         }
+        self.set_module(module, cx);
+        self.refresh_import_views(&ids, cx);
+    }
+
+    fn record_import_batch(&mut self) {
+        self.catalog.next_batch += 1;
+        self.catalog_dirty = true;
+    }
+
+    fn refresh_import_views(&mut self, ids: &[PhotoId], cx: &mut Context<Self>) {
+        self.gallery = None;
+        self.timeline = None;
         // New folders, perhaps on a disk not listed yet.
         self.check_folders(cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.people_after_import(ids, cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.index_similar_import(ids, cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.trigger_action(crate::actions::Trigger::Import, ids.to_vec(), Source::PreviousImport, cx);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let _ = ids;
         cx.notify();
     }
 }
 
+
+/// Prepare the same rows for the import sheet, folder watches, and unattended imports.
+pub(crate) fn imported_photos(
+    catalog: &crate::catalog::Catalog,
+    prefs: &crate::settings::Prefs,
+    presets: &crate::presets::PresetStore,
+    report: &Report,
+    edits: ImportEdits,
+) -> (Vec<Photo>, Vec<PhotoId>) {
+    let batch = catalog.next_batch;
+    let first = catalog.next_id();
+    let today = today();
+    let ImportEdits { develop, keywords, metadata } = edits;
+    let fallback;
+    let treatment = if let Some(prepared) = &report.develop {
+        &prepared.treatment
+    } else {
+        fallback = crate::develop_defaults::ImportDevelop::from_prefs(prefs);
+        &fallback
+    };
+    let develop_preset = develop.as_deref().and_then(|id| presets.get(id));
+    let credit = crate::metadata_policy::ImportCredit::from_prefs(prefs);
+    let write_policy = crate::metadata_policy::WritePolicy::from_catalog(catalog, prefs);
+    let mut credited = Vec::new();
+    let photos: Vec<Photo> = report
+        .imported
+        .iter()
+        .enumerate()
+        .map(|(i, file)| {
+            let capture_time = file.info.capture_time;
+            let (captured, captured_at) = CaptureTime::display_fields(capture_time);
+            let mut photo = Photo {
+                id: first + i,
+                name: file.path.file_name().map_or("Untitled".into(), |n| n.to_string_lossy().into_owned()),
+                folder: file
+                    .path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map_or("Imported".into(), |n| n.to_string_lossy().into_owned()),
+                captured,
+                captured_at,
+                capture_time,
+                exif: file.info.exif.clone(),
+                origin: Origin::File { path: file.path.clone() },
+                settings: Settings::default(),
+                before_settings: None,
+                rating: 0,
+                flag: crate::catalog::Flag::Unflagged,
+                label: file.info.xmp.as_ref().map(|m| m.label.clone()).unwrap_or_default(),
+                quick_collection: false,
+                keywords: keywords.clone(),
+                title: String::new(),
+                caption: String::new(),
+                details: Default::default(),
+                plugin_fields: Default::default(),
+                clip_edit: Default::default(),
+                history: vec![import_entry(today.clone())],
+                history_cursor: 0,
+                history_limit: treatment.history_limit(),
+                snapshots: Vec::new(),
+                copy_of: None,
+                copy_name: String::new(),
+                edited_at: None,
+                proof: None,
+                import_batch: batch,
+                file_size: Some(file.size),
+                content_hash: Some(file.hash.clone()),
+                as_shot: file.info.as_shot,
+                people: Vec::new(),
+                location_edit: file.info.xmp.as_ref().and_then(|meta| meta.location),
+                place_suggestion: None,
+                xmp: Default::default(),
+            };
+            let tone = report.develop.as_ref().and_then(|prepared| prepared.tone.get(i)).and_then(Option::as_ref);
+            treatment.starting_edit(&photo.exif, photo.as_shot, tone).apply_to(&mut photo);
+            // Read embedded or sidecar edits, then layer the selected import preset on top.
+            if let Some(file_meta) = &file.info.xmp {
+                photo.rating = file_meta.rating;
+                photo.title = file_meta.title.clone();
+                photo.caption = file_meta.caption.clone();
+                photo.details = file_meta.details.clone();
+                let mut merged = file_meta.keywords.clone();
+                merged.extend(keywords.iter().filter(|k| !file_meta.keywords.contains(k)).cloned());
+                photo.keywords = merged;
+                if photo.exif.video.is_none() && !file_meta.settings.is_default() {
+                    photo.settings = file_meta.settings;
+                    photo.record("read-metadata", "Settings from file", "");
+                }
+            }
+            if photo.exif.video.is_none() && let Some(p) = &develop_preset {
+                photo.settings = p.apply(&photo.settings, photo.as_shot);
+                let key = crate::presets::history_key(&p.id, photo.history.len());
+                photo.record(key, format!("Preset: {}", p.name), "");
+            }
+            if let Some(file_meta) = &file.info.xmp {
+                crate::xmp_sync::mark_synced(&mut photo, file_meta, crate::metadata::stamp(&file.path),
+                    write_policy);
+            }
+            if let Some(preset) = &metadata {
+                preset.apply(&mut photo);
+            }
+            if credit.apply(&mut photo) { credited.push(photo.id); }
+            if let Some(at) = photo.gps() {
+                let suggestion = crate::places::Suggestion::at(at, &catalog.saved_places);
+                if prefs.value(&ACCEPT_PLACE_NAMES) { suggestion.apply(&mut photo); }
+                photo.place_suggestion = Some(Box::new(suggestion));
+            }
+            photo
+        })
+        .collect();
+    (photos, credited)
+}
+
+pub(crate) fn import_stacks(
+    catalog: &crate::catalog::Catalog,
+    prefs: &crate::settings::Prefs,
+    report: &Report,
+    photos: &[Photo],
+) -> Option<crate::stacks::Stacks> {
+    let mut stacks = catalog.stacks.clone();
+    let pair = report.pair_raw_jpeg.unwrap_or_else(|| {
+        prefs.value(&crate::settings::IMPORT_PAIR).unwrap_or_else(|| prefs.value(&STACK_RAW_JPEG))
+    });
+    let jpeg_on_top = report.jpeg_on_top.unwrap_or_else(|| prefs.value(&crate::settings::IMPORT_JPEG_ON_TOP).unwrap_or(false));
+    if !crate::stacks::SUPPORTED {
+        return None;
+    }
+    let nearby = || catalog.photos().iter().filter_map(|photo| match &photo.origin {
+        Origin::File { path } => Some((photo, path.as_path())),
+        _ => None,
+    }).chain(photos.iter().zip(&report.imported).map(|(photo, file)| (photo, file.source.as_path())));
+    let incoming = photos.iter().map(|photo| photo.id).collect();
+    let collapse = prefs.value(&crate::settings::COLLAPSE_IMPORT_STACKS);
+    let mut paired = pair && stacks.pair_imports(nearby(), &incoming, collapse, jpeg_on_top);
+    if !report.motions.is_empty() {
+        let ids: HashMap<_, _> = photos.iter().zip(&report.imported)
+            .map(|(photo, file)| (file.path.as_path(), photo.id)).collect();
+        for (still, clip) in &report.motions {
+            if let (Some(&still), Some(&clip)) = (ids.get(still.as_path()), ids.get(clip.as_path())) {
+                paired |= stacks.pair_motion(still, clip, collapse);
+            }
+        }
+    }
+    paired |= stacks.pair_motion_files(nearby(), &incoming, collapse);
+    paired.then_some(stacks)
+}
 
 pub(crate) fn import_entry(value: impl Into<String>) -> HistoryEntry {
     HistoryEntry { key: "import".into(), label: "Import".into(), value: value.into(), settings: Settings::default() }
@@ -1422,7 +2301,9 @@ pub(crate) fn map_library(
 }
 
 fn apple_photo(asset: &ApplePhoto, id: PhotoId, folder: &str, batch: usize) -> Photo {
-    let local = asset.created + asset.timezone_offset.unwrap_or(0) as i64;
+    let capture_time = (asset.created != 0).then_some(asset.created)
+        .and_then(|utc| CaptureTime::from_utc_seconds(utc, asset.timezone_offset));
+    let (captured, captured_at) = CaptureTime::display_fields(capture_time);
     let lens = asset
         .lens_model
         .clone()
@@ -1436,8 +2317,9 @@ fn apple_photo(asset: &ApplePhoto, id: PhotoId, folder: &str, batch: usize) -> P
         id,
         name: asset.original_filename.clone(),
         folder: folder.to_string(),
-        captured: format_unix(local),
-        captured_at: asset.created,
+        captured,
+        captured_at,
+        capture_time,
         exif: ingest::exif_strings(
             asset.iso,
             asset.aperture,
@@ -1449,6 +2331,7 @@ fn apple_photo(asset: &ApplePhoto, id: PhotoId, folder: &str, batch: usize) -> P
         ),
         origin: Origin::ApplePhotos { uuid: asset.uuid.clone(), path: asset.original.clone() },
         settings: Settings::default(),
+        before_settings: None,
         rating: 0,
         flag: if asset.favorite { crate::catalog::Flag::Picked } else { crate::catalog::Flag::Unflagged },
         label: String::new(),
@@ -1456,8 +2339,12 @@ fn apple_photo(asset: &ApplePhoto, id: PhotoId, folder: &str, batch: usize) -> P
         keywords: asset.keywords.clone(),
         title: asset.title.clone().unwrap_or_default(),
         caption: asset.caption.clone().unwrap_or_default(),
+        details: Default::default(),
+        plugin_fields: Default::default(),
+        clip_edit: Default::default(),
         history: vec![import_entry("From Photos")],
         history_cursor: 0,
+        history_limit: 0,
                     snapshots: Vec::new(),
                     copy_of: None,
                     copy_name: String::new(),
@@ -1468,6 +2355,9 @@ fn apple_photo(asset: &ApplePhoto, id: PhotoId, folder: &str, batch: usize) -> P
         content_hash: None,
         // Read from the RAW the first time it's developed.
         as_shot: None,
+        people: Vec::new(),
+        location_edit: None,
+        place_suggestion: None,
         xmp: Default::default(),
     }
 }
@@ -1566,6 +2456,7 @@ mod tests {
         catalog.next_batch += 1;
         db.save(&catalog, &[], true).unwrap();
         let written = started.elapsed();
+        drop(db);
         let loaded = Db::open(&path).unwrap().load().unwrap().unwrap();
         let in_albums: usize = loaded.collections.iter().filter(|c| c.group.is_some()).map(|c| c.members.len()).sum();
         println!(
@@ -1586,7 +2477,7 @@ mod tests {
 
     #[test]
     fn parses_exif_capture_times() {
-        assert_eq!(ingest::parse_exif_time("2026:09:28 19:00:00"), Some(1_790_622_000));
-        assert_eq!(ingest::parse_exif_time("garbage"), None);
+        assert_eq!(CaptureTime::from_exif("2026:09:28 19:00:00", None, None).map(CaptureTime::local_seconds), Some(1_790_622_000));
+        assert_eq!(CaptureTime::from_exif("garbage", None, None), None);
     }
 }

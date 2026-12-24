@@ -78,13 +78,26 @@ pub fn static_histogram(histogram: &Histogram, height: f32, cx: &gpui_pre::App) 
     )
 }
 
+pub(crate) fn clipping_help(cx: &gpui_pre::App) -> [String; 2] {
+    let binding = crate::shortcuts::Command::ToggleClipping.label(cx);
+    [
+        crate::develop_help::text("Shadow clipping", "Mark areas with no shadow detail.", &binding),
+        crate::develop_help::text("Highlight clipping", "Mark clipped bright channels.", binding),
+    ]
+}
+
 pub fn new_view(cx: &mut Context<Laika>) -> (Entity<InteractiveHistogram>, Vec<Subscription>) {
-    let view = cx.new(|_| {
-        InteractiveHistogram::new("Histogram")
+    let view = cx.new(|cx| {
+        let mut histogram = InteractiveHistogram::new("Histogram")
             .height(76.0)
             .channel_colors(gpui_pre::rgb(RED), gpui_pre::rgb(GREEN), gpui_pre::rgb(BLUE))
             // Lightroom's overlay colours: blue for crushed shadows, red for blown highlights.
-            .clip_colors(gpui_pre::rgb(BLUE), gpui_pre::rgb(RED))
+            .clip_colors(gpui_pre::rgb(BLUE), gpui_pre::rgb(RED));
+        if crate::develop_help::SUPPORTED {
+            let [shadows, highlights] = clipping_help(cx);
+            histogram = histogram.clip_tooltips(shadows, highlights);
+        }
+        histogram
     });
     let subscriptions = vec![
         cx.subscribe(&view, |this, _, e: &RegionDragged, cx| this.histogram_dragged(e, cx)),
@@ -121,12 +134,27 @@ impl Laika {
         }
         let histogram = &self.preview.histogram;
         let [r, g, b] = chart_values(histogram);
+        let extended = self.loupe.range.get().is_hdr();
+        let white = if extended { crate::imaging::hdr::WHITE_POSITION } else { 1.0 };
         let clipped = (histogram.clipped_shadows, histogram.clipped_highlights);
         let photo = self.photo();
         let regions: Vec<Region> = REGIONS
             .iter()
             .map(|&(param, start, end)| {
-                Region::new(param.key(), param.label(), start, end).value_text(photo.format(param, photo.settings.get(param)))
+                let end = if extended && param == Param::Whites { 1.0 } else { end * white };
+                let region = Region::new(param.key(), param.label(), start * white, end)
+                    .value_text(photo.format(param, photo.settings.get(param)));
+                if crate::develop_help::SUPPORTED {
+                    let description = match param {
+                        Param::Blacks => "Adjust the darkest tones.",
+                        Param::Shadows => "Adjust detail in the shadows.",
+                        Param::Exposure => "Adjust the overall brightness.",
+                        Param::Highlights => "Adjust the bright details.",
+                        _ => "Adjust the brightest tones.",
+                    };
+                    region.tooltip(crate::develop_help::text(param.label(), description,
+                        "Drag left or right · ↑ / ↓ to adjust · Double-click or R to reset"))
+                } else { region }
             })
             .collect();
         let summary = match clipped {
@@ -135,7 +163,7 @@ impl Laika {
             (false, true) => "Red, green and blue distributions; highlights are clipped",
             (true, true) => "Red, green and blue distributions; shadows and highlights are clipped",
         };
-        let caption = self.pixel_readout.map(|[r, g, b]| {
+        let caption = (!extended).then_some(self.pixel_readout).flatten().map(|[r, g, b]| {
             let percent = |v: u8| v as f32 / 255.0 * 100.0;
             format!("R {:.1}  G {:.1}  B {:.1} %", percent(r), percent(g), percent(b))
         });
@@ -146,6 +174,8 @@ impl Laika {
             view.set_summary(summary, cx);
             view.set_clipping(clipped.0, clipped.1, cx);
             view.set_clipping_shown(overlay.shadows, overlay.highlights, cx);
+            let rgb = |[r, g, b]: [u8; 3]| gpui_pre::rgb(u32::from_be_bytes([0, r, g, b]));
+            view.set_clip_colors(rgb(overlay.shadow_color), rgb(overlay.highlight_color), cx);
             view.set_caption(caption, cx);
         });
     }
@@ -183,7 +213,7 @@ impl Laika {
     /// J: both clipping overlays on, or both off if either is showing.
     pub fn toggle_clipping(&mut self, cx: &mut Context<Self>) {
         let on = !self.clip_overlay.any();
-        self.set_clip_overlay(ClipOverlay { shadows: on, highlights: on }, cx);
+        self.set_clip_overlay(ClipOverlay { shadows: on, highlights: on, ..self.clip_overlay }, cx);
     }
 
     /// The pointer moved over the loupe (a window position), or left it: read the pixel there.
@@ -198,11 +228,20 @@ impl Laika {
     /// The pixel of the loupe's image under a window position: its x and y, and the image's
     /// width and height.
     pub(crate) fn loupe_pixel(&self, position: Point<Pixels>, cx: &gpui_pre::App) -> Option<(usize, usize, usize, usize)> {
-        if self.before || self.crop_tool.is_some() {
+        if self.loupe.show_before.get() || self.crop_tool.is_some() {
             return None;
         }
         let bounds = self.loupe.bounds.get()?;
         let transform = self.loupe.live_transform(bounds.size).unwrap_or_else(|| self.viewport.read(cx).transform());
+        let (bounds, transform) = if let Some(layout) = self.loupe.comparison.get() {
+            let after = layout.panes(bounds)[1];
+            if !after.contains(&position) {
+                return None;
+            }
+            (after, layout.pane_transform(bounds, after, transform))
+        } else {
+            (bounds, transform)
+        };
         let local = point(f32::from(position.x - bounds.origin.x), f32::from(position.y - bounds.origin.y));
         let world = transform.screen_to_world(local);
         let size = self.loupe.image.borrow().as_ref()?.size(0);

@@ -1,6 +1,7 @@
 //! Catalog files: the catalog dialog (current, recent, new, open), switching catalogs, the
 //! empty-catalog screen, and adding the bundled sample shoot on request.
 
+use crate::settings::RECENT;
 use std::path::{Path, PathBuf};
 
 use gpui_pre::{
@@ -21,8 +22,12 @@ use crate::catalog::{Catalog, Origin, PhotoId, Source, sample_shoot};
 use crate::db::Db;
 use crate::photos_sync::Following;
 use crate::host;
-use crate::save::{Backup, BackupSchedule, Store, backup_dir, list_backups};
+use crate::save::{Backup, BackupSchedule, Store};
 use crate::ui::{self, MONO, icon, palette, theme};
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "catalogs_backup.rs"]
+mod backup_view;
 
 /// The dialog's content.
 pub struct CatalogPanel {
@@ -32,6 +37,14 @@ pub struct CatalogPanel {
     recent: Vec<PathBuf>,
     error: Option<String>,
     backups: Vec<Backup>,
+    backup_location: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    restore_only: bool,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    backup_notice: Option<String>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    backup_busy: bool,
+    unavailable: bool,
     schedule: Entity<Select>,
     /// "Automatically write changes into XMP".
     auto_write: Entity<Checkbox>,
@@ -40,6 +53,7 @@ pub struct CatalogPanel {
     /// This catalog's names for the red, yellow, green, blue and purple labels.
     label_fields: Vec<Entity<TextField>>,
     /// A backup the person asked to restore, awaiting confirmation.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     confirm_restore: Option<Backup>,
     /// The Photos library this catalog follows, and how that stands.
     following: Option<Following>,
@@ -52,6 +66,10 @@ fn catalog_name(path: &Path) -> String {
 
 impl Render for CatalogPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.restore_only {
+            return div().w(px(520.0)).max_w_full().child(self.render_backups(cx)).into_any_element();
+        }
         let p = palette(cx);
         let t = theme(cx);
         let recent: Vec<AnyElement> = self
@@ -173,7 +191,7 @@ impl Render for CatalogPanel {
                                 .detach();
                             })),
                     ),
-            )
+            ).into_any_element()
     }
 }
 
@@ -234,7 +252,7 @@ impl CatalogPanel {
                                     .id(ui::id("following-open-fda"))
                                     .variant(ButtonVariant::Outline)
                                     .size(ButtonSize::Small)
-                                    .on_click(|_, _, cx| cx.open_url(crate::importer::FULL_DISK_ACCESS_URL)),
+                                    .on_click(|_, _, cx| crate::web_link::open_full_disk_access(cx)),
                             ))
                         }),
                 )
@@ -317,6 +335,7 @@ impl CatalogPanel {
             )
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn render_backups(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = palette(cx);
         let t = theme(cx);
@@ -346,7 +365,7 @@ impl CatalogPanel {
                                     .child(format!("{:.1} MB", backup.size as f64 / 1_048_576.0)),
                             )
                             .child(
-                                Button::new("Restore…")
+                                Button::new(if self.unavailable { "Recover a copy…" } else { "Restore…" })
                                     .id(ui::id(&format!("restore-{i}")))
                                     .variant(ButtonVariant::Ghost)
                                     .size(ButtonSize::Small)
@@ -365,14 +384,14 @@ impl CatalogPanel {
             .flex_col()
             .gap(px(t.spacing.small))
             .child(div().text_color(p.text_muted).text_size(px(t.typography.caption)).child("Backups"))
-            .child(
+            .when(!self.unavailable, |e| e.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(t.spacing.small))
                     .child(div().flex_none().child("Back up"))
                     .child(div().flex_1().min_w(px(0.0)).child(self.schedule.clone())),
-            )
+            ))
             .children(rows)
             .when(self.backups.is_empty(), |e| {
                 e.child(div().text_color(p.text_muted).child("No backups yet."))
@@ -387,24 +406,36 @@ impl CatalogPanel {
                         .p(px(t.spacing.medium))
                         .rounded(px(t.radii.medium))
                         .bg(p.muted)
-                        .child(format!(
-                            "Replace {} with the backup from {}? The catalog as it is now is backed up first, \
-                             so this can be undone.",
-                            self.current_name, backup.label
-                        ))
+                        .child(if self.unavailable {
+                            format!("Recover the backup from {} into a new catalog? The original file will be left as it is.", backup.label)
+                        } else {
+                            format!("Replace {} with the backup from {}? The catalog as it is now is backed up first, so this can be undone.", self.current_name, backup.label)
+                        })
                         .child(
                             div()
                                 .flex()
                                 .gap(px(t.spacing.small))
                                 .child(
-                                    Button::new("Restore")
+                                    Button::new(if self.unavailable { "Choose recovery location…" } else { "Restore" })
                                         .id(ui::id("confirm-restore"))
-                                        .variant(ButtonVariant::Destructive)
+                                        .variant(if self.unavailable { ButtonVariant::Secondary } else { ButtonVariant::Destructive })
                                         .size(ButtonSize::Small)
                                         .on_click(cx.listener(move |panel, _, _, cx| {
                                             panel.confirm_restore = None;
                                             let target = target.clone();
-                                            panel.app.update(cx, |app, cx| app.restore_backup(target, cx)).ok();
+                                            if panel.unavailable {
+                                                let dir = panel.current.parent().map(Path::to_path_buf).unwrap_or_default();
+                                                let recovery = cx.prompt_for_new_path(&dir, Some("Recovered.laika"));
+                                                cx.spawn(async move |panel, cx| {
+                                                    let Ok(Ok(Some(path))) = recovery.await else { return };
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.app.update(cx, |app, cx| app.recover_catalog_to(target, path, cx)).ok();
+                                                    }).ok();
+                                                }).detach();
+                                            } else {
+                                                panel.app.update(cx, |app, cx| app.restore_backup(target, cx)).ok();
+                                            }
+                                            cx.notify();
                                         })),
                                 )
                                 .child(
@@ -433,9 +464,9 @@ impl CatalogPanel {
                             .text_size(px(t.typography.caption))
                             .text_color(p.text_muted)
                             .truncate()
-                            .child(backup_dir(&self.current).display().to_string()),
+                            .child(self.backup_location.display().to_string()),
                     )
-                    .child(
+                    .when(!self.unavailable, |e| e.child(
                         Button::new("Back up now")
                             .id(ui::id("back-up-now"))
                             .variant(ButtonVariant::Outline)
@@ -443,7 +474,7 @@ impl CatalogPanel {
                             .on_click(cx.listener(|panel, _, _, cx| {
                                 panel.app.update(cx, |app, cx| app.back_up_now(cx)).ok();
                             })),
-                    ),
+                    )),
             )
     }
 }
@@ -453,15 +484,26 @@ impl Laika {
     pub fn refresh_catalog_panel(&mut self, cx: &mut Context<Self>) {
         let Some((_, panel, _)) = &self.catalog_dialog else { return };
         let (current, current_name) = (self.catalog_path.clone(), self.catalog.name.clone());
-        let backups = list_backups(&current);
+        let backups = self.catalog_backups();
+        let backup_location = self.catalog_backup_location();
         let unsaved = self.unsaved_metadata_count();
         let auto_write = self.auto_write_xmp;
         let following = self.following();
+        let unavailable = self.db.is_none();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (notice, busy) = (self.backup_watch.notice.clone(), self.backup_watch.manual_busy);
         panel.update(cx, |panel, cx| {
             panel.following = following;
             panel.current = current;
             panel.current_name = current_name;
             panel.backups = backups;
+            panel.backup_location = backup_location;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                panel.backup_notice = notice;
+                panel.backup_busy = busy;
+            }
+            panel.unavailable = unavailable;
             panel.unsaved_metadata = unsaved;
             panel.auto_write.update(cx, |c, cx| c.set_checked(auto_write, cx));
             cx.notify();
@@ -469,24 +511,48 @@ impl Laika {
     }
 
     pub fn open_catalogs(&mut self, cx: &mut Context<Self>) {
+        self.open_catalogs_view(false, cx);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn open_restore_backups(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, panel, _)) = &self.catalog_dialog {
+            panel.update(cx, |panel, cx| {
+                panel.restore_only = true;
+                cx.notify();
+            });
+        } else {
+            self.open_catalogs_view(true, cx);
+        }
+    }
+
+    fn open_catalogs_view(&mut self, restore_only: bool, cx: &mut Context<Self>) {
         // The dialog is about catalog files: others to open, backups, what is saved to photos' files.
         if !host::CATALOG_FILES || self.catalog_dialog.is_some() {
             return;
         }
         let app = cx.entity().downgrade();
-        let (current, recent) = (self.catalog_path.clone(), self.prefs.recent.clone());
+        let (current, recent) = (self.catalog_path.clone(), self.prefs.get(&RECENT).clone());
         let current_name = self.catalog.name.clone();
-        let backups = list_backups(&current);
+        let backups = self.catalog_backups();
+        let backup_location = self.catalog_backup_location();
         let schedule_id = self.backup_schedule.id();
         let (auto_write_on, unsaved_metadata) = (self.auto_write_xmp, self.unsaved_metadata_count());
         let label_names = self.catalog.label_names.clone();
         let following = self.following();
+        let unavailable = self.db.is_none();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (notice, busy) = (self.backup_watch.notice.clone(), self.backup_watch.manual_busy);
         let panel = cx.new(|cx| {
-            let auto_write = cx.new(|_| Checkbox::new("Automatically write changes into XMP", auto_write_on));
-            let auto_write_subscription = cx.subscribe(&auto_write, |panel: &mut CatalogPanel, _, e: &checkbox::ChangeRequested, cx| {
+            let auto_write = cx.new(|_| Checkbox::controlled("Automatically write changes into XMP", auto_write_on));
+            let auto_write_subscription = cx.subscribe(&auto_write, |panel: &mut CatalogPanel, checkbox, e: &checkbox::ChangeRequested, cx| {
                 let on = e.0;
-                panel.app.update(cx, |app, cx| app.set_auto_write(on, cx)).ok();
-                if on {
+                let actual = panel.app.update(cx, |app, cx| {
+                    app.set_auto_write(on, cx);
+                    app.auto_write_xmp
+                }).unwrap_or(false);
+                checkbox.update(cx, |checkbox, cx| checkbox.set_checked(actual, cx));
+                if actual {
                     panel.unsaved_metadata = 0;
                 }
                 cx.notify();
@@ -517,8 +583,11 @@ impl Laika {
             });
             let subscription = cx.subscribe(&schedule, |panel: &mut CatalogPanel, select, e: &select::ValueChanged, cx| {
                 let chosen = BackupSchedule::from_id(e.0.as_deref().unwrap_or_default());
-                select.update(cx, |s, cx| s.set_value(Some(chosen.id().into()), cx));
-                panel.app.update(cx, |app, cx| app.set_backup_schedule(chosen, cx)).ok();
+                let actual = panel.app.update(cx, |app, cx| {
+                    app.set_backup_schedule(chosen, cx);
+                    app.backup_schedule
+                }).unwrap_or(chosen);
+                select.update(cx, |s, cx| s.set_value(Some(actual.id().into()), cx));
             });
             subscriptions.push(subscription);
             CatalogPanel {
@@ -528,10 +597,19 @@ impl Laika {
                 recent,
                 error: None,
                 backups,
+                backup_location,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                restore_only,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                backup_notice: notice,
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                backup_busy: busy,
+                unavailable,
                 schedule,
                 auto_write,
                 unsaved_metadata,
                 label_fields,
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 confirm_restore: None,
                 following,
                 _subscriptions: subscriptions,
@@ -539,10 +617,12 @@ impl Laika {
         });
         let content = panel.clone();
         let focus = self.focus.clone();
-        let dialog = cx.new(|_| Dialog::with_content("Catalogs", move || content.clone()).return_focus_to(&focus));
+        let title = if restore_only { "Restore from Backup" } else { "Catalogs" };
+        let dialog = cx.new(|_| Dialog::with_content(title, move || content.clone()).return_focus_to(&focus));
         let subscription = cx.subscribe(&dialog, |this, _, e: &OpenChanged, cx| {
             if !e.0 {
                 this.catalog_dialog = None;
+                    this.undo_log.end_text_edit();
                 cx.notify();
             }
         });
@@ -553,7 +633,16 @@ impl Laika {
     /// Open the catalog at `path`, or create a new empty one there when `create` is set. On
     /// failure the current catalog stays open and the dialog shows why.
     pub fn open_catalog_at(&mut self, path: PathBuf, create: bool, cx: &mut Context<Self>) {
-        if !create && path == self.catalog_path {
+        if !self.undo_log.trash_pending.is_empty() {
+            self.show_notice("Wait for Move to Trash to finish before switching catalogs.", cx);
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if !create && self.sample_session.as_ref().is_some_and(|session| session.return_path == path) {
+            self.close_sample_catalog(cx);
+            return;
+        }
+        if !create && path == self.catalog_path && self.db.is_some() {
             self.catalog_dialog = None;
             cx.notify();
             return;
@@ -596,10 +685,83 @@ impl Laika {
         cx.notify();
     }
 
+    fn recover_catalog_to(&mut self, backup: PathBuf, path: PathBuf, cx: &mut Context<Self>) {
+        let generation = self.generation;
+        let copy = path.clone();
+        let job = cx.background_executor().spawn(async move {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                let _gate = crate::storage::Store::Backups.gate();
+                crate::backup::recover(&backup, &copy)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            Db::recover_to(&backup, &copy)
+        });
+        cx.spawn(async move |app, cx| {
+            let result = job.await;
+            app.update(cx, |app, cx| match result {
+                Ok((db, catalog)) if app.generation == generation
+                    && app.undo_log.trash_pending.is_empty() && !app.activity.running("Import")
+                    && !app.activity.running("Import from Apple Photos") && app.flush_blocking().is_ok() => {
+                    app.replace_catalog(Arc::new(Mutex::new(db)), catalog, path, cx);
+                    app.catalog_dialog = None;
+                    app.show_notice("Opened the restored catalog copy.", cx);
+                }
+                Ok(_) => app.show_notice(format!("Saved a recovered catalog at {}.", path.display()), cx),
+                Err(error) => match &app.catalog_dialog {
+                    Some((_, panel, _)) => panel.update(cx, |panel, cx| {
+                        panel.error = Some(format!("Couldn’t restore the backup. {error}"));
+                        cx.notify();
+                    }),
+                    None => app.show_notice(format!("Couldn’t restore the backup. {error}"), cx),
+                },
+            }).ok();
+        }).detach();
+    }
+
     /// Swap in another catalog. Background work from the previous one is discarded: every job
     /// checks the generation it started in before touching the app.
     pub fn replace_catalog(&mut self, store: Store, catalog: Catalog, path: PathBuf, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.clear_video_scrub(cx);
+        self.close_annotate(cx);
+        self.cutout_colour = None;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.publish_dialog = None;
+            if let Some(progress) = self.publish_progress.take() {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.print_dialog = None;
+            self.slideshow_dialog = None;
+            if let Some(player) = self.slideshow_window.take() {
+                let _ = player.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        self.activity.detach_catalog(self.generation);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let second_parent = self.close_second_window(cx);
+        if let Some((id, _)) = self.activity.thumbnails.take() {
+            self.finish_activity(Some(id), "Thumbnail building stopped when the catalog changed", Vec::new(), None, cx);
+        }
+        self.stop_keyword_painter(cx);
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(copy) = self.clipboard_photo_cancel.take() {
+            copy.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.generation += 1;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.lightroom_dialog = None;
+            self.catalog_transfer_dialog = None;
+            self.close_tether(cx);
+            self.stop_folder_watches(cx);
+            self.welcome_startup = false;
+            self.welcome_dismissed = false;
+        }
         for (_, thumb) in self.thumbs.drain() {
             cx.drop_image(thumb.image, None);
         }
@@ -607,49 +769,84 @@ impl Laika {
             cx.drop_image(image, None);
         }
         self.review.clear(cx);
+        self.aids.clear_catalog();
         self.clear_hover_preview(cx);
         self.forget_detail_pane(cx);
         self.forget_profile_thumbs(cx);
+        self.quick.forget_photo(cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.close_video_loupe(cx);
         self.thumb_queue.clear();
         self.thumb_pending.clear();
         self.thumb_failed.clear();
         self.thumb_seen.clear();
         self.thumb_workers = 0;
+        self.finder.clear_catalog();
         self.preview = Preview::default();
         self.preview_error = None;
         self.gallery = None;
         self.timeline = None;
+        self.map = Default::default();
         self.timeline_list.reset(0);
         self.dirty.clear();
+        self.deleted.clear();
+        self.undo_log = Default::default();
         self.catalog_dirty = false;
         self.save_error = None;
-        self.writing = false;
+        self.pending_write = None;
         self.pending_ui = None;
         self.retry_task = None;
         self.last_saved = None;
         self.importing = false;
         self.import_dialog = None;
+        self.context_menu = None;
+        self.history_dialog = None;
         self.previous_selection = None;
+        self.retouch.reset();
 
         self.selected = catalog.photos().first().map_or(0, |p| p.id);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.reset_people_view(cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.reset_similarity(cx);
         self.catalog = catalog;
-        let (ui, schedule) = {
-            let db = crate::save::lock(&store);
-            (db.load_ui(), db.meta("backup_schedule"))
-        };
-        self.backup_schedule = BackupSchedule::from_id(&schedule.unwrap_or_default());
+        let ui = crate::save::lock(&store).load_ui();
         self.db = Some(store);
-        self.reset_metadata_sync();
-        self.catalog_path = path.clone();
-        self.open_smart_previews();
-        if self.prefs_enabled {
-            self.prefs.opened(&path);
-            if let Err(e) = self.prefs.save(&crate::prefs::default_path()) {
-                self.show_notice(format!("Couldn't save preferences: {e}"), cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.welcome_pending = false;
+            if self.sample_session.as_ref().is_some_and(|session| !session.contains_catalog(&path)) {
+                self.sample_session = None;
             }
+        }
+        self.catalog_path = path.clone();
+        self.initialize_catalog_settings();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.watch_backups(cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.refresh_folder_watches(cx);
+        self.reset_metadata_sync();
+        self.open_smart_previews();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let remember_catalog = self.prefs_enabled && self.sample_session.is_none();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let remember_catalog = self.prefs_enabled;
+        if remember_catalog {
+            self.change_preferences(cx, |prefs| prefs.opened(&path));
         }
         // The filter comes from the catalog being opened (`apply_ui_state`).
         self.apply_ui_state(ui.as_ref(), cx);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(parent) = second_parent {
+            let generation = self.generation;
+            cx.defer(move |cx| {
+                let _ = parent.update(cx, |app, window, cx| {
+                    if app.generation == generation {
+                        app.open_second_window(window, false, cx);
+                    }
+                });
+            });
+        }
         self.folders_panel.missing_folders.clear();
         self.check_folders(cx);
         self.watch_photos_library(cx);
@@ -658,12 +855,17 @@ impl Laika {
         self.sync_failure_alert(cx);
         self.request_develop(cx);
         self.refresh_catalog_panel(cx);
+        self.save_now(cx);
         self.check_files(None, cx);
         cx.notify();
     }
 
     /// Add the bundled sample shoot to this catalog (once).
     pub fn add_sample_shoot(&mut self, cx: &mut Context<Self>) {
+        if host::CATALOG_FILES && self.db.is_none() {
+            self.open_catalogs(cx);
+            return;
+        }
         if self.catalog.photos().iter().any(|p| matches!(p.origin, Origin::Sample(_))) {
             self.set_source(Source::Folder("2026-09 Iceland".into()), cx);
             return;
@@ -688,16 +890,24 @@ impl Laika {
     }
 
     /// What the Library and Develop show when the catalog has no photos yet.
-    pub fn render_empty_catalog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub fn render_empty_catalog(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         // Where there is nothing to import from, the sample photos are the way in.
-        let description = if host::FILES {
+        let unavailable = host::CATALOG_FILES && self.db.is_none();
+        let title = if self.safe_mode && unavailable { "No catalog open".into() } else if unavailable { "Catalog unavailable".into() } else { format!("{} is empty", self.catalog.name) };
+        let description = if self.safe_mode && unavailable {
+            "Open Catalogs to choose a catalog for this session."
+        } else if unavailable {
+            "Open another catalog, or recover a backup into a new file. The original catalog won't be changed."
+        } else if host::PHOTOS_LIBRARY {
             "Import photos from files or your Apple Photos library. Originals stay where they are."
+        } else if host::FILES {
+            "Import photos from files. Originals stay where they are."
         } else {
             "Start with the sample photos to try the Library and Develop."
         };
         div().flex_1().flex().items_center().justify_center().bg(p.background).child(
-            EmptyState::new(format!("{} is empty", self.catalog.name))
+            EmptyState::new(title)
                 .id(ui::id("empty-catalog"))
                 .icon(icon(Icon::Gallery, 24.0, p.text_muted))
                 .description(description)
@@ -705,20 +915,23 @@ impl Laika {
                     div()
                         .flex()
                         .gap(px(8.0))
-                        .children(host::FILES.then(|| {
+                        .children((host::FILES && !unavailable).then(|| {
                             Button::new("Import photos…")
                                 .id(ui::id("empty-import"))
                                 .size(ButtonSize::Small)
                                 .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx)))
                         }))
-                        .child(
+                        .children((!unavailable && !host::CATALOG_FILES).then(||
                             Button::new("Try with sample photos")
                                 .id(ui::id("empty-samples"))
                                 .variant(ButtonVariant::Outline)
                                 .size(ButtonSize::Small)
-                                .on_click(cx.listener(|this, _, _, cx| this.add_sample_shoot(cx))),
-                        ),
+                                .on_click(cx.listener(|this, _, _, cx| this.add_sample_shoot(cx)))
+                        ))
+                        .children(unavailable.then(|| Button::new("Open Catalogs…")
+                            .id(ui::id("empty-recovery"))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_catalogs(cx))))),
                 ),
-        )
+        ).into_any_element()
     }
 }

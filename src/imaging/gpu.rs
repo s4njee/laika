@@ -25,7 +25,7 @@
 //!
 //! In a browser (WebGPU) nothing can wait on the GPU: the device and every read back arrive
 //! later. So the work is written once as futures ([`develop_to_async`], [`develop16_to_async`]),
-//! which a page awaits after [`open`]. The functions without `_async` are those same futures
+//! which a page awaits after `open`. The functions without `_async` are those same futures
 //! waited on, for the Mac app's background threads.
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,7 +38,7 @@ use super::develop::{Developed, Developed16, Param, Settings, display_table, lig
 use super::effects::{Grain, Vignette, VignetteStyle};
 use super::geometry::histogram_of;
 use super::grading::Grade;
-use super::lens::{Defringe, LensGain};
+use super::lens::Defringe;
 use super::mixer::Mixer;
 use super::space::Target;
 use super::{Prepared, SourceImage};
@@ -77,15 +77,42 @@ static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 
 static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn forced_off() -> bool {
+    crate::runtime_options::gpu_forced_off()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn disabled() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    forced_off()
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn gpu() -> Option<&'static Gpu> {
-    if BROKEN.load(std::sync::atomic::Ordering::Relaxed) {
+    if disabled() || BROKEN.load(std::sync::atomic::Ordering::Relaxed) {
         return None;
     }
     GPU.get_or_init(|| {
-        if matches!(std::env::var("LAIKA_GPU").as_deref(), Ok("off" | "0" | "no")) {
-            return None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            std::panic::catch_unwind(|| pollster::block_on(Gpu::open())).unwrap_or_else(|_| {
+                log::warn!("Develop GPU initialization failed. Falling back to the CPU.");
+                None
+            })
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         pollster::block_on(Gpu::open())
     })
     .as_ref()
@@ -103,6 +130,7 @@ fn gpu() -> Option<&'static Gpu> {
 /// Find the GPU and build the passes, ahead of the first develop. Whether develops can run
 /// on it. A browser only gives its GPU to something that waits for it, so there this has to
 /// have been awaited before any develop is asked for.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub async fn open() -> bool {
     #[cfg(target_family = "wasm")]
     if GPU.get().is_none() {
@@ -122,7 +150,54 @@ pub fn adapter_name() -> Option<String> {
     ADAPTER.get().cloned()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn adapter_status() -> Option<(&'static str, bool)> {
+    let name = ADAPTER.get()?;
+    Some((name, !disabled() && !BROKEN.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
 static ADAPTER: OnceLock<String> = OnceLock::new();
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static PREFERRED_ADAPTER: OnceLock<Option<String>> = OnceLock::new();
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static ADAPTER_CHOICES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn set_preferred_adapter(adapter: Option<String>) {
+    let _ = PREFERRED_ADAPTER.set(adapter);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn adapter_choices() -> &'static [(String, String)] {
+    ADAPTER_CHOICES.get().map_or(&[], Vec::as_slice)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn discover_adapters(instance: &wgpu::Instance) -> Vec<(String, String, wgpu::Adapter)> {
+    let mut occurrences = std::collections::HashMap::<_, usize>::new();
+    instance.enumerate_adapters(wgpu::Backends::all()).await.into_iter().filter_map(|adapter| {
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu {
+            return None;
+        }
+        let group = format!("{:?}:{}:{}:{}", info.backend, info.vendor, info.device, info.name);
+        let index = occurrences.entry(group.clone()).or_default();
+        *index += 1;
+        Some((format!("{group}:{index}"), format!("{} ({:?})", info.name, info.backend), adapter))
+    }).collect()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn probe_adapter_choices() {
+    if ADAPTER_CHOICES.get().is_none() {
+        let _ = std::panic::catch_unwind(|| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let found = pollster::block_on(discover_adapters(&instance));
+            let _ = ADAPTER_CHOICES.set(found.into_iter().map(|(id, name, _)| (id, name)).collect());
+        });
+    }
+}
 
 impl Gpu {
     async fn open() -> Option<Gpu> {
@@ -132,15 +207,35 @@ impl Gpu {
             descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
         }
         let instance = wgpu::Instance::new(descriptor);
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })
-            .await
-            .ok()?;
-        let _ = ADAPTER.set(adapter.get_info().name);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let chosen = {
+            let found = discover_adapters(&instance).await;
+            let _ = ADAPTER_CHOICES.set(found.iter().map(|(id, label, _)| (id.clone(), label.clone())).collect());
+            PREFERRED_ADAPTER.get().and_then(Option::as_ref).and_then(|requested| {
+                found.into_iter().find_map(|(id, _, adapter)| (id == *requested).then_some(adapter))
+            })
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let chosen: Option<wgpu::Adapter> = None;
+        let adapter = match chosen {
+            Some(adapter) => adapter,
+            None => instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default()
+            }).await.inspect_err(|error| log::debug!("Develop could not find a GPU adapter: {error}")).ok()?,
+        };
+        let info = adapter.get_info();
+        // GPUI can draw the window with a software adapter. Develop already has a CPU
+        // implementation, so running its compute shaders through that adapter adds overhead.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if info.device_type == wgpu::DeviceType::Cpu {
+            log::info!("Develop is bypassing the software adapter {}", info.name);
+            return None;
+        }
         let limits = adapter.limits();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor { label: Some("laika develop"), required_limits: limits.clone(), ..Default::default() })
             .await
+            .inspect_err(|error| log::warn!("Develop could not start the GPU device: {error}"))
             .ok()?;
         let texture = |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
             binding,
@@ -205,6 +300,7 @@ impl Gpu {
             )
         });
         let blank = upload(&device, &queue, 1, 1, &[1.0, 0.0, 0.0, 0.0]);
+        let _ = ADAPTER.set(info.name);
         Some(Gpu { device, queue, core, geometry, blank, largest: limits.max_texture_dimension_2d })
     }
 
@@ -301,6 +397,7 @@ const WARP_PLAIN: u32 = 4096;
 const WARP_PROJECTIVE: u32 = 8192;
 const HAS_UNRADIAL: u32 = 16384;
 const HAS_TARGET: u32 = 32768;
+const HAS_POINT_COLOUR: u32 = 65536;
 
 // And the ones `geometry.wgsl` reads.
 const PLAIN: u32 = 1;
@@ -338,7 +435,9 @@ pub async fn develop_to_async(prepared: &Prepared, settings: &Settings, white: (
     // Blue, green, red, opaque: the bytes as they were read back.
     let (width, height, bgra) = run(prepared, settings, white, false, target).await?;
     let histogram = histogram_of(&bgra);
-    Some(Developed { width, height, bgra, histogram })
+    let mut photo = Developed { width, height, bgra, histogram };
+    settings.annotations.composite_preview(&mut photo, target);
+    Some(photo)
 }
 
 /// Develop `prepared` at 16 bits a channel on the GPU: what [`super::develop16`] gives.
@@ -374,7 +473,12 @@ pub async fn develop16_to_async(prepared: &Prepared, settings: &Settings, white:
 
 /// Both passes and the read back: the output's size and its texels, row after row.
 async fn run(prepared: &Prepared, settings: &Settings, white: (f32, f32), deep: bool, target: &Target) -> Option<(u32, u32, Vec<u8>)> {
-    let Sent { device, staging, memory, validation, size: (ow, oh), row, padded } = send(prepared, settings, white, deep, target)?;
+    if gpu().is_none() || !settings.masks.is_none() {
+        return None;
+    }
+    let corrected = prepared.retouched(settings.retouches);
+    let capture = corrected.as_deref().unwrap_or(prepared);
+    let Sent { device, staging, memory, validation, size: (ow, oh), row, padded } = send(capture, settings, white, deep, target)?;
     if let Some(error) = [memory.await, validation.await].into_iter().flatten().next() {
         eprintln!("The GPU refused a develop; developing on the CPU from now on. {error}");
         BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -419,19 +523,20 @@ struct Sent<M, V> {
 /// GPU's objections can't be carried from thread to thread, and the Mac app waits for the
 /// answers on a thread of its pool, so it is all closed before this returns.
 fn send(
-    prepared: &Prepared,
+    capture: &Prepared,
     settings: &Settings,
     white: (f32, f32),
     deep: bool,
     target: &Target,
 ) -> Option<Sent<impl Future<Output = Option<wgpu::Error>> + use<>, impl Future<Output = Option<wgpu::Error>> + use<>>> {
-    // Local adjustments (masks) are not done here: the CPU develops a masked photo.
     if !settings.masks.is_none() {
         return None;
     }
     let gpu = gpu()?;
-    let (w, h) = (prepared.width(), prepared.height());
-    let warp = prepared.warp(settings);
+    let (w, h) = (capture.width(), capture.height());
+    let warp = capture.warp(settings);
+    let positive = capture.positive(settings);
+    let prepared = positive.as_deref().unwrap_or(capture);
     // The geometry pass has room for the manual change of radius and a profile's.
     if !gpu.fits(w, h) || warp.radial.len() > 2 {
         return None;
@@ -461,7 +566,7 @@ fn send(
     });
 
     // ---- the per-pixel pipeline's numbers and tables
-    let mut block = Block::<22, 4>::new();
+    let mut block = Block::<23, 4>::new();
     let mut tables: Vec<f32> = display_table();
     let mut flags = if deep { DEEP } else { 0 };
     let s = |p: Param| settings.get(p) / 100.0;
@@ -481,7 +586,7 @@ fn send(
         block.f[6] = [d.purple, d.green, 0.0, 0.0];
         block.f[7] = [d.purple_hue.0, d.purple_hue.1, d.green_hue.0, d.green_hue.1];
     }
-    if let Some(g) = LensGain::new(settings, prepared.correction(settings).as_ref(), (w as f32, h as f32)) {
+    if positive.is_none() && let Some(g) = capture.capture_gain(settings, (w, h)) {
         flags |= HAS_LENS_GAIN;
         block.f[8] = [g.centre.0, g.centre.1, g.per_pixel, g.amount];
         block.f[9] = [g.falloff[0], g.falloff[1], g.falloff[2], g.stops];
@@ -513,11 +618,24 @@ fn send(
         block.i[2][2] = tables.len() as u32;
         tables.extend_from_slice(&grade.encode);
     }
+    if !settings.bw && settings.mixer_on && let Some(swatches) = settings.point_colours.active() {
+        use super::space::{FROM_PROPHOTO, TO_PROPHOTO};
+
+        flags |= HAS_POINT_COLOUR;
+        block.i[3][3] = tables.len() as u32;
+        tables.push(swatches.iter().filter(|s| s.active()).count() as f32);
+        tables.extend(TO_PROPHOTO.into_iter().flatten());
+        tables.extend(FROM_PROPHOTO.into_iter().flatten());
+        for swatch in swatches.iter().filter(|s| s.active()) {
+            tables.extend(swatch.numbers());
+            tables.push(swatch.variance);
+        }
+    }
     if let Some((look, amount)) = prepared.look(settings) {
         flags |= HAS_LOOK;
         block.f[5][2] = amount;
         block.i[2][3] = tables.len() as u32;
-        tables.extend(look.table.iter().flatten());
+        look.pack_gpu(&mut tables);
     }
     if let Some(v) = Vignette::new(settings) {
         flags |= HAS_VIGNETTE;
@@ -532,6 +650,7 @@ fn send(
         block.f[13] = [frame.rot.0, frame.rot.1, frame.crop_centre.0, frame.crop_centre.1];
         block.f[14] = [frame.half.0, frame.half.1, warp.w, warp.h];
         block.f[15][0] = warp.norm;
+        block.f[22] = warp.orientation.axes();
         rows(&warp.forward, &mut block.f[16..19]);
         flags |= if warp.plain { WARP_PLAIN } else { 0 } | if warp.projective { WARP_PROJECTIVE } else { 0 };
         if !warp.unradial.is_empty() {
@@ -562,13 +681,14 @@ fn send(
     let crop = settings.crop;
     let resample = !(crop.is_full() && warp.is_plain());
     let grain = Grain::new(settings);
-    let (ow, oh) = if resample { crop.output_size(w, h) } else { (w, h) };
+    let (cw, ch) = settings.orientation.size(w, h);
+    let (ow, oh) = if resample { crop.output_size(cw, ch) } else { (w, h) };
     let second = resample || grain.is_some();
     let mut shape = Block::<16, 2>::new();
     if second {
         let (sin, cos) = crop.angle.to_radians().sin_cos();
         let mut bits = if resample { RESAMPLE } else { 0 };
-        shape.f[0] = [crop.left * w as f32, crop.top * h as f32, sin, cos];
+        shape.f[0] = [crop.left * cw as f32, crop.top * ch as f32, sin, cos];
         shape.f[1] = [warp.w, warp.h, warp.norm, 0.0];
         rows(&warp.back, &mut shape.f[2..5]);
         bits |= if warp.plain { PLAIN } else { 0 } | if warp.projective { PROJECTIVE } else { 0 };
@@ -590,6 +710,7 @@ fn send(
             shape.f[13] = [grain.amount, grain.size, grain.roughness, 0.0];
         }
         shape.f[14] = [if deep { 65535.0 } else { 255.0 }, scale, 0.0, 0.0];
+        shape.f[15] = warp.orientation.inverse().axes();
         shape.i[0] = [ow, oh, bits, if warp.plain { 0 } else { warp.radial.len() as u32 }];
         // 8-bit photos are kept blue first, so red is the third channel.
         shape.i[1][0] = if deep { 0 } else { 2 };
@@ -763,6 +884,11 @@ pub(crate) mod tests {
         let mut cropped = with(&[(Param::Vignette, -40.0), (Param::GrainAmount, 30.0)]);
         cropped.crop = Crop { left: 0.12, top: 0.2, right: 0.9, bottom: 0.83, angle: -4.5 };
         cases.push(("crop, straighten, vignette and grain", cropped));
+        let mut reflected = cropped;
+        let orientation = super::super::orientation::Orientation::Transverse;
+        reflected.orientation = orientation;
+        reflected.crop = orientation.crop(cropped.crop);
+        cases.push(("rotated and reflected crop with vignette and grain", reflected));
         let mut everything = crate::export::tests::busy_settings().with(&[
             (Param::LensDistortion, -20.0),
             (Param::PerspVertical, 18.0),
@@ -776,6 +902,12 @@ pub(crate) mod tests {
         everything.crop = Crop { left: 0.05, top: 0.08, right: 0.97, bottom: 0.95, angle: 2.0 };
         everything.effects.style = VignetteStyle::HighlightPriority;
         cases.push(("everything", everything));
+        let mut retouch = with(&[(Param::Exposure, 0.35), (Param::Texture, 25.0)]);
+        retouch.retouches = crate::imaging::retouch::Retouches::from_json(&serde_json::json!([
+            { "kind": "clone", "points": [[0.48, 0.44], [0.60, 0.51]], "source": [0.21, 0.29], "radius": 0.045, "opacity": 0.84 },
+            { "kind": "red-eye", "points": [[0.62, 0.43]], "radius": 0.05 }
+        ]));
+        cases.push(("retouch with texture", retouch));
         cases
     }
 
@@ -814,6 +946,78 @@ pub(crate) mod tests {
             linear.extend([0, 1, 2].map(|r| P3_TO_SRGB[r][0] * p3[0] + P3_TO_SRGB[r][1] * p3[1] + P3_TO_SRGB[r][2] * p3[2]));
         }
         Prepared::new(Arc::new(SourceImage::from_linear(w, h, linear, (5200.0, 4.0)).at_scale(0.5)))
+    }
+
+    #[test]
+    fn creative_lut_keeps_a_33_point_gradient_smooth_at_16_bits() {
+        use crate::imaging::creative_lut::tests::{COMBINED, ONE_D, cube};
+        use crate::imaging::profile::{CreativeProfile, LutSpace};
+        use crate::imaging::{DEFAULT_WHITE, SourceImage};
+
+        const WIDTH: u32 = 1600;
+        let linear = (0..WIDTH).flat_map(|x| {
+            let x = 0.15 + 0.69 * x as f32 / (WIDTH - 1) as f32;
+            [x, 0.87 * x + 0.05, 0.79 * x + 0.08].map(super::super::space::decode)
+        }).collect();
+        let prepared = Prepared::new(Arc::new(SourceImage::from_wide(WIDTH, 1, linear)));
+        let default = Settings::default();
+        let original = super::super::develop::develop16(&prepared, &default, DEFAULT_WHITE);
+        let on_gpu = available();
+        for (source, space, ramp) in [
+            (cube(33), LutSpace::Srgb, true),
+            (ONE_D.into(), LutSpace::LinearSrgb, false),
+            (COMBINED.into(), LutSpace::Rec709, false),
+        ] {
+            let profile = CreativeProfile::from_cube(&source, "Gradient", space).unwrap();
+            profile.register();
+            let mut settings = default;
+            settings.profile = profile.id();
+            let cpu = super::super::develop::develop16(&prepared, &settings, DEFAULT_WHITE);
+            assert_ne!(cpu.rgb, original.rgb);
+            let check_smooth = |rgb: &[u16]| {
+                let red: Vec<_> = rgb.iter().step_by(3).copied().collect();
+                let jumps: Vec<_> = red.windows(2).map(|p| i32::from(p[1]) - i32::from(p[0])).collect();
+                assert!(jumps.iter().all(|jump| (0..257).contains(jump)), "a red step degraded to an 8-bit band");
+                assert!(jumps.iter().filter(|&&jump| jump > 0).count() > 1200, "expected distinct high-bit levels");
+            };
+            if ramp {
+                check_smooth(&cpu.rgb);
+            }
+            if on_gpu {
+                let gpu = develop16(&prepared, &settings, DEFAULT_WHITE).expect("GPU accepted the creative LUT");
+                if ramp {
+                    check_smooth(&gpu.rgb);
+                }
+                let error = cpu.rgb.iter().zip(&gpu.rgb).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(error <= 3, "CPU and GPU differ by {error} levels for {space:?}");
+            } else {
+                eprintln!("No GPU available to compare the LUT gradient");
+            }
+            settings.set(Param::ProfileAmount, 0.0);
+            assert_eq!(super::super::develop::develop16(&prepared, &settings, DEFAULT_WHITE).rgb, original.rgb);
+        }
+    }
+
+    #[test]
+    fn point_colour_matches_on_gpu() {
+        use crate::imaging::point_colour::{PointColours, Swatch};
+        let prepared = Prepared::new(Arc::new(scene::sample(0).render(240, 160)));
+        let mut red = Swatch::sampled([0.75, 0.20, 0.25]).unwrap();
+        let mut blue = Swatch::sampled([0.4, 0.65, 0.85]).unwrap();
+        red.shift = [0.7, -0.35, 0.3];
+        blue.shift = [-0.6, 0.3, -0.25];
+        blue.variance = -0.45;
+        let mut settings = Settings::default();
+        settings.point_colours = PointColours::of([red, blue]);
+        let white = crate::imaging::DEFAULT_WHITE;
+        if !available() {
+            eprintln!("No GPU available for Point Colour");
+            return;
+        }
+        let gpu = develop(&prepared, &settings, white).expect("the GPU accepted Point Colour");
+        let cpu = super::super::develop::develop(&prepared, &settings, white);
+        let gap = gpu.bgra.iter().zip(&cpu.bgra).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(gap <= 1, "GPU and CPU Point Colour differ by {gap} levels");
     }
 
     /// The backlog's check: on the test set, the GPU's output is within 1/255 of the CPU's

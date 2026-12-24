@@ -2728,6 +2728,9 @@ Original spec:
 
 ### [ ] L30 — Healing, cloning and red eye
 
+V29 delivered spot and brush Heal and Clone, Visualize Spots, and red-eye and pet-eye
+correction on macOS and Linux. V37 tracks content-aware removal. Windows is deferred.
+
 - **Problem:** Spot removal and red eye are disabled.
 - **Deliver:**
   - Heal and Clone with a brush or spot, size, feather and opacity, auto-sourced or
@@ -3032,7 +3035,9 @@ Original spec:
 - **mkit:** `tree`, `context-menu`, `dialog`.
 - **Touchpoints:** `catalog.rs` (`folders`, `Origin`), `library.rs` (Folders section).
 
-### [ ] L35 — Stacks and auto-stacking
+### [x] L35 — Stacks and auto-stacking
+
+Completed for macOS and Linux under V30 in [Backlog V2](backlogv2.md).
 
 - **Problem:** Bursts and brackets clutter the grid.
 - **Deliver:** Group into Stack (⌘G), expand and collapse (S), set the top of the stack, and a
@@ -3043,7 +3048,9 @@ Original spec:
 - **mkit:** `badge`, `stepper` (threshold).
 - **Touchpoints:** `catalog.rs`, `library.rs`.
 
-### [ ] L36 — Keyword list, hierarchy and suggestions
+### [x] L36 — Keyword list, hierarchy and suggestions
+
+Completed for macOS and Linux under V31 in [Backlog V2](backlogv2.md).
 
 - **Problem:** Keywords are free text per photo with no shared list.
 - **Deliver:** A Keyword List panel with hierarchy, counts, and synonyms. Keyword sets and
@@ -3054,7 +3061,10 @@ Original spec:
 - **mkit:** `tree`, `tag-input` (suggestions already supported), `virtual-list`.
 - **Touchpoints:** `catalog.rs` (`keywords`), `library.rs` (Keywording section).
 
-### [ ] L37 — Metadata panel, presets and batch editing
+### [x] L37 — Metadata panel, presets and batch editing
+
+Metadata views, IPTC editing, and presets are complete for macOS and Linux under
+V32 in [Backlog V2](backlogv2.md). V50 tracks capture-time edits and time-zone shifts.
 
 - **Problem:** Metadata shows six fixed fields; only title and caption are editable.
 - **Deliver:** A full metadata panel with view presets (Default, EXIF, IPTC, Location,
@@ -3078,13 +3088,15 @@ Original spec:
 - **mkit:** none; choose a tile source and record its terms of use.
 - **Touchpoints:** `app.rs` (`Module`), new `map.rs`.
 
-### [ ] L39 — People: face detection and recognition
+### [x] L39 — People: face detection and recognition
 
 - **Problem:** No way to find photos of a person.
 - **Deliver:** On-device face detection and clustering, naming with suggestions, a People
   view, and keyword integration. Opt-in, with the index stored in the catalog only.
 - **Done when:** Naming a person in 5 photos finds most of their other photos as suggestions,
   and turning the feature off deletes the index.
+- **Verified:** [W22](backlogv3.md#x-w22--people-p1-l39) covers naming, matching and deleting
+  each catalog’s index on macOS and Linux.
 - **mkit:** grid (**K4**), `tag-input`.
 - **Touchpoints:** new `faces` module; model licence review.
 
@@ -3116,8 +3128,8 @@ Original spec:
 
 - **Problem:** No way to present a collection.
 - **Deliver:** A slideshow with templates, intro and ending slides, music, timing, and export
-  as video. A static web gallery export (Laika's gallery builder is the reference, see Laika's
-  `photogallery.md`).
+  as video. A static web gallery export, planned in [backlog-albums.md](backlog-albums.md)
+  (A-numbers).
 - **Done when:** A 50-photo slideshow plays full screen with transitions and exports to MP4,
   and a gallery export opens locally and is responsive at 375 px.
 - **mkit:** `timeline` (slide timing), `form-layout`.
@@ -3164,7 +3176,11 @@ Original spec:
 - **mkit:** `dialog`, `progress`.
 - **Touchpoints:** `imaging/`; model licence review.
 
-### [ ] L47 — Video files in the catalog
+### [x] L47 — Video files in the catalog
+
+Verified on macOS and Linux with a mixed-card import. Videos are searchable in Library and
+play in Loupe with system FFmpeg. Loupe can save a trimmed MP4 or capture a PNG still alongside
+the original. Windows is deferred.
 
 - **Problem:** Cards contain video, and import skips it.
 - **Deliver:** Import video, show the duration badge in the grid, play and trim in the loupe,

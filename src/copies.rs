@@ -12,6 +12,7 @@ use gpui_pre::{Context, IntoElement, Pixels, Point, Window};
 use mkit::badge::{Badge, Status as BadgeStatus};
 use mkit::context_menu::MenuItem;
 
+use crate::shortcuts::Command;
 use crate::app::Laika;
 use crate::catalog::{Photo, PhotoId, Source};
 use crate::history::MenuTarget;
@@ -42,6 +43,7 @@ impl Laika {
             return;
         }
         let sources = self.selected_photos();
+        let before = self.catalog_before();
         // Copies made while looking at a collection join it, as in Lightroom.
         let collection = match &self.source {
             Source::Collection(id) => {
@@ -56,11 +58,13 @@ impl Laika {
             if let Some(at) = collection
                 && self.catalog.collections[at].members.contains(&id)
             {
-                self.catalog.collections[at].members.insert(copy);
+                let collection = self.catalog.collections[at].id.clone();
+                self.catalog.add_to_collection(&collection, &[copy]);
                 self.catalog_dirty = true;
             }
             copies.push(copy);
         }
+        self.record_added(before, &copies, "create virtual copies");
         self.gallery = None;
         self.timeline = None;
         self.save_now(cx);
@@ -81,10 +85,13 @@ impl Laika {
         if !self.catalog.contains(id) {
             return;
         }
+        let family = self.catalog.versions_of(id);
+        let before = self.capture_photos(&family, false);
         let changed = self.catalog.set_copy_as_master(id);
         if changed.is_empty() {
             return;
         }
+        self.record_catalog_and_photos(None, "set copy as master", before, None);
         self.dirty.extend(changed);
         self.gallery = None;
         self.timeline = None;
@@ -115,10 +122,19 @@ impl Laika {
         if !self.catalog.contains(id) {
             return Vec::new();
         }
-        let many = self.selected_photos().len() > 1;
+        let many = self.selected_count() > 1;
         let mut items = vec![
-            MenuItem::new("copy", if many { "Create virtual copies" } else { "Create virtual copy" }).shortcut("cmd-'"),
+            MenuItem::new("copy", if many { "Create virtual copies" } else { "Create virtual copy" }).shortcut(self.shortcut_label(Command::CreateVirtualCopy)),
         ];
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.catalog.photo(id).exif.video.is_none() {
+            items.push(MenuItem::new("find-similar", "Find Similar"));
+        }
+        if self.module == crate::app::Module::Album && self.active_album().is_some_and(|album| album.cell(id).is_some()) {
+            items.push(MenuItem::new("album-unplace", "Take Off Album Page")
+                .shortcut(self.shortcut_label(Command::UnplaceAlbumPhotos)).disabled(!self.album_has_placed_selection()));
+            items.push(MenuItem::new("album-remove", "Remove from Album"));
+        }
         if self.catalog.photo(id).is_virtual_copy() {
             items.push(MenuItem::new("master", "Set copy as master"));
             items.push(MenuItem::new("remove-copy", "Remove virtual copy"));
@@ -128,36 +144,82 @@ impl Laika {
             items.push(MenuItem::new("build-smart-previews", "Build smart previews"));
             items.push(MenuItem::new("discard-smart-previews", "Discard smart previews"));
         }
-        // A photo with a file can be shown in Finder, and found again if the file has gone.
+        // A photo with a file can be shown in the file manager or reconnected if missing.
         if host::FILES && self.file_of(id).is_some() {
             if self.is_missing(id) {
                 items.push(MenuItem::new("locate", "Locate missing photo…"));
-            } else if host::PROGRAMS {
-                items.push(MenuItem::new("finder", "Show in Finder"));
+            } else if crate::file_manager::AVAILABLE {
+                items.push(MenuItem::new("finder", crate::file_manager::LABEL));
             }
         }
         if host::PROGRAMS {
-            items.push(match self.edit_in.usual() {
-                Some(editor) => MenuItem::new("edit-in", format!("Edit in {}…", editor.name)).shortcut("cmd-e"),
-                None => MenuItem::new("edit-in", "Edit in another app…").shortcut("cmd-e"),
-            });
+            let dialog = match self.edit_in.usual() {
+                Some(editor) => MenuItem::new("edit-in", format!("Edit in {}…", editor.name)).shortcut(self.shortcut_label(Command::EditIn)),
+                None => MenuItem::new("edit-in", "Edit in another app…").shortcut(self.shortcut_label(Command::EditIn)),
+            };
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let dialog = {
+                use crate::settings::{EDITOR_PRESETS, SHORTCUTS};
+                let editors = self.prefs.get(&EDITOR_PRESETS);
+                if editors.is_empty() {
+                    dialog
+                } else {
+                    let maps = self.prefs.get(&SHORTCUTS);
+                    let presets = editors.iter().map(|preset| {
+                        let item = MenuItem::new(format!("edit-in-preset-{}", preset.id), &preset.name);
+                        match crate::shortcuts::editor_binding(preset, maps) {
+                            Some(key) => item.shortcut(key.label(crate::shortcuts::Platform::CURRENT)),
+                            None => item,
+                        }
+                    });
+                    MenuItem::new("edit-in-menu", "Edit In").submenu(presets.chain([dialog]).collect())
+                }
+            };
+            items.push(dialog);
         }
-        // Last, so the items above keep their places.
+        // Keep the common photo actions above the stack commands.
         if self.reference_photo() == Some(id) && self.reference.on {
             items.push(MenuItem::new("clear-reference", "Clear reference photo"));
         } else {
             items.push(MenuItem::new("reference", "Set as reference photo"));
+        }
+        items.extend(self.stack_menu_items(id));
+        if self.in_timeline_events() {
+            items.extend(self.timeline_event_menu(id, id));
+        }
+        items.push(MenuItem::new("edit-capture-time", "Edit Capture Time…"));
+        if crate::map::SUPPORTED {
+            items.push(MenuItem::new("show-map", "Show on Map"));
+            items.push(MenuItem::new("copy-location", "Copy Location").disabled(self.catalog.photo(id).gps().is_none()));
+            items.push(MenuItem::new("paste-location", "Paste Location").disabled(!self.has_location_copy()));
+            items.push(MenuItem::new("remove-location", "Remove Location"));
         }
         items
     }
 
     pub(crate) fn photo_menu_chosen(&mut self, id: PhotoId, item: &str, cx: &mut Context<Self>) {
         match item {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "find-similar" => self.find_similar(id, cx),
+            "album-unplace" => self.unplace_album_selection(cx),
+            "album-remove" => self.remove_album_selection(cx),
+            "edit-capture-time" => self.open_capture_time(cx),
+            "show-map" => self.show_on_map(id, cx),
+            "copy-location" => self.copy_photo_location(id),
+            "paste-location" => self.map_menu_action("paste", cx),
+            "remove-location" => self.map_menu_action("remove", cx),
             "copy" => self.create_virtual_copies(cx),
-            "finder" => self.show_photo_in_finder(id),
+            "finder" => self.show_photo_location(id, cx),
             "locate" => self.locate_photo(id, cx),
             "master" => self.set_copy_as_master(id, cx),
             "edit-in" => self.edit_in(cx),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            item if item.starts_with("edit-in-preset-") => {
+                if let Ok(preset_id) = item["edit-in-preset-".len()..].parse() {
+                    self.send_to_editor_preset(preset_id, cx);
+                }
+            }
+
             "reference" => self.set_reference(Some(id), cx),
             "clear-reference" => self.set_reference(None, cx),
             "remove-copy" => {
@@ -170,6 +232,12 @@ impl Laika {
             }
             "build-smart-previews" => self.build_smart_previews(self.selected_photos(), cx),
             "discard-smart-previews" => self.discard_smart_previews(self.selected_photos(), cx),
+            "stack-group" => self.group_stack(cx),
+            "stack-toggle" => self.toggle_stack(id, cx),
+            "stack-cover" => self.set_stack_top(id, cx),
+            "stack-ungroup" => self.unstack(id, cx),
+            "stack-auto" => self.ask_auto_stack(cx),
+            item if item.starts_with("event-") => self.timeline_event_action(id, id, item, cx),
             _ => {}
         }
     }

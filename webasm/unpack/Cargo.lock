@@ -28,7 +28,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "laika-unpack"
+name = "silverprint-unpack"
 version = "0.1.0"
 dependencies = [
  "brotli-decompressor",

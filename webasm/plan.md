@@ -1,16 +1,15 @@
-# Laika in the browser: plan
+# Silverprint in the browser: plan
 
 Status: the proof of concept runs and has answered its three questions (2026-10-11, see
 "Findings"). All four phases have been worked through: the Mac app's own crate compiles for
 the browser, the app itself runs there, it takes photos picked or dropped (camera RAW
 included), keeps them and the work on them between visits, and exports. Phase 4 has parts
-that were not done, each with its reason: see the end of that section. The earlier prototype was
-published as an [artifact](https://claude.ai/artifact/DPWdc3MmpbtiShgKsGRSgq). It does not track
-local builds or the Laika rename automatically.
+that were not done, each with its reason: see the end of that section. The page is redeployed as an artifact after each phase
+(`scripts/artifact.sh`, then publish `artifact.html`): https://claude.ai/artifact/DPWdc3MmpbtiShgKsGRSgq
 
 ## Goal
 
-A web edition of Laika: the Develop module running in a browser tab on WebAssembly and
+A web edition of Silverprint: the Develop module running in a browser tab on WebAssembly and
 WebGPU, sharing the develop pipeline (`src/imaging/`) with the Mac app. It is a reduced edition,
 not a recompile: the parts of the Mac app that lean on macOS or a real file system are replaced
 or left out (see "Not in the web edition").
@@ -32,12 +31,12 @@ Out of scope for the PoC: catalog, library, history, masks, RAW, export, persist
 
 ### How it is built
 
-- `webasm/` is its own crate (`laika-web`, a `cdylib`). It does not touch the Mac app's
+- `webasm/` is its own crate (`silverprint-web`, a `cdylib`). It does not touch the Mac app's
   build.
 - It takes the develop pipeline from the Mac app by path (`#[path = "../../src/imaging/mod.rs"]`),
   so there is one copy of the pixel maths. Whatever in `src/imaging/` stops a wasm build is
   fixed there, behind `cfg`, with the Mac build unchanged.
-- The UI is a small new view. The real Develop panels are methods on `Laika` (`src/app.rs`)
+- The UI is a small new view. The real Develop panels are methods on `Silverprint` (`src/app.rs`)
   and reach into the catalog, the database and the file system, so they cannot be lifted out
   yet. That is the job of phase 2.
 - Toolchain: nightly Rust (`wasm_thread`, which the web backend always pulls in, needs an
@@ -99,7 +98,7 @@ Each phase ends with something that runs.
 
 ### Phase 1: the Mac app builds off macOS
 
-The app's own crate (`laika`, the repository root) is to compile for a target that is
+The app's own crate (`silverprint`, the repository root) is to compile for a target that is
 not macOS, with what it leans on the system for behind seams. The measure is
 
 ```bash
@@ -281,7 +280,7 @@ Not done:
   most, so there is nothing that large to export yet. Keeping originals is the step before.
 - The lens profile database (5 MB of XML) is not in the page.
 - The module itself is still 21.5 MB once unpacked (see "Loading" below for what is fetched).
-  By crate, its code is GPUI 2.8 MB, Laika 2.3, the RAW decoder 1.1 with another 0.5
+  By crate, its code is GPUI 2.8 MB, Silverprint 2.3, the RAW decoder 1.1 with another 0.5
   for the JPEG XL inside it, the WebGL fallback's shader compiler and core 1.2, and image
   formats nobody opens here (EXR, WebP) 0.6; the rest is small. None of the large pieces
   can be left out without giving up what they are for, or changing GPUI's own features.
@@ -311,7 +310,7 @@ Not done:
 - The "blank for over a minute" written here earlier was a mistake of testing, not of the
   page: it was looked at in tabs that were not in front, where a browser stops drawing and
   slows timers to one a second. The page reports its stages to whoever frames it
-  (`postMessage`, `{ laika: stage, at: ms }`), which is how that was found.
+  (`postMessage`, `{ silverprint: stage, at: ms }`), which is how that was found.
 
 ### Phase 5: the Mac's Photos library, from the page
 
@@ -379,15 +378,14 @@ with the page's button):
   module's memory, which grew to hold the 323 MB database and, being WebAssembly's, never
   shrinks again.
 
-The prototype was deployed to Cloudflare Pages in October 2026 under the previous name.
-The rename does not change that deployment or move browser storage to another origin. A future
-deployment of Laika should contain only `webasm/dist/app`, without server-side code, the
-made library or the experiments. Use the chosen Pages project, after it has been created:
+Served on its own since 2026-10-13 at <https://silverprint.pages.dev/>, a Cloudflare Pages
+project called `silverprint` that holds nothing but the built page (`webasm/dist/app`: no
+server-side code, and not the made library or the experiments). To put a new build there:
 
     webasm/scripts/build-app.sh --offline
-    wrangler pages deploy webasm/dist/app --project-name "$LAIKA_PAGES_PROJECT" --branch main --commit-dirty=true
+    wrangler pages deploy webasm/dist/app --project-name silverprint --branch main --commit-dirty=true
 
-Seen on the previous deployment: the app starts on the sample shoot, develops on the GPU, and
+Seen there once deployed: the app starts on the sample shoot, develops on the GPU, and
 offers **Photos library…**. A library has not been opened from there yet.
 
 What the browser kept was lost once (2026-10-13). After that reading, the user's tab was

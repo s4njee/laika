@@ -9,6 +9,7 @@
 //!
 //! The header switches of Effects and Calibration turn each off without losing it.
 
+use crate::develop_help::{ControlHelp, ACTIVATE, CHOOSE};
 use std::sync::Arc;
 
 use gpui_pre::{AppContext, Context, Div, Entity, IntoElement, ObjectFit, RenderImage, Subscription, Task, div, img, prelude::*, px};
@@ -21,9 +22,10 @@ use mkit::switch::{self, Switch};
 use crate::app::{Laika, render_image};
 use crate::assets::Icon;
 use crate::catalog::PhotoId;
-use crate::develop::{labelled_row, panel_trigger, toggler};
+use crate::workspace::Section;
+use crate::develop::{adjustment_header, labelled_row, panel_trigger, toggler};
 use crate::imaging::effects::{EffectsSettings, VignetteStyle};
-use crate::imaging::profile::{self, PROFILES, ProfileGroup};
+use crate::imaging::profile::{self, LutSpace, PROFILES, ProfileGroup};
 use crate::imaging::{Developed, Param, Prepared, Settings, develop};
 use crate::ui::{self, group_label, icon, layout, palette, theme};
 
@@ -38,7 +40,7 @@ const COLUMNS: usize = 3;
 #[derive(Default)]
 pub struct ProfileThumbs {
     /// The photo and the settings (profile aside) the thumbnails were made from.
-    made_for: Option<(PhotoId, Settings)>,
+    made_for: Option<(PhotoId, Settings, Vec<&'static str>)>,
     images: Vec<(&'static str, Arc<RenderImage>)>,
     /// The photo carries the camera's own rendering, so the camera's profile can be offered.
     pub camera: bool,
@@ -55,6 +57,8 @@ pub struct LookPanel {
     /// The profile under the pointer in the browser: the photo shows it while it is there.
     pub hover: Option<&'static str>,
     pub thumbs: ProfileThumbs,
+    lut_space: Entity<Select>,
+    importing_luts: bool,
 }
 
 pub fn new_panel(cx: &mut Context<Laika>) -> (LookPanel, Vec<Subscription>) {
@@ -64,7 +68,14 @@ pub fn new_panel(cx: &mut Context<Laika>) -> (LookPanel, Vec<Subscription>) {
         let options = VignetteStyle::ALL.map(|style| OptionItem::new(style.id(), style.label())).to_vec();
         Select::controlled("Vignette style", options, Some(VignetteStyle::default().id().into()))
     });
+    let lut_space = cx.new(|_| {
+        let options = LutSpace::ALL.map(|space| OptionItem::new(space.id(), space.label())).to_vec();
+        Select::controlled("LUT colour space", options, Some(LutSpace::default().id().into()))
+    });
     let subscriptions = vec![
+        cx.subscribe(&lut_space, |_, select, e: &select::ValueChanged, cx| {
+            select.update(cx, |s, cx| s.set_value(e.0.clone(), cx));
+        }),
         cx.subscribe(&effects_switch, |this, _, e: &switch::ChangeRequested, cx| this.set_effects_on(e.0, cx)),
         cx.subscribe(&calibration_switch, |this, _, e: &switch::ChangeRequested, cx| this.set_calibration_on(e.0, cx)),
         cx.subscribe(&style, |this, select, e: &select::ValueChanged, cx| {
@@ -74,7 +85,10 @@ pub fn new_panel(cx: &mut Context<Laika>) -> (LookPanel, Vec<Subscription>) {
             }
         }),
     ];
-    let panel = LookPanel { effects_switch, calibration_switch, style, browsing: false, hover: None, thumbs: ProfileThumbs::default() };
+    let panel = LookPanel {
+        effects_switch, calibration_switch, style, browsing: false, hover: None, thumbs: ProfileThumbs::default(),
+        lut_space, importing_luts: false,
+    };
     (panel, subscriptions)
 }
 
@@ -86,19 +100,21 @@ fn without_profile(mut settings: Settings) -> Settings {
 }
 
 /// This photo, small, under every profile it can have.
-fn render_thumbs(prepared: &Prepared, settings: Settings, white: (f32, f32)) -> (Vec<(&'static str, Developed)>, bool) {
+fn render_thumbs(prepared: &Prepared, settings: Settings, white: (f32, f32), creative: &[&'static str]) -> (Vec<(&'static str, Developed)>, bool) {
     let small = Prepared::new(Arc::new(prepared.source.shrunk(THUMB_EDGE)));
-    let camera = small.camera_look().is_some();
+    let camera = settings.negative.and_then(|negative| negative.base()).is_none() && small.camera_look().is_some();
     let mut base = without_profile(settings);
     // Grain is far finer than a thumbnail; the crop tool's frame isn't the photo's.
     base.set(Param::GrainAmount, 0.0);
     let thumbs = PROFILES
         .iter()
         .filter(|info| camera || info.id != profile::CAMERA)
-        .map(|info| {
+        .map(|info| info.id)
+        .chain(creative.iter().copied())
+        .map(|id| {
             let mut with = base;
-            with.profile = info.id;
-            (info.id, develop(&small, &with, white))
+            with.profile = id;
+            (id, develop(&small, &with, white))
         })
         .collect();
     (thumbs, camera)
@@ -155,15 +171,20 @@ impl Laika {
         let Some(prepared) = self.preview.prepared.clone() else { return };
         let photo = self.catalog.photo(id);
         let settings = without_profile(photo.settings);
-        if self.look.thumbs.made_for == Some((id, settings)) {
+        let creative: Vec<_> = self.presets.creative_profiles.iter().map(profile::CreativeProfile::id).collect();
+        let key = (id, settings, creative);
+        if self.look.thumbs.made_for.as_ref() == Some(&key) {
             return;
         }
         let white = prepared.source.as_shot.unwrap_or(photo.white());
         let generation = self.generation;
         self.look.thumbs.running = true;
-        let work = cx.background_executor().spawn(async move { render_thumbs(&prepared, settings, white) });
+        let work = cx.background_executor().spawn(async move {
+            let (thumbs, camera) = render_thumbs(&prepared, settings, white, &key.2);
+            (thumbs, camera, key)
+        });
         self.look.thumbs.task = Some(cx.spawn(async move |this, cx| {
-            let (thumbs, camera) = work.await;
+            let (thumbs, camera, key) = work.await;
             this.update(cx, |this, cx| {
                 this.look.thumbs.running = false;
                 if generation != this.generation {
@@ -174,7 +195,7 @@ impl Laika {
                 }
                 this.look.thumbs.images = thumbs.into_iter().map(|(id, developed)| (id, render_image(developed))).collect();
                 this.look.thumbs.camera = camera;
-                this.look.thumbs.made_for = Some((id, settings));
+                this.look.thumbs.made_for = Some(key);
                 cx.notify();
             })
             .ok();
@@ -188,6 +209,87 @@ impl Laika {
         }
         self.look.thumbs.made_for = None;
         self.look.hover = None;
+    }
+
+    /// A settings archive or a file import has installed new rendering data.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn refresh_creative_profiles(&mut self, cx: &mut Context<Self>) {
+        self.presets.register_profiles();
+        self.forget_profile_thumbs(cx);
+        self.forget_detail_pane(cx);
+        self.loupe.layer.borrow_mut().photo = None;
+        self.request_develop(cx);
+        cx.notify();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn choose_luts(&mut self, cx: &mut Context<Self>) {
+        use gpui_pre::PathPromptOptions;
+
+        let Some(space) = self.look.lut_space.read(cx).value().and_then(LutSpace::from_id) else { return };
+        self.look.importing_luts = true;
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true, directories: false, multiple: true, prompt: Some("Import .cube LUTs".into()),
+        });
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let results = match paths.await {
+                Ok(Ok(Some(paths))) => cx.background_executor().spawn(async move {
+                    paths.iter().map(|path| {
+                        read_cube_profile(path, space).map_err(|error| {
+                            format!("{}: {error}", path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned()))
+                        })
+                    }).collect::<Vec<_>>()
+                }).await,
+                _ => Vec::new(),
+            };
+            this.update(cx, |this, cx| {
+                this.look.importing_luts = false;
+                if !results.is_empty() {
+                    this.install_luts(results, &crate::presets::presets_path(), cx);
+                }
+                cx.notify();
+            }).ok();
+        }));
+        cx.notify();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn install_luts(
+        &mut self,
+        results: Vec<Result<profile::CreativeProfile, String>>,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.presets.clone();
+        let mut duplicates = 0;
+        let mut failures = Vec::new();
+        for result in results {
+            match result {
+                Ok(profile) if !next.creative_profiles.contains(&profile) => next.creative_profiles.push(profile),
+                Ok(_) => duplicates += 1,
+                Err(error) => failures.push(error),
+            }
+        }
+        let count = next.creative_profiles.len() - self.presets.creative_profiles.len();
+        if count > 0 {
+            if let Err(error) = next.save_confirmed(path, &self.presets) {
+                self.show_notice(format!("Couldn’t save creative LUTs. {error}"), cx);
+                return;
+            }
+            self.presets = next;
+            self.refresh_creative_profiles(cx);
+        }
+        let mut message = Vec::new();
+        if count > 0 {
+            message.push(format!("Imported {count} creative {}.", if count == 1 { "LUT" } else { "LUTs" }));
+        }
+        if duplicates > 0 {
+            message.push(format!("Already imported: {duplicates}."));
+        }
+        if !failures.is_empty() {
+            message.push(format!("Couldn’t import {}.", failures.join(" · ")));
+        }
+        self.show_notice(message.join(" "), cx);
     }
 
     // ---------------------------------------------------------------- effects and calibration
@@ -281,7 +383,7 @@ impl Laika {
 
     fn heading(&self, label: &'static str, cx: &Context<Self>) -> Div {
         let t = theme(cx);
-        group_label(label, cx).mt(px(t.spacing.small)).h(px(layout::SECTION_TITLE)).flex().items_center()
+        group_label(label, cx).mt(px(t.spacing.small)).h(ui::scaled(layout::SECTION_TITLE, cx)).flex().items_center()
     }
 
     /// The Profile row at the top of Basic: the profile's name, Browse, and (for any profile
@@ -306,11 +408,14 @@ impl Laika {
                         .id(ui::id("profile-browse"))
                         .variant(if browsing { ButtonVariant::Secondary } else { ButtonVariant::Outline })
                         .size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_profile_browser(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_profile_browser(cx)))
+                        .help("profile-browse-help", "Browse profiles", "Preview a rendering profile for this photo.", ACTIVATE),
                 ),
             );
         let amount = (settings.profile != profile::DEFAULT).then(|| self.slider_row(Param::ProfileAmount, cx));
-        div().flex().flex_col().gap(px(t.spacing.xsmall)).child(row).children(amount)
+        let space = self.presets.creative_profiles.iter().find(|p| p.key() == settings.profile).map(|p| p.space.label());
+        div().flex().flex_col().gap(px(t.spacing.xsmall)).child(row)
+            .children(space.map(|space| self.caption(format!("LUT colour space · {space}"), cx))).children(amount)
     }
 
     /// One thumbnail of the browser.
@@ -350,11 +455,14 @@ impl Laika {
                     .bg(p.background)
                     .border_1()
                     .border_color(if chosen { p.text } else { p.border })
-                    .children(image.map(|image| img(image).size_full().object_fit(ObjectFit::Cover)))
+                    .children(image.map(|image| {
+                        div().size_full().debug_selector(move || format!("profile-image-{section}-{id}"))
+                            .child(img(image).size_full().object_fit(ObjectFit::Cover))
+                    }))
                     .child(
                         div().absolute().top(px(1.0)).right(px(1.0)).child(
                             IconButton::new(
-                                if favourite { "Remove from favourites" } else { "Add to favourites" },
+                                if favourite { crate::strings::text(cx, "Remove from favourites") } else { crate::strings::text(cx, "Add to favourites") },
                                 icon(if favourite { Icon::StarFilled } else { Icon::Star }, 12.0, if favourite { p.text } else { p.text_muted }),
                             )
                             .id(ui::id(&format!("profile-star-{section}-{id}")))
@@ -363,7 +471,8 @@ impl Laika {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_favourite_profile(id, cx);
-                            })),
+                            })).help(&format!("profile-favourite-{section}-{id}-help"), crate::strings::text(cx, "Favorite profile"),
+                                crate::strings::text(cx, "Add or remove the profile from your favorites."), ACTIVATE),
                         ),
                     ),
             )
@@ -374,7 +483,10 @@ impl Laika {
                     .truncate()
                     .child(profile::name(id)),
             );
-        div().child(tile)
+        let colour_space = self.presets.creative_profiles.iter().find(|p| p.key() == id).map(|p| p.space.label());
+        let tile = tile.children(colour_space.map(|space| self.caption(space, cx).truncate()
+            .debug_selector(move || format!("lut-space-{section}-{id}"))));
+        div().child(crate::develop_help::on(tile, profile::name(id), "Choose this rendering profile for the photo.", "Click to apply"))
     }
 
     /// The profile browser, above Basic while it is open.
@@ -387,11 +499,32 @@ impl Laika {
         let offered = |info: &&profile::ProfileInfo| camera || info.id != profile::CAMERA;
         let grid = |tiles: Vec<Div>| div().flex().flex_wrap().gap(px(t.spacing.xsmall)).children(tiles);
         let mut body = div().flex().flex_col().gap(px(t.spacing.xsmall)).px(px(t.spacing.medium)).pb(px(t.spacing.small));
-        let favourites: Vec<&profile::ProfileInfo> =
-            PROFILES.iter().filter(offered).filter(|info| self.presets.favourite_profiles.contains(info.id)).collect();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let import = Button::new(if self.look.importing_luts { "Importing…" } else { "Import .cube…" })
+                .id(ui::id("profile-import-lut"))
+                .variant(ButtonVariant::Secondary)
+                .size(ButtonSize::Small)
+                .disabled(self.look.importing_luts)
+                .on_click(cx.listener(|this, _, _, cx| this.choose_luts(cx)));
+            body = body.child(
+                div().flex().flex_col().gap(px(t.spacing.xsmall))
+                    .child(self.caption("LUT colour space", cx))
+                    .child(div().debug_selector(|| "lut-import-space".into()).child(self.look.lut_space.clone()))
+                    .child(div().debug_selector(|| "profile-import-lut".into()).child(import)),
+            );
+        }
+        body = body.child(self.slider_row(Param::ProfileAmount, cx));
+        let creative: Vec<_> = self.presets.creative_profiles.iter().map(profile::CreativeProfile::id).collect();
+        let favourites: Vec<_> = PROFILES.iter().filter(offered).map(|info| info.id).chain(creative.iter().copied())
+            .filter(|id| self.presets.favourite_profiles.contains(*id)).collect();
         if !favourites.is_empty() {
-            let tiles = favourites.iter().map(|info| self.profile_tile(info.id, "favourite", cx)).collect();
-            body = body.child(self.heading("Favourites", cx)).child(grid(tiles));
+            let tiles = favourites.into_iter().map(|id| self.profile_tile(id, "favourite", cx)).collect();
+            body = body.child(self.heading(crate::strings::text(cx, "Favourites"), cx)).child(grid(tiles));
+        }
+        if !creative.is_empty() {
+            let tiles = creative.into_iter().map(|id| self.profile_tile(id, "all", cx)).collect();
+            body = body.child(self.heading("Creative LUTs", cx)).child(grid(tiles));
         }
         for group in ProfileGroup::ALL {
             body = body.child(self.heading(group.label(), cx));
@@ -407,7 +540,6 @@ impl Laika {
             let tiles = PROFILES.iter().filter(|info| info.group == group).filter(offered).map(|info| self.profile_tile(info.id, "all", cx)).collect();
             body = body.child(grid(tiles));
         }
-        let amount = self.slider_row(Param::ProfileAmount, cx);
         Some(
             div()
                 .debug_selector(|| "profile-browser".into())
@@ -421,15 +553,17 @@ impl Laika {
                         .items_center()
                         .justify_between()
                         .child(div().text_color(p.text).child("Profiles"))
+                        .child(crate::develop_help::panel_help("profile-browser", "Profiles", cx))
                         .child(
                             Button::new("Close")
                                 .id(ui::id("profile-close"))
                                 .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Small)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_profile_browser(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_profile_browser(cx)))
+                                .help("profile-close-help", "Close profile browser", "Return to the Basic panel.", ACTIVATE),
                         ),
                 )
-                .child(body.child(div().mt(px(t.spacing.small)).child(amount))),
+                .child(body),
         )
     }
 
@@ -439,7 +573,8 @@ impl Laika {
                 .id(ui::id(key))
                 .variant(ButtonVariant::Ghost)
                 .size(ButtonSize::Small)
-                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx))),
+                .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+                .help(&format!("{key}-help"), "Reset panel", "Restore this panel’s default values.", ACTIVATE),
         )
     }
 
@@ -447,11 +582,9 @@ impl Laika {
         let (p, t) = (palette(cx), theme(cx));
         let open = self.effects_open;
         let trigger = panel_trigger("effects", "Effects", open, cx)
-            .trailing(div().debug_selector(|| "effects-switch".into()).child(self.look.effects_switch.clone()))
-            .on_toggle(toggler(cx, |this, cx| {
-                this.effects_open = !this.effects_open;
-                cx.notify();
-            }));
+            .trailing(div().debug_selector(|| "effects-switch".into()).child(self.look.effects_switch.clone().help("tip-effects", "Effects", "Enable post-crop vignetting and grain.", ACTIVATE)))
+            .on_toggle(toggler(cx, |app, cx| app.toggle_adjustment(Section::Effects, cx)));
+        let trigger = adjustment_header(Section::Effects, trigger, cx);
         if !open {
             return div().border_b_1().border_color(p.border).child(trigger);
         }
@@ -464,7 +597,7 @@ impl Laika {
             .gap(px(t.spacing.xsmall))
             .pb(px(t.spacing.small))
             .child(self.heading("Post-crop vignetting", cx))
-            .child(labelled_row("Style", cx).child(div().debug_selector(|| "vignette-style".into()).flex_1().min_w(px(0.0)).child(self.look.style.clone())))
+            .child(labelled_row("Style", cx).child(div().debug_selector(|| "vignette-style".into()).flex_1().min_w(px(0.0)).child(self.look.style.clone().help("tip-vignette-style", "Vignette style", "Choose how the post-crop vignette blends with the photo.", CHOOSE))))
             .children(vignette)
             .when(style == VignetteStyle::PaintOverlay, |body| {
                 body.child(self.caption("Highlights works in the Highlight priority and Color priority styles.", cx))
@@ -484,15 +617,9 @@ impl Laika {
         let (p, t) = (palette(cx), theme(cx));
         let open = self.open_panels.contains(&CALIBRATION_PANEL);
         let trigger = panel_trigger(CALIBRATION_PANEL, "Calibration", open, cx)
-            .trailing(div().debug_selector(|| "calibration-switch".into()).child(self.look.calibration_switch.clone()))
-            .on_toggle(toggler(cx, |this, cx| {
-                if let Some(i) = this.open_panels.iter().position(|p| *p == CALIBRATION_PANEL) {
-                    this.open_panels.remove(i);
-                } else {
-                    this.open_panels.push(CALIBRATION_PANEL);
-                }
-                cx.notify();
-            }));
+            .trailing(div().debug_selector(|| "calibration-switch".into()).child(self.look.calibration_switch.clone().help("tip-calibration", "Calibration", "Enable shadow tint and camera primary adjustments.", ACTIVATE)))
+            .on_toggle(toggler(cx, |app, cx| app.toggle_adjustment(Section::Calibration, cx)));
+        let trigger = adjustment_header(Section::Calibration, trigger, cx);
         if !open {
             return div().border_b_1().border_color(p.border).child(trigger);
         }
@@ -525,6 +652,27 @@ impl Laika {
             .child(trigger)
             .child(DisclosurePanel::new("calibration-panel", "Calibration").px(px(t.spacing.medium)).child(body))
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn read_cube_profile(path: &std::path::Path, space: LutSpace) -> Result<profile::CreativeProfile, String> {
+    use std::io::Read;
+
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cube")) {
+        return Err("Choose a .cube file.".into());
+    }
+    let info = path.metadata().map_err(|e| e.to_string())?;
+    if !info.is_file() {
+        return Err("Choose a regular .cube file.".into());
+    }
+    if info.len() > profile::MAX_CUBE_BYTES as u64 {
+        return Err("The LUT exceeds the 16 MB file limit.".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut text = String::new();
+    file.take(profile::MAX_CUBE_BYTES as u64 + 1).read_to_string(&mut text).map_err(|e| e.to_string())?;
+    let fallback = path.file_stem().and_then(|name| name.to_str()).unwrap_or("Creative LUT");
+    profile::CreativeProfile::from_cube(&text, fallback, space)
 }
 
 /// What the loupe shows for `settings` while a profile is pointed at in the browser.

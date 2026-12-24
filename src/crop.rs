@@ -6,6 +6,7 @@
 //! keeps the crop and Esc puts back what it was. The panel has the aspect presets, a custom
 //! ratio, the lock, the angle and Auto straighten.
 
+use crate::develop_help::{ControlHelp, ACTIVATE, CHOOSE, SLIDER};
 use gpui_pre::{
     AppContext, Bounds, Context, Div, Entity, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, Subscription, Window, canvas, div, fill, point, prelude::*, px, size,
@@ -15,9 +16,11 @@ use mkit::precision_slider::{self, PrecisionSlider};
 use mkit::select::{self, OptionItem, Select};
 use mkit::text_field::{InputChanged, TextField};
 
+use crate::shortcuts::{Command, key_label};
 use crate::app::{Laika, Zoom};
 use crate::imaging::Crop;
-use crate::imaging::geometry::{MAX_ANGLE, Warp, auto_straighten};
+use crate::imaging::geometry::{self, MAX_ANGLE, Warp, auto_straighten};
+use crate::imaging::orientation::Orientation;
 use crate::ui::{self, palette, section_title, theme};
 
 /// Aspect presets, as width over height for a landscape crop.
@@ -42,6 +45,20 @@ pub enum Guides {
 }
 
 impl Guides {
+    pub(crate) const OPTIONS: &'static [(&'static str, &'static str)] = &[
+        ("thirds", "Rule of thirds"), ("grid", "Grid"), ("diagonal", "Diagonals"),
+        ("golden", "Golden ratio"), ("none", "No guides"),
+    ];
+    pub(crate) const IDS: &'static [&'static str] = &["thirds", "grid", "diagonal", "golden", "none"];
+
+    pub(crate) fn id(self) -> &'static str {
+        Self::OPTIONS[self as usize].0
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        [Self::Thirds, Self::Grid, Self::Diagonal, Self::Golden, Self::None].into_iter().find(|guide| guide.id() == id)
+    }
+
     fn next(self) -> Self {
         match self {
             Guides::Thirds => Guides::Grid,
@@ -93,6 +110,7 @@ pub struct CropTool {
     locked: Option<f32>,
     aspect_id: String,
     drag: Option<Drag>,
+    auto: Option<gpui_pre::Task<()>>,
     angle: Entity<PrecisionSlider>,
     aspect: Entity<Select>,
     custom: (Entity<TextField>, Entity<TextField>),
@@ -100,15 +118,34 @@ pub struct CropTool {
 }
 
 impl Laika {
-    /// The photo's shape, which all crop arithmetic is done in (width over height, height 1).
+    /// The displayed photo's proportions, in units of the source's height.
     fn crop_space(&self) -> (f32, f32) {
-        (self.photo().photo_aspect(), 1.0)
+        let photo = self.photo();
+        photo.settings.orientation.size(photo.photo_aspect(), 1.0)
+    }
+
+    pub(crate) fn orient_selection(&mut self, orientation: Orientation, label: &'static str, cx: &mut Context<Self>) {
+        if !crate::imaging::orientation::SUPPORTED || !self.has_photos() {
+            cx.propagate();
+            return;
+        }
+        let ids = self.selected_photos();
+        if ids.is_empty() { return; }
+        // Commit the crop gesture before starting the separate photo-level operation.
+        self.close_crop_tool(true, cx);
+        self.gallery = None;
+        let count = self.edit_photos(&ids, label, cx, |photo| {
+            photo.settings.orientation = photo.settings.orientation.followed_by(orientation);
+            photo.settings.crop = orientation.crop(photo.settings.crop);
+            photo.record(format!("orientation-{}", photo.history.len()), label, "");
+        });
+        self.notice_batch(count, |count| format!("{label} applied to {count} photos"), cx);
     }
 
     /// The canvas the crop sits on, in the crop's own space: bent by the lens corrections and
     /// the transform when the photo has any, so a crop can be kept on what they leave.
     pub(crate) fn crop_warp(&self) -> Warp {
-        let (w, h) = self.crop_space();
+        let (w, h) = (self.photo().photo_aspect(), 1.0);
         let settings = self.photo().settings;
         match self.preview.prepared.as_ref().filter(|_| self.preview.photo == Some(self.selected)) {
             Some(prepared) => prepared.warp_at(&settings, w, h),
@@ -117,6 +154,7 @@ impl Laika {
     }
 
     pub fn toggle_crop_tool(&mut self, cx: &mut Context<Self>) {
+        self.close_annotate(cx);
         if self.crop_tool.is_some() {
             self.close_crop_tool(true, cx);
         } else {
@@ -125,10 +163,12 @@ impl Laika {
     }
 
     fn open_crop_tool(&mut self, cx: &mut Context<Self>) {
-        if !self.has_photos() {
+        if !self.has_photos() || self.photo().exif.video.is_some() {
             return;
         }
+        self.cancel_film_picker(cx);
         self.set_module(crate::app::Module::Develop, cx);
+        self.close_retouch(cx);
         let crop = self.photo().settings.crop;
         let angle = cx.new(|_| {
             PrecisionSlider::controlled("Angle", crop.angle as f64, -(MAX_ANGLE as f64), MAX_ANGLE as f64, 0.1)
@@ -170,10 +210,11 @@ impl Laika {
         ];
         self.crop_tool = Some(CropTool {
             before: crop,
-            guides: Guides::Thirds,
+            guides: self.prefs.value(&crate::settings::CROP_GUIDE),
             locked: None,
             aspect_id: "free".into(),
             drag: None,
+            auto: None,
             angle,
             aspect,
             custom,
@@ -245,15 +286,51 @@ impl Laika {
     }
 
     pub fn auto_straighten(&mut self, cx: &mut Context<Self>) {
-        let Some(prepared) = self.preview.prepared.clone() else { return };
-        let found = auto_straighten(&prepared.luma, prepared.width() as usize, prepared.height() as usize);
-        match found {
-            Some(angle) => {
-                self.set_crop_angle(angle, cx);
-                self.show_notice(format!("Straightened by {angle:.1}°"), cx);
+        let Some(tool) = &self.crop_tool else { return };
+        if tool.auto.is_some() { return; }
+        let id = self.selected;
+        let generation = self.generation;
+        let Some(prepared) = self.preview.prepared.clone().filter(|_| self.preview.photo == Some(id)) else {
+            self.show_notice("Wait for the photo to load before straightening", cx);
+            return;
+        };
+        let settings = self.photo().settings;
+        let job = cx.background_executor().spawn(async move {
+            let (w, h) = (prepared.width() as usize, prepared.height() as usize);
+            let warp = prepared.warp(&settings);
+            if warp.is_plain() {
+                auto_straighten(&prepared.luma, w, h)
+            } else {
+                let luma = geometry::bend(&prepared.luma, w, h, &warp);
+                let (w, h) = settings.orientation.size(w, h);
+                auto_straighten(&luma, w, h)
             }
-            None => self.show_notice("No clear horizon or upright lines to straighten by", cx),
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let found = job.await;
+            this.update(cx, |app, cx| {
+                if let Some(tool) = &mut app.crop_tool {
+                    tool.auto = None;
+                }
+                cx.notify();
+                if app.generation != generation || app.selected != id || app.crop_tool.is_none()
+                    || app.photo().settings != settings
+                {
+                    return;
+                }
+                match found {
+                    Some(angle) => {
+                        app.set_crop_angle(angle, cx);
+                        app.show_notice(format!("Straightened by {angle:.1}°"), cx);
+                    }
+                    None => app.show_notice("No clear horizon or upright lines to straighten by", cx),
+                }
+            }).ok();
+        });
+        if let Some(tool) = &mut self.crop_tool {
+            tool.auto = Some(task);
         }
+        cx.notify();
     }
 
     fn choose_aspect(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -361,7 +438,7 @@ impl Laika {
     }
 
     fn crop_handle_at(&self, p: Point<Pixels>, modifiers: Modifiers) -> Option<Handle> {
-        if modifiers.platform {
+        if modifiers.secondary() {
             return Some(Handle::Straighten);
         }
         let (rect, ..) = self.crop_on_screen()?;
@@ -484,6 +561,7 @@ impl Laika {
         let locked = tool.locked.is_some();
         let custom = tool.aspect_id == "custom";
         let (aspect, angle, custom_fields) = (tool.aspect.clone(), tool.angle.clone(), tool.custom.clone());
+        let angle = self.develop_slider(angle, cx);
         let angle_value = self.photo().settings.crop.angle;
         let row = |label: &'static str| {
             div().flex().items_center().gap(px(t.spacing.small)).child(div().w(px(56.0)).flex_none().text_color(p.text_muted).child(label))
@@ -496,24 +574,25 @@ impl Laika {
                 .p(px(t.spacing.medium))
                 .border_b_1()
                 .border_color(p.border)
-                .child(section_title("Crop & Straighten", cx))
+                .child(section_title("Crop & Straighten", cx).child(crate::develop_help::panel_help("crop", "Crop and Straighten", cx)))
                 .child(
                     row("Aspect")
-                        .child(div().flex_1().min_w(px(0.0)).child(aspect))
+                        .child(div().flex_1().min_w(px(0.0)).child(aspect.help("tip-crop-aspect", "Crop aspect", "Choose the proportions of the crop.", CHOOSE)))
                         .child(
                             Button::new(if locked { "Locked" } else { "Unlocked" })
                                 .id(ui::id("crop-lock"))
                                 .variant(if locked { ButtonVariant::Secondary } else { ButtonVariant::Ghost })
                                 .size(ButtonSize::Small)
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_crop_lock(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_crop_lock(cx)))
+                                .help("crop-lock-help", "Lock crop aspect", "Keep the current proportions while dragging the crop.", Command::LockCropAspect.label(cx)),
                         ),
                 )
                 .when(custom, |e| {
                     e.child(
                         row("Ratio")
-                            .child(div().w(px(56.0)).child(custom_fields.0))
+                            .child(div().w(px(56.0)).child(custom_fields.0.help("tip-ratio-width", "Ratio width", "Enter the width part of the custom crop ratio.", "Return applies the ratio")))
                             .child(div().text_color(p.text_muted).child("×"))
-                            .child(div().w(px(56.0)).child(custom_fields.1)),
+                            .child(div().w(px(56.0)).child(custom_fields.1.help("tip-ratio-height", "Ratio height", "Enter the height part of the custom crop ratio.", "Return applies the ratio"))),
                     )
                 })
                 .child(
@@ -524,24 +603,27 @@ impl Laika {
                         .child(div().text_color(p.text_muted).child("Angle"))
                         .child(div().font_family(crate::ui::MONO).text_size(px(t.typography.caption)).child(format!("{angle_value:+.1}°"))),
                 )
-                .child(angle)
+                .child(angle.help("tip-straighten-angle", "Straighten angle", "Rotate the crop to level the photo.", SLIDER))
                 .child(
                     div()
                         .flex()
                         .gap(px(t.spacing.small))
                         .child(
-                            Button::new("Auto")
+                            div().debug_selector(|| "crop-auto-button".into()).child(Button::new("Auto")
                                 .id(ui::id("crop-auto"))
+                                .disabled(tool.auto.is_some())
                                 .variant(ButtonVariant::Secondary)
                                 .size(ButtonSize::Small)
-                                .on_click(cx.listener(|this, _, _, cx| this.auto_straighten(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.auto_straighten(cx)))
+                                .help("crop-auto-help", "Auto straighten", "Look for a horizon and correct its angle.", ACTIVATE)),
                         )
                         .child(
                             Button::new("Reset")
                                 .id(ui::id("crop-reset"))
                                 .variant(ButtonVariant::Ghost)
                                 .size(ButtonSize::Small)
-                                .on_click(cx.listener(|this, _, _, cx| this.reset_crop(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_crop(cx)))
+                                .help("crop-reset-help", "Reset crop", "Restore the full photo and its original angle.", ACTIVATE),
                         )
                         .child(div().flex_1())
                         .child(
@@ -549,14 +631,17 @@ impl Laika {
                                 .id(ui::id("crop-done"))
                                 .variant(ButtonVariant::Default)
                                 .size(ButtonSize::Small)
-                                .on_click(cx.listener(|this, _, _, cx| this.close_crop_tool(true, cx))),
+                                .on_click(cx.listener(|this, _, _, cx| this.close_crop_tool(true, cx)))
+                                .help("crop-done-help", "Apply crop", "Keep the crop and return to Develop.", "Return"),
                         ),
                 )
                 .child(
                     div()
                         .text_size(px(t.typography.caption))
                         .text_color(p.text_muted)
-                        .child("Drag edges or corners · ⌘-drag along a horizon to straighten · O guides · X rotate · Enter done · Esc cancel"),
+                        .child(format!("Drag edges or corners · {}-drag along a horizon to straighten · {} guides · {} swap aspect · {} done · {} cancel",
+                            key_label("secondary"), Command::CycleCropGuides.label(cx), Command::Reject.label(cx),
+                            Command::OpenSelected.label(cx), Command::ExitGallery.label(cx))),
                 ),
         )
     }

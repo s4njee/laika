@@ -90,6 +90,22 @@ pub fn decode(v: f32) -> f32 {
     if v < 0.0 { -light } else { light }
 }
 
+// Linear-light matrices formed from sRGB and ROMM RGB primaries with a common D50 white.
+pub(super) const TO_PROPHOTO: [[f32; 3]; 3] = [
+    [0.529277, 0.33015444, 0.14056857],
+    [0.09836588, 0.8734708, 0.02816338],
+    [0.01687532, 0.11765937, 0.86546525],
+];
+pub(super) const FROM_PROPHOTO: [[f32; 3]; 3] = [
+    [2.034381, -0.72763556, -0.30674523],
+    [-0.22882578, 1.2317424, -0.00291672],
+    [-0.00855879, -0.15326664, 1.1618255],
+];
+
+pub(super) fn matrix_rgb(m: [[f32; 3]; 3], [r, g, b]: [f32; 3]) -> [f32; 3] {
+    m.map(|[x, y, z]| x * r + y * g + z * b)
+}
+
 impl Target {
     /// sRGB: the pipeline's own encoding, clamped to what sRGB holds.
     pub const SRGB: Target = Target(None);
@@ -155,6 +171,16 @@ impl Target {
             .clone()
     }
 
+    /// Point Colour reads ROMM primaries with an sRGB transfer curve for sampling.
+    pub(crate) fn point_colour_reference() -> Target {
+        static REFERENCE: OnceLock<Target> = OnceLock::new();
+        REFERENCE.get_or_init(|| {
+            let matrix = TO_PROPHOTO.map(|row| row.map(f64::from));
+            let curve = srgb_curve().to_vec();
+            Target::new("Point Colour input".into(), 2, matrix, [curve.clone(), curve.clone(), curve])
+        }).clone()
+    }
+
     pub fn is_srgb(&self) -> bool {
         self.0.is_none()
     }
@@ -178,6 +204,11 @@ impl Target {
     /// One finished pixel, from the pipeline's values (sRGB-encoded, any range) to this
     /// target's code values, held to 0..1. For sRGB this is the clamp alone.
     #[inline]
+    pub(crate) fn from_srgb_codes(&self, rgb: [u8; 3]) -> [u8; 3] {
+        self.encode(rgb.map(|value| f32::from(value) / 255.0))
+            .map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+
     pub fn encode(&self, v: [f32; 3]) -> [f32; 3] {
         match &self.0 {
             None => v.map(|c| c.clamp(0.0, 1.0)),
@@ -189,8 +220,7 @@ impl Target {
         }
     }
 
-    /// As [`Self::encode`], from linear sRGB light. (Tests check decodes and tables with it.)
-    #[cfg(test)]
+    /// As [`Self::encode`], from linear sRGB light.
     #[inline]
     pub fn encode_linear(&self, light: [f32; 3]) -> [f32; 3] {
         match &self.0 {
@@ -460,11 +490,6 @@ pub fn display_icc(display: u32) -> Option<Vec<u8>> {
     mac::display_icc(display)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn display_icc(_: u32) -> Option<Vec<u8>> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +601,7 @@ mod tests {
     }
 
     /// This Mac's display has a profile that can be read, and it is a matrix one.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_main_display_has_a_profile() {
         #[link(name = "CoreGraphics", kind = "framework")]

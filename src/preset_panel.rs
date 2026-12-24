@@ -11,6 +11,7 @@
 //!   opening them with Laika. What a preset uses that Laika doesn't have yet is
 //!   reported and left out.
 
+use crate::develop_help::{ControlHelp, SLIDER};
 use std::path::{Path, PathBuf};
 
 use gpui_pre::{
@@ -26,6 +27,8 @@ use mkit::select::{self, OptionItem, Select};
 use mkit::text_field::{self, TextField};
 use mkit::tooltip::Tooltip;
 
+use crate::shortcuts::Command;
+use crate::workspace::{Section, Side, workspace_header};
 use crate::app::Laika;
 use crate::assets::Icon;
 use crate::history::{HoverSource, MenuTarget};
@@ -208,7 +211,7 @@ impl Laika {
     pub fn apply_preset(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(preset) = self.presets.get(id) else {
             // Quick develop's "Default settings".
-            let count = self.edit_all(cx, |photo| {
+            let count = self.edit_all("apply preset", cx, |photo| {
                 photo.settings = Settings::default();
                 let key = format!("preset-default-{}", photo.history.len());
                 photo.record(key, "Preset: Default settings", "");
@@ -216,7 +219,7 @@ impl Laika {
             return self.notice_batch(count, |n| format!("Default settings applied to {n} photos"), cx);
         };
         let label = format!("Preset: {}", preset.name);
-        let count = self.edit_all(cx, |photo| {
+        let count = self.edit_all("apply preset", cx, |photo| {
             photo.settings = preset.apply(&photo.settings, photo.as_shot);
             photo.record(history_key(&preset.id, photo.history.len()), label.clone(), "");
         });
@@ -238,6 +241,8 @@ impl Laika {
     /// Turn the applied preset's effect to `amount` (1 is as saved). The step stays one step.
     pub fn set_preset_amount(&mut self, amount: f32, cx: &mut Context<Self>) {
         let Some(applied) = self.applied_preset() else { return };
+        // The control and History both store whole percentages.
+        let amount = (amount * 100.0).round() / 100.0;
         let as_shot = self.photo().as_shot;
         let settings = applied.preset.apply_amount(&applied.base, as_shot, amount);
         let photo = self.photo_mut();
@@ -256,6 +261,7 @@ impl Laika {
                 s.set_value(value, cx)
             }
         });
+        self.quick.sync_amount(value, cx);
     }
 
     // ---------------------------------------------------------------- the store
@@ -265,8 +271,13 @@ impl Laika {
         if let Err(e) = self.presets.save(&presets_path()) {
             self.show_notice(format!("Couldn't save presets: {e}"), cx);
         }
+        self.refresh_preset_controls(cx);
+    }
+
+    pub(crate) fn refresh_preset_controls(&mut self, cx: &mut Context<Self>) {
         self.hover_reset();
         self.rebuild_quick_preset(cx);
+        self.quick.refresh_presets(&self.presets, cx);
         cx.notify();
     }
 
@@ -400,7 +411,8 @@ impl Laika {
         let Some(preset) = self.presets.get(id) else { return Vec::new() };
         let favourite = self.presets.is_favourite(id);
         let mut items =
-            vec![MenuItem::new("favourite", if favourite { "Remove from favourites" } else { "Add to favourites" })];
+            vec![MenuItem::new("favourite", crate::strings::translated(self.prefs.language(),
+                if favourite { "Remove from favourites" } else { "Add to favourites" }))];
         if !preset.builtin {
             items.push(MenuItem::new("rename", "Rename…"));
             items.push(MenuItem::new("update", "Update with current settings"));
@@ -601,7 +613,7 @@ impl Laika {
                         }),
                     )
                 });
-            rows.push(header.into_any_element());
+            rows.push(crate::develop_help::on(header, &name, "Expand or collapse this group of presets.", "Click to toggle").into_any_element());
             if collapsed {
                 continue;
             }
@@ -637,14 +649,15 @@ impl Laika {
                             this.open_menu(MenuTarget::Preset(menu_id.clone()), e.position, window, cx)
                         }),
                     );
-                rows.push(row.into_any_element());
+                rows.push(crate::develop_help::on(row, &preset.name, "Apply this group of adjustments to the photo.", "Click to apply · Right-click for more actions").into_any_element());
                 index += 1;
             }
         }
         let amount = applied.map(|applied| {
             let percent = (applied.amount * 100.0).round() as i32;
+            let slider = self.develop_slider(self.preset_amount.clone(), cx);
             Tooltip::new(
-                format!("How strongly “{}” is applied. Double-click for 100.", applied.preset.name),
+                format!("How strongly “{}” is applied.", applied.preset.name),
                 div()
                     .id("preset-amount")
                     .h(px(t.controls.small))
@@ -653,10 +666,10 @@ impl Laika {
                     .items_center()
                     .gap(px(t.spacing.small))
                     .child(div().flex_none().text_color(p.text_muted).child("Amount"))
-                    .child(div().flex_1().min_w(px(0.0)).child(self.preset_amount.clone()))
+                    .child(div().flex_1().min_w(px(0.0)).child(slider.help("tip-preset-amount", "Preset Amount", "Blend the applied preset with the adjustments you had before.", SLIDER)))
                     .child(
                         div()
-                            .w(px(layout::VALUE_WIDTH))
+                            .w(ui::scaled(layout::VALUE_WIDTH, cx))
                             .flex_none()
                             .flex()
                             .justify_end()
@@ -678,7 +691,7 @@ impl Laika {
             .border_b_1()
             .border_color(p.border)
             .child(
-                section_title("Presets", cx).h(px(t.controls.small)).px(px(t.spacing.xsmall)).child(
+                workspace_header(Side::DevelopLeft, Section::Presets, section_title("Presets", cx).h(px(t.controls.small)).px(px(t.spacing.xsmall)).child(
                     div()
                         .flex()
                         .items_center()
@@ -699,9 +712,9 @@ impl Laika {
                                 .variant(IconVariant::Ghost)
                                 .size(IconSize::Small)
                                 .on_click(cx.listener(|this, _, _, cx| this.new_preset(cx)));
-                            Tooltip::new("New preset  ⌘⇧N", button).id(ui::id("create-preset-tip"))
+                            Tooltip::new(crate::develop_help::text("New preset", "Save the selected adjustments as a reusable preset.", Command::NewPreset.label(cx)), button).id(ui::id("create-preset-tip"))
                         }),
-                ),
+                ), cx),
             )
             .children(amount)
             .child(

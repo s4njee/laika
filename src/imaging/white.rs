@@ -10,7 +10,7 @@ use super::calibration::Calibration;
 use super::color::neutralising;
 use super::develop::{Settings, srgb_to_linear};
 use super::geometry::{light_at, source_point};
-use super::{Prepared, luma};
+use super::{Prepared, SourceImage, lens::LensGain, luma};
 
 /// A channel this near to full (of the photo's own range) may have been clipped by the camera,
 /// and a clipped colour says nothing about the light.
@@ -33,9 +33,24 @@ pub enum Pick {
 /// `prepared` (cropped, straightened and bent), so the block is found on the source through
 /// the same geometry. `None` when the centre is off the photo.
 pub fn sample(prepared: &Prepared, settings: &Settings, at: (usize, usize), size: usize) -> Option<[f32; 3]> {
-    let source = &prepared.source;
+    let positive = prepared.positive(settings);
+    let source = positive.as_deref().unwrap_or(prepared).source.as_ref();
+    sample_source(prepared, source, settings, at, size, None)
+}
+
+/// A calibration sample from the scan before inversion, in the same light used by
+/// the conversion. The full-image geometry still maps the clicked display pixel.
+pub(crate) fn sample_scan(prepared: &Prepared, settings: &Settings, at: (usize, usize), size: usize) -> Option<[f32; 3]> {
+    let gain = prepared.capture_gain(settings, (prepared.width(), prepared.height()));
+    sample_source(prepared, &prepared.source, settings, at, size, gain.as_ref())
+}
+
+fn sample_source(
+    prepared: &Prepared, source: &SourceImage, settings: &Settings, at: (usize, usize), size: usize, gain: Option<&LensGain>,
+) -> Option<[f32; 3]> {
     let dims = (source.width, source.height);
-    let (ow, oh) = settings.crop.output_size(dims.0, dims.1);
+    let (w, h) = settings.orientation.size(dims.0, dims.1);
+    let (ow, oh) = settings.crop.output_size(w, h);
     if at.0 >= ow as usize || at.1 >= oh as usize {
         return None;
     }
@@ -48,14 +63,15 @@ pub fn sample(prepared: &Prepared, settings: &Settings, at: (usize, usize), size
             if x < 0 || y < 0 || x >= ow as i64 || y >= oh as i64 {
                 continue;
             }
-            let place = source_point(&settings.crop, &warp, dims, x as f32, y as f32);
+            let place = source_point(&settings.crop, &warp, x as f32, y as f32);
             let light = match &source.linear {
                 Some(linear) => light_at(linear, dims, place),
                 None => light_at(&source.rgb, dims, place).map(|p| p.map(|c| srgb_to_linear(c / 255.0))),
             };
             if let Some(light) = light {
+                let gain = gain.map_or(1.0, |lens| lens.at(place.0, place.1));
                 for c in 0..3 {
-                    sum[c] += light[c];
+                    sum[c] += light[c] * gain;
                 }
                 count += 1;
             }
@@ -102,7 +118,8 @@ const SPARSE: f32 = 0.04;
 /// over (a sunset, a forest) is still pulled towards grey: the same mistake a camera's own
 /// automatic setting makes.
 pub fn auto(prepared: &Prepared, settings: &Settings, white: (f32, f32)) -> Option<(f32, f32)> {
-    let small = prepared.source.shrunk(AUTO_EDGE);
+    let positive = prepared.positive(settings);
+    let small = positive.as_deref().unwrap_or(prepared).source.shrunk(AUTO_EDGE);
     let calibration = Calibration::new(settings);
     // Each block: where its colour sits (log red over green, log blue over green), and its weight.
     let mut points: Vec<([f32; 2], f32)> = Vec::with_capacity(small.rgb.len() / 3);
@@ -288,7 +305,7 @@ mod tests {
             let (cx, cy) = warp.to_canvas(175.0, 85.0, settings.crop.angle);
             ((cx - settings.crop.left * W as f32) as usize, (cy - settings.crop.top * H as f32) as usize)
         };
-        let place = source_point(&settings.crop, &warp, (W as u32, H as u32), ox as f32, oy as f32);
+        let place = source_point(&settings.crop, &warp, ox as f32, oy as f32);
         assert!((place.0 - 175.0).abs() < 1.5 && (place.1 - 85.0).abs() < 1.5, "{place:?}");
         let light = sample(&prepared, &settings, (ox, oy), 5).unwrap();
         let Pick::White { temp, tint } = pick(&settings, as_shot, light) else { panic!() };

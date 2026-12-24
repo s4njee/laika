@@ -12,6 +12,7 @@
 //! The editors, the names and the watching are in [`crate::external`]; this is the app's
 //! side of it.
 
+use crate::settings::{EDITOR, EDITORS, EDIT_OPTIONS};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -36,7 +37,7 @@ const OTHER: &str = "other…";
 const LOOK_EVERY: Duration = Duration::from_millis(1500);
 
 pub struct EditIn {
-    /// The editors offered: the known ones on this Mac, and any chosen by file.
+    /// The installed editors and any chosen by file.
     pub editors: Vec<Editor>,
     pub(crate) looked: bool,
     /// The editor used last.
@@ -49,22 +50,24 @@ pub struct EditIn {
     watching: Option<Task<()>>,
     /// Photos being prepared for an editor.
     pub working: usize,
+    claimed: HashSet<PathBuf>,
     /// What would have been opened, editor and files: tests open nothing.
     #[cfg(test)]
     pub opened: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl EditIn {
-    pub fn new(prefs: &crate::prefs::Prefs) -> Self {
+    pub fn new(prefs: &crate::settings::Prefs) -> Self {
         EditIn {
             editors: Vec::new(),
             looked: false,
-            editor: prefs.editor.clone(),
-            options: prefs.edit_options.as_ref().map(Options::from_json).unwrap_or_default(),
+            editor: prefs.get(&EDITOR).clone(),
+            options: prefs.value(&EDIT_OPTIONS).unwrap_or_default(),
             dialog: None,
             watches: Watches::default(),
             watching: None,
             working: 0,
+            claimed: HashSet::new(),
             #[cfg(test)]
             opened: Vec::new(),
         }
@@ -72,6 +75,10 @@ impl EditIn {
 
     /// The editor ⌘E would offer first: the one used last, if it is still there.
     pub fn usual(&self) -> Option<Editor> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(editor) = external::override_editor() {
+            return Some(editor);
+        }
         self.editor.as_deref().and_then(Editor::at).or_else(|| self.editors.first().cloned())
     }
 }
@@ -82,7 +89,7 @@ enum Job {
     Open { path: PathBuf },
     /// A copy of the file.
     Copy { of: PhotoId, from: PathBuf, to: PathBuf },
-    /// A TIFF with the adjustments applied.
+    /// A rendered file with the adjustments applied.
     Render { of: PhotoId, item: Box<Item>, to: PathBuf },
 }
 
@@ -98,24 +105,58 @@ fn settings_for(options: Options) -> ExportSettings {
     ExportSettings { file_type: FileType::Tiff, sixteen_bit: options.sixteen_bit, color_space: options.space, ..ExportSettings::default() }
 }
 
-fn carry_out(job: Job, options: Options) -> Result<Ready, (String, String)> {
+fn carry_out(job: Job, settings: &ExportSettings) -> Result<Ready, (String, String)> {
     let named = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     match job {
         Job::Open { path } => match Stamp::of(&path) {
             Some(_) => Ok(Ready { path, copy_of: None, dimensions: None, size: None }),
-            None => Err((named(&path), "its file can't be found".into())),
+            None => Err((named(&path), "The original file is missing or inaccessible. Reconnect its drive or use Locate missing photo in the Library.".into())),
         },
         Job::Copy { of, from, to } => {
-            std::fs::copy(&from, &to).map_err(|e| (named(&from), e.to_string()))?;
+            copy_for_editor(&from, &to).map_err(|e| (named(&from), format!("The file couldn't be copied ({e}). Check access to the original and make sure its folder is writable.")))?;
             Ok(describe(to, of))
         }
         Job::Render { of, item, to } => {
             if let Some(dir) = to.parent() {
-                std::fs::create_dir_all(dir).map_err(|e| (item.name.clone(), e.to_string()))?;
+                std::fs::create_dir_all(dir).map_err(|e| (item.name.clone(), format!("The edit folder couldn't be created ({e}). Check that its parent folder is writable.")))?;
             }
-            export::write_to(&item, &settings_for(options), &to).map_err(|e| (item.name.clone(), e))?;
+            export::write_new(&item, settings, &to).map_err(|e| (item.name.clone(), format!("The adjusted copy couldn't be saved ({e}). Check that the original is accessible and the destination is writable.")))?;
             Ok(describe(to, of))
         }
+    }
+}
+
+fn copy_for_editor(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let temporary = tempfile::NamedTempFile::new_in(to.parent().unwrap_or(Path::new(".")))?;
+        std::fs::copy(from, temporary.path())?;
+        temporary.persist_noclobber(to)?;
+    }
+    #[cfg(target_family = "wasm")]
+    std::fs::copy(from, to)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EditUsingPreset {
+    pub id: u64,
+    // Keep AppKit from installing the text-sensitive shortcut as a menu equivalent.
+    pub from_menu: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl gpui_pre::Action for EditUsingPreset {
+    fn boxed_clone(&self) -> Box<dyn gpui_pre::Action> { Box::new(self.clone()) }
+    fn partial_eq(&self, other: &dyn gpui_pre::Action) -> bool {
+        other.as_any().downcast_ref::<Self>() == Some(self)
+    }
+    fn name(&self) -> &'static str { Self::name_for_type() }
+    fn name_for_type() -> &'static str { "laika::EditUsingPreset" }
+    fn build(value: serde_json::Value) -> gpui_pre::Result<Box<dyn gpui_pre::Action>> {
+        let id = serde_json::from_value(value)?;
+        Ok(Box::new(Self { id, from_menu: false }))
     }
 }
 
@@ -235,12 +276,12 @@ impl Laika {
     /// ⌘E: ask which editor the selected photos go to, and as what.
     pub fn edit_in(&mut self, cx: &mut Context<Self>) {
         // Without other programs there is no editor to hand a photo to.
-        if !host::PROGRAMS || self.edit_in.dialog.is_some() || !self.has_photos() {
+        if !host::PROGRAMS || self.edit_in.dialog.is_some() || !self.has_photos() || self.photo().exif.video.is_some() {
             return;
         }
         if !self.edit_in.looked {
             self.edit_in.looked = true;
-            for editor in external::installed() {
+            for editor in self.prefs.get(&EDITORS).iter().filter_map(|path| Editor::at(path)).chain(external::installed()) {
                 if !self.edit_in.editors.iter().any(|e| e.path == editor.path) {
                     self.edit_in.editors.push(editor);
                 }
@@ -257,6 +298,10 @@ impl Laika {
         let editors = self.edit_in.editors.clone();
         let usual = self.edit_in.usual().map(|e| e.path.to_string_lossy().into_owned());
         let mut options = self.edit_in.options;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(space) = self.prefs.value(&crate::settings::EDITOR_COLOR_SPACE) {
+            options.space = space;
+        }
         if !files_can_go {
             options.what = What::Adjusted;
         }
@@ -333,32 +378,55 @@ impl Laika {
     pub fn use_editor(&mut self, path: &Path, cx: &mut Context<Self>) {
         match Editor::at(path) {
             Some(editor) => {
+                if !self.remember_edit_choices(Some(editor.path.clone()), self.edit_in.options, cx) {
+                    return;
+                }
                 if !self.edit_in.editors.iter().any(|e| e.path == editor.path) {
                     self.edit_in.editors.insert(0, editor.clone());
                 }
-                self.edit_in.editor = Some(editor.path);
-                self.remember_edit_choices();
             }
-            None => self.show_notice(format!("There is nothing to open photos with at {}", path.display()), cx),
+            None => self.show_notice(format!("Couldn't find an editor at “{}”. Choose an installed application or command in Other.", path.display()), cx),
         }
     }
 
-    fn remember_edit_choices(&mut self) {
-        self.prefs.editor = self.edit_in.editor.clone();
-        self.prefs.edit_options = Some(self.edit_in.options.to_json());
-        if self.prefs_enabled
-            && let Err(e) = self.prefs.save(&crate::prefs::default_path())
-        {
-            eprintln!("preferences: {e}");
+    pub(crate) fn reset_editor_discovery(&mut self) {
+        self.edit_in.editor = self.prefs.get(&EDITOR).clone();
+        self.edit_in.editors.clear();
+        self.edit_in.looked = false;
+    }
+
+    pub(crate) fn clear_default_editor(&mut self, cx: &mut Context<Self>) {
+        if self.remember_edit_choices(None, self.edit_in.options, cx) {
+            self.edit_in.editors.clear();
+            self.edit_in.looked = false;
+        }
+    }
+
+    fn remember_edit_choices(&mut self, editor: Option<PathBuf>, options: Options, cx: &mut Context<Self>) -> bool {
+        if self.change_preferences(cx, |prefs| {
+            prefs.set(&EDITOR, editor.clone());
+            prefs.set(&EDIT_OPTIONS, Some(options));
+        }) {
+            self.edit_in.editor = editor;
+            self.edit_in.options = options;
+            true
+        } else {
+            false
         }
     }
 
     /// The dialog's Edit button: remember the choice and hand the selection over.
     pub fn finish_edit_in(&mut self, editor: Editor, options: Options, cx: &mut Context<Self>) {
         self.close_edit_dialog(cx);
-        self.edit_in.editor = Some(editor.path.clone());
-        self.edit_in.options = options;
-        self.remember_edit_choices();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let remembered = if external::override_editor().is_some_and(|item| item.path == editor.path) {
+            self.edit_in.editor.clone()
+        } else {
+            Some(editor.path.clone())
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let remembered = Some(editor.path.clone());
+        self.remember_edit_choices(remembered, options, cx);
         let targets = self.selected_photos();
         self.send_to_editor(targets, editor, options, cx);
     }
@@ -366,14 +434,45 @@ impl Laika {
     /// Prepare each of `ids` as `options` say and open them all in `editor`. The files are
     /// written in the background; the catalog changes when they are there.
     pub fn send_to_editor(&mut self, ids: Vec<PhotoId>, editor: Editor, options: Options, cx: &mut Context<Self>) {
-        // Decide every name first, so two photos never race for one.
-        let mut claimed: HashSet<PathBuf> = HashSet::new();
+        self.prepare_editor_handoff(ids, editor, options.what, settings_for(options), "-Edit", true, cx);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn send_to_editor_preset(&mut self, id: u64, cx: &mut Context<Self>) {
+        use crate::settings::EDITOR_PRESETS;
+        if !self.enabled_commands(cx).contains(&crate::shortcuts::Command::EditIn) {
+            return;
+        }
+        let Some(preset) = self.prefs.get(&EDITOR_PRESETS).iter().find(|preset| preset.id == id).cloned() else {
+            return;
+        };
+        let Some(editor) = Editor::at(&preset.application).filter(|editor| external::launchable(&editor.path)) else {
+            self.show_settings_notice(format!("Choose an installed application for “{}” in Settings.", preset.name), crate::settings::EDITOR_PRESETS.definition, cx);
+            return;
+        };
+        let ids = self.selected_photos();
+        self.prepare_editor_handoff(ids, editor, What::Adjusted, preset.settings(), &preset.suffix, preset.stack, cx);
+    }
+
+    fn prepare_editor_handoff(
+        &mut self,
+        ids: Vec<PhotoId>,
+        editor: Editor,
+        what: What,
+        settings: ExportSettings,
+        suffix: &str,
+        stack: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Reserve each name while its background job runs, including across separate handoffs.
+        let mut claimed = Vec::new();
+        let extension = settings.file_type.extension("");
         let mut jobs = Vec::new();
         for id in ids.into_iter().filter(|id| self.catalog.contains(*id)) {
             let photo = self.catalog.photo(id);
             let own = self.file_of(id).filter(|file| external::file_is_editable(file));
-            let taken = |path: &Path| claimed.contains(path) || path.exists();
-            let job = match (options.what, own) {
+            let taken = |path: &Path| self.edit_in.claimed.contains(path) || path.exists();
+            let job = match (what, own) {
                 (What::Original, Some(path)) => Job::Open { path },
                 (What::Copy, Some(from)) => {
                     let extension = from.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
@@ -383,11 +482,12 @@ impl Laika {
                 // Nothing is ever written inside the Photos library.
                 _ => {
                     let beside = self.file_of(id).unwrap_or_else(|| export::default_folder().join(&photo.name));
-                    Job::Render { of: id, item: Box::new(Item::of(photo)), to: external::edit_path(&beside, "tif", taken) }
+                    Job::Render { of: id, item: Box::new(Item::of(photo)), to: external::handoff_path(&beside, &extension, suffix, taken) }
                 }
             };
             if let Job::Copy { to, .. } | Job::Render { to, .. } = &job {
-                claimed.insert(to.clone());
+                self.edit_in.claimed.insert(to.clone());
+                claimed.push(to.clone());
             }
             jobs.push(job);
         }
@@ -400,15 +500,18 @@ impl Laika {
             self.show_notice(format!("Preparing {} for {}…", photos(count), editor.name), cx);
         }
         let generation = self.generation;
-        let work = cx.background_executor().spawn(async move { jobs.into_iter().map(|job| carry_out(job, options)).collect::<Vec<_>>() });
+        let work = cx.background_executor().spawn(async move { jobs.into_iter().map(|job| carry_out(job, &settings)).collect::<Vec<_>>() });
         cx.spawn(async move |this, cx| {
             let results = work.await;
             this.update(cx, |this, cx| {
                 this.edit_in.working = this.edit_in.working.saturating_sub(count);
+                for path in claimed {
+                    this.edit_in.claimed.remove(&path);
+                }
                 // A catalog opened meanwhile is another catalog: the files stay where they
                 // were written, and it knows nothing of them.
                 if this.generation == generation {
-                    this.files_ready_for_editor(results, editor, cx);
+                    this.files_ready_for_editor(results, editor, stack, cx);
                 }
             })
             .ok();
@@ -417,7 +520,7 @@ impl Laika {
         cx.notify();
     }
 
-    fn files_ready_for_editor(&mut self, results: Vec<Result<Ready, (String, String)>>, editor: Editor, cx: &mut Context<Self>) {
+    fn files_ready_for_editor(&mut self, results: Vec<Result<Ready, (String, String)>>, editor: Editor, stack: bool, cx: &mut Context<Self>) {
         let mut files = Vec::new();
         let mut added = Vec::new();
         let mut failed = Vec::new();
@@ -426,6 +529,9 @@ impl Laika {
                 Ok(ready) => {
                     if let Some(of) = ready.copy_of.filter(|of| self.catalog.contains(*of)) {
                         let id = self.catalog.add_edit(of, &ready.path, ready.dimensions, ready.size, &editor.name);
+                        if stack && crate::stacks::SUPPORTED {
+                            self.catalog.stacks.stack_edit(of, id);
+                        }
                         self.dirty.insert(id);
                         self.catalog_dirty = true;
                         added.push(id);
@@ -451,11 +557,18 @@ impl Laika {
         }
         let opened = if files.is_empty() { Ok(()) } else { self.open_in_editor(&editor, &files) };
         let text = match (&opened, failed.as_slice()) {
-            (Err(error), _) => error.clone(),
+            (Err(error), _) => {
+                let name = files[0].file_name().unwrap_or(files[0].as_os_str()).to_string_lossy();
+                let others = if files.len() == 1 { String::new() } else { format!(" and {} more", files.len() - 1) };
+                format!("Couldn't open “{name}”{others} in {} ({error}). Choose an installed editor and try again.", editor.name)
+            }
             (Ok(()), []) => format!("Opened {} in {}", photos(files.len()), editor.name),
-            (Ok(()), [(name, error)]) if files.is_empty() => format!("Couldn't prepare {name}: {error}"),
+            (Ok(()), [(name, error), rest @ ..]) if files.is_empty() => {
+                let others = if rest.is_empty() { String::new() } else { format!(" ({} other photos also failed)", rest.len()) };
+                format!("Couldn't prepare “{name}”{others}. {error}")
+            }
             (Ok(()), [(name, error), rest @ ..]) => {
-                format!("Opened {} in {}. {} couldn't be prepared: {name}: {error}", photos(files.len()), editor.name, photos(rest.len() + 1))
+                format!("Opened {} in {}. {} couldn't be prepared, including “{name}”. {error}", photos(files.len()), editor.name, photos(rest.len() + 1))
             }
         };
         self.show_notice(text, cx);
@@ -550,11 +663,12 @@ impl Laika {
             self.dirty.insert(id);
             self.forget_thumb(id, cx);
             self.review.forget(id, cx);
+            self.aids.clear_focus(id);
         }
         if self.preview.photo.is_some_and(|shown| ids.contains(&shown)) {
             // The loupe's source, its Before and its zoom tiles are all of the old file.
             self.preview.reload = true;
-            self.preview.before_ready = false;
+            self.preview.before_key = None;
             self.preview.mixer_reference = None;
             self.loupe.layer.borrow_mut().photo = None;
             self.forget_detail_pane(cx);

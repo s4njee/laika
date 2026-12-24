@@ -41,6 +41,7 @@ pub enum Field {
     Title,
     Caption,
     Keywords,
+    Person,
     Camera,
     Lens,
     Aperture,
@@ -49,6 +50,8 @@ pub enum Field {
     FileType,
     Folder,
     IsCopy,
+    PlaceName,
+    WithinLocation,
 }
 
 /// How a rule holds the field against its value.
@@ -153,7 +156,7 @@ impl Op {
 }
 
 impl Field {
-    pub const ALL: [Field; 19] = [
+    pub const ALL: [Field; 22] = [
         Field::Rating,
         Field::Flag,
         Field::Label,
@@ -165,6 +168,7 @@ impl Field {
         Field::Title,
         Field::Caption,
         Field::Keywords,
+        Field::Person,
         Field::Camera,
         Field::Lens,
         Field::Aperture,
@@ -173,6 +177,8 @@ impl Field {
         Field::FileType,
         Field::Folder,
         Field::IsCopy,
+        Field::PlaceName,
+        Field::WithinLocation,
     ];
 
     pub fn id(self) -> &'static str {
@@ -188,6 +194,7 @@ impl Field {
             Field::Title => "title",
             Field::Caption => "caption",
             Field::Keywords => "keywords",
+            Field::Person => "person",
             Field::Camera => "camera",
             Field::Lens => "lens",
             Field::Aperture => "aperture",
@@ -196,6 +203,8 @@ impl Field {
             Field::FileType => "file-type",
             Field::Folder => "folder",
             Field::IsCopy => "is-copy",
+            Field::PlaceName => "place-name",
+            Field::WithinLocation => "within-location",
         }
     }
 
@@ -212,6 +221,7 @@ impl Field {
             Field::Title => "Title",
             Field::Caption => "Caption",
             Field::Keywords => "Keywords",
+            Field::Person => "Person",
             Field::Camera => "Camera",
             Field::Lens => "Lens",
             Field::Aperture => "Aperture",
@@ -220,6 +230,8 @@ impl Field {
             Field::FileType => "File type",
             Field::Folder => "Folder",
             Field::IsCopy => "Is a virtual copy",
+            Field::PlaceName => "Place name",
+            Field::WithinLocation => "Within distance of place",
         }
     }
 
@@ -239,6 +251,8 @@ impl Field {
 
     /// The ways this field can be compared, the usual one first.
     pub fn ops(self) -> &'static [Op] {
+        if self == Field::WithinLocation { return &[Op::Is]; }
+        if self == Field::Person { return &[Op::Is, Op::IsNot, Op::Contains, Op::IsEmpty, Op::IsNotEmpty]; }
         match self.kind() {
             Kind::Number => &[Op::AtLeast, Op::AtMost, Op::Is, Op::IsNot],
             Kind::Text => &[Op::Contains, Op::DoesntContain, Op::StartsWith, Op::EndsWith, Op::Is, Op::IsEmpty, Op::IsNotEmpty],
@@ -300,6 +314,10 @@ fn day_span(date: &str) -> Option<(i64, i64)> {
 impl Rule {
     /// Whether `photo` meets the rule at the time `now` (seconds since 1970).
     pub fn matches(&self, photo: &Photo, now: i64, label_names: &[String; 5]) -> bool {
+        if self.field == Field::WithinLocation {
+            return crate::places::radius_rule(&self.value)
+                .zip(photo.gps()).is_some_and(|((km, center), at)| center.distance(at) <= km);
+        }
         match self.field.kind() {
             Kind::Truth => {
                 let truth = match self.field {
@@ -344,9 +362,9 @@ impl Rule {
             Kind::Date => {
                 let when = match self.field {
                     Field::EditDate => photo.edited_at,
-                    _ => Some(photo.captured_at),
+                    _ => photo.capture_time.map(crate::capture_time::CaptureTime::order_seconds),
                 };
-                // A photo never edited has no edit date: it is in no span of time.
+                // A missing date cannot fall in a date range.
                 let Some(when) = when else { return self.op == Op::NotInLast };
                 match self.op {
                     Op::InLast | Op::NotInLast => {
@@ -367,18 +385,26 @@ impl Rule {
             Kind::Text => {
                 let mut texts: Vec<&str> = Vec::new();
                 let file_type;
+                let locations;
                 match self.field {
                     Field::AnyText => {
                         texts.extend([photo.name.as_str(), photo.title.as_str(), photo.caption.as_str(), photo.exif.camera.as_str(), photo.exif.lens.as_str()]);
                         texts.extend(photo.keywords.iter().map(String::as_str));
+                        locations = crate::places::names_of(photo);
+                        texts.extend(locations.iter().map(String::as_str));
                     }
                     Field::Filename => texts.push(&photo.name),
                     Field::Title => texts.push(&photo.title),
                     Field::Caption => texts.push(&photo.caption),
                     Field::Keywords => texts.extend(photo.keywords.iter().map(String::as_str)),
+                    Field::Person => texts.extend(photo.people.iter().map(String::as_str)),
                     Field::Camera => texts.push(&photo.exif.camera),
                     Field::Lens => texts.push(&photo.exif.lens),
                     Field::Folder => texts.push(&photo.folder),
+                    Field::PlaceName => {
+                        locations = crate::places::names_of(photo);
+                        texts.extend(locations.iter().map(String::as_str));
+                    }
                     _ => {
                         file_type = photo.name.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
                         texts.push(&file_type);
@@ -486,6 +512,15 @@ impl Smart {
         }
         Smart::from_json(&serde_json::from_str(text).ok()?)
     }
+}
+
+/// The built-in On this day collection uses the capture's calendar date and earlier years.
+pub(crate) fn on_this_day(photo: &Photo, today: NaiveDate) -> bool {
+    use chrono::Datelike;
+    photo.capture_time.is_some_and(|time| {
+        let date = time.date();
+        date.year() < today.year() && date.month() == today.month() && date.day() == today.day()
+    })
 }
 
 #[cfg(test)]

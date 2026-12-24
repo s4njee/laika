@@ -325,6 +325,7 @@ fn value_control(key: usize, rule: &Rule, label_names: &[String; 5], cx: &mut Co
                 ValueKind::Number => "Number",
                 ValueKind::Days => "Days",
                 ValueKind::Day => "YYYY-MM-DD",
+                ValueKind::Text if rule.field == Field::WithinLocation => "20 km of Lisbon",
                 _ => "Text",
             };
             let (label, value) = (format!("{} value", rule.field.label()), rule.value.clone());
@@ -521,12 +522,15 @@ impl SmartEditor {
         self.open_menu(cx).is_some()
     }
 
-    fn confirm(&mut self, cx: &mut Context<Self>) {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.draft.problem(&self.label_names).is_some() {
             return;
         }
         let (target, name, smart) = (self.target.clone(), self.draft.name.trim().to_string(), self.draft.smart());
-        self.app.update(cx, |app, cx| app.finish_smart_editor(target, &name, smart, cx)).ok();
+        self.app.update(cx, |app, cx| {
+            app.finish_smart_editor(target, &name, smart, cx);
+            window.focus(&app.focus, cx);
+        }).ok();
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -617,11 +621,11 @@ impl Render for SmartEditor {
             .text_color(p.text)
             .text_size(px(t.typography.body))
             .debug_selector(|| "smart-editor".into())
-            .on_key_down(cx.listener(|editor, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|editor, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "enter" {
                     // Enter is the dialog's, whether or not there is anything to save yet.
                     cx.stop_propagation();
-                    editor.confirm(cx);
+                    editor.confirm(window, cx);
                 }
             }))
             .capture_action(cx.listener(|editor, _: &select::Close, _, cx| editor.escape(cx)))
@@ -666,7 +670,7 @@ impl Render for SmartEditor {
                                 .variant(ButtonVariant::Default)
                                 .size(ButtonSize::Small)
                                 .disabled(problem.is_some())
-                                .on_click(cx.listener(|editor, _, _, cx| editor.confirm(cx))),
+                                .on_click(cx.listener(|editor, _, window, cx| editor.confirm(window, cx))),
                         ),
                     ),
             )
@@ -734,6 +738,7 @@ impl Laika {
     /// what the rules hold.
     fn finish_smart_editor(&mut self, target: Target, name: &str, smart: Smart, cx: &mut Context<Self>) {
         self.close_smart_editor(cx);
+        let before = self.catalog_before();
         match target {
             Target::New { parent } => {
                 let id = self.catalog.create_collection(name, parent.as_deref(), false, Some(smart));
@@ -742,6 +747,7 @@ impl Laika {
                     self.collections_panel.collapsed.remove(parent);
                 }
                 let made = self.catalog.collection(&id).map(|c| c.name.clone()).unwrap_or_default();
+                self.record_catalog(before, "create smart collection");
                 self.catalog_dirty = true;
                 self.save_now(cx);
                 self.set_source(Source::Collection(id), cx);
@@ -749,6 +755,7 @@ impl Laika {
             }
             Target::Edit(id) => {
                 // It may have been deleted while the dialog was open.
+                self.catalog.invalidate_queries();
                 let Some(collection) = self.catalog.collections.iter_mut().find(|c| c.id == id) else { return };
                 let renamed = collection.name != name;
                 collection.smart = Some(smart);
@@ -756,6 +763,7 @@ impl Laika {
                     self.catalog.rename_collection(&id, name);
                 }
                 let saved = self.catalog.collection(&id).map(|c| c.name.clone()).unwrap_or_default();
+                self.record_catalog(before, "edit smart collection");
                 self.catalog_dirty = true;
                 self.save_now(cx);
                 self.show_notice(format!("Saved the smart collection “{saved}”"), cx);

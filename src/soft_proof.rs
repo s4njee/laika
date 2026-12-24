@@ -19,6 +19,8 @@
 //! own profile (L29). The gamut warning is a second develop that asks the same table what
 //! the destination can't hold.
 
+use crate::shortcuts::Command;
+use crate::develop_help::{ControlHelp, ACTIVATE, CHOOSE};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -33,7 +35,9 @@ use crate::app::{Module, Laika};
 use crate::catalog::{ProofSetup, Source};
 use crate::develop::labelled_row;
 use crate::host;
-use crate::imaging::proof::{self, Intent, ProfileInfo, Proof, Space, WARNING};
+use crate::imaging::proof::{self, Intent, ProfileInfo, Proof, Space};
+#[cfg(test)]
+use crate::imaging::proof::WARNING;
 use crate::imaging::space::Target;
 use crate::imaging::{ClipOverlay, Developed, mark_clipping};
 use crate::ui::{self, MONO, palette, section_title, theme};
@@ -46,12 +50,12 @@ const OTHER: &str = "other…";
 #[derive(Clone)]
 pub struct Pass {
     pub proof: Arc<Proof>,
-    pub warn: bool,
+    pub gamut_warning: Option<[u8; 3]>,
 }
 
 impl PartialEq for Pass {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.proof, &other.proof) && self.warn == other.warn
+        Arc::ptr_eq(&self.proof, &other.proof) && self.gamut_warning == other.gamut_warning
     }
 }
 
@@ -70,17 +74,17 @@ impl Pass {
 
     /// Finish a photo developed into [`Self::space`]. Its histogram is the proof's already
     /// (as Lightroom's is). Clipping is marked on the proof, so a simulated paper white
-    /// never reads as clipped; pixels the destination can't hold are marked last, in
-    /// [`WARNING`], from `map`: the same photo developed into [`Self::gamut`], which is only
+    /// never reads as clipped; pixels the destination can't hold are marked last using
+    /// `map`: the same photo developed into [`Self::gamut`], which is only
     /// asked for when the warning is on.
     /// Returns the proof without any marks when some were painted, for reading values from.
     pub fn finish(&self, developed: &mut Developed, clip: ClipOverlay, map: impl FnOnce() -> Developed) -> Option<Vec<u8>> {
-        let clean = (clip.any() || self.warn).then(|| developed.bgra.clone());
-        mark_clipping(developed, clip);
-        if self.warn {
+        let clean = (clip.any() || self.gamut_warning.is_some()).then(|| developed.bgra.clone());
+        mark_clipping(developed, clip.for_display(&self.proof.display_target()));
+        if let Some([red, green, blue]) = self.gamut_warning {
             let map = map();
             if map.bgra.len() == developed.bgra.len() {
-                let warning = [WARNING[2], WARNING[1], WARNING[0]];
+                let warning = [blue, green, red];
                 for (out, outside) in developed.bgra.chunks_exact_mut(4).zip(map.bgra.chunks_exact(4)) {
                     if outside[0] != 0 {
                         out[..3].copy_from_slice(&warning);
@@ -110,6 +114,7 @@ pub struct SoftProof {
     listed: Vec<String>,
     profile_subscription: Option<Subscription>,
     pub intent: Entity<SegmentedControl>,
+    pub bpc: Entity<Checkbox>,
     pub simulate: Entity<Checkbox>,
     pub warning: Entity<Checkbox>,
 }
@@ -122,6 +127,7 @@ pub fn new_proof(cx: &mut Context<Laika>) -> (SoftProof, Vec<Subscription>) {
             Some(Intent::default().id().into()),
         )
     });
+    let bpc = cx.new(|_| Checkbox::controlled("Black-point compensation", true));
     let simulate = cx.new(|_| Checkbox::controlled("Simulate paper & ink", false));
     let warning = cx.new(|_| Checkbox::controlled("Show out-of-gamut colours", false));
     let subscriptions = vec![
@@ -129,6 +135,9 @@ pub fn new_proof(cx: &mut Context<Laika>) -> (SoftProof, Vec<Subscription>) {
             if let Some(intent) = e.0.as_deref().and_then(Intent::from_id) {
                 this.change_proof_setup(cx, |setup| setup.intent = intent);
             }
+        }),
+        cx.subscribe(&bpc, |this, _, event: &checkbox::ChangeRequested, cx| {
+            this.change_proof_setup(cx, |setup| setup.black_point_compensation = event.0);
         }),
         cx.subscribe(&simulate, |this, _, e: &checkbox::ChangeRequested, cx| {
             let simulate = e.0;
@@ -153,6 +162,7 @@ pub fn new_proof(cx: &mut Context<Laika>) -> (SoftProof, Vec<Subscription>) {
         listed: Vec::new(),
         profile_subscription: None,
         intent,
+        bpc,
         simulate,
         warning,
     };
@@ -179,11 +189,13 @@ fn first_choice(profiles: &[ProfileInfo]) -> Option<&ProfileInfo> {
     profiles.iter().find(|p| p.name.starts_with("sRGB")).or_else(|| profiles.first())
 }
 
+#[cfg(test)]
 fn setup_for(profile: &ProfileInfo, like: Option<&ProofSetup>) -> ProofSetup {
     ProofSetup {
         profile: profile.name.clone(),
         path: profile.path.clone(),
         intent: like.map_or_else(Intent::default, |s| s.intent),
+        black_point_compensation: like.is_none_or(|s| s.black_point_compensation),
         simulate: like.is_some_and(|s| s.simulate),
     }
 }
@@ -201,7 +213,30 @@ impl Laika {
     /// the setup chosen last.
     pub fn proof_setup(&self) -> Option<ProofSetup> {
         let own = self.has_photos().then(|| self.photo().proof.clone()).flatten();
-        own.or_else(|| self.proof.setup.clone())
+        own.or_else(|| self.proof.setup.clone()).or_else(|| {
+            use crate::settings::PROOF_DEFAULT_PROFILE;
+            let (name, path) = if let Some(path) = self.catalog_setting(&PROOF_DEFAULT_PROFILE) {
+                let name = self.proof.profiles.iter().find(|profile| profile.path == path)
+                    .map(|profile| profile.name.clone())
+                    .or_else(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "Default proof profile".into());
+                (name, path)
+            } else {
+                let profile = first_choice(&self.proof.profiles)?;
+                (profile.name.clone(), profile.path.clone())
+            };
+            Some(self.default_proof_setup(name, path))
+        })
+    }
+
+    fn default_proof_setup(&self, profile: String, path: std::path::PathBuf) -> ProofSetup {
+        use crate::settings::{PROOF_DEFAULT_BPC, PROOF_DEFAULT_INTENT};
+        ProofSetup {
+            profile, path,
+            intent: self.catalog_setting(&PROOF_DEFAULT_INTENT),
+            black_point_compensation: self.catalog_setting(&PROOF_DEFAULT_BPC),
+            simulate: false,
+        }
     }
 
     /// The proof to put the loupe's photo through, when soft proofing is on and its table is
@@ -217,7 +252,13 @@ impl Laika {
         }
         let setup = self.proof_setup()?;
         match &self.proof.built {
-            Some((built, Ok(proof))) if *built == setup => Some(Pass { proof: proof.clone(), warn: self.proof.warn }),
+            Some((built, Ok(proof))) if *built == setup => {
+                let gamut_warning = self.proof.warn.then(|| {
+                    let rgb = self.prefs.value(&crate::settings::GAMUT_WARNING_COLOR).rgb();
+                    proof.display_target().from_srgb_codes(rgb)
+                });
+                Some(Pass { proof: proof.clone(), gamut_warning })
+            }
             _ => None,
         }
     }
@@ -309,7 +350,7 @@ impl Laika {
 
     fn set_proof_profile(&mut self, profile: ProfileInfo, cx: &mut Context<Self>) {
         if self.proof_setup().is_none() {
-            self.proof.setup = Some(setup_for(&profile, None));
+            self.proof.setup = Some(self.default_proof_setup(profile.name, profile.path));
             return self.proof_changed(cx);
         }
         self.change_proof_setup(cx, |setup| {
@@ -338,16 +379,12 @@ impl Laika {
         }
         found.sort_by_key(|p| p.name.to_lowercase());
         self.proof.profiles = found;
-        if self.proof.setup.is_none() {
-            self.proof.setup = first_choice(&self.proof.profiles).map(|p| setup_for(p, None));
-        }
         self.proof_changed(cx);
     }
 
     /// Bring the panel's controls in line, and see that the table for the setup in use exists
     /// or is being made. Called every frame.
     pub fn sync_proof(&mut self, cx: &mut Context<Self>) {
-        self.loupe.paper.set(self.proof_surround());
         if !self.proof.on || !self.has_photos() {
             return;
         }
@@ -394,6 +431,10 @@ impl Laika {
         if self.proof.intent.read(cx).value() != Some(intent.id()) {
             self.proof.intent.update(cx, |control, cx| control.set_value(Some(intent.id().into()), cx));
         }
+        let bpc = setup.as_ref().is_none_or(|setup| setup.black_point_compensation);
+        if self.proof.bpc.read(cx).is_checked() != bpc {
+            self.proof.bpc.update(cx, |control, cx| control.set_checked(bpc, cx));
+        }
         if self.proof.simulate.read(cx).is_checked() != simulate {
             self.proof.simulate.update(cx, |check, cx| check.set_checked(simulate, cx));
         }
@@ -402,23 +443,30 @@ impl Laika {
             self.proof.warning.update(cx, |check, cx| check.set_checked(warn, cx));
         }
         // The table: made off the main thread, once for each setup.
-        let Some(setup) = setup else { return };
+        let Some(setup) = setup else {
+            if self.proof.built.is_some() {
+                self.forget_proof_table();
+                self.request_develop(cx);
+            }
+            return;
+        };
         let ready = self.proof.built.as_ref().is_some_and(|(built, _)| *built == setup);
         if ready || self.proof.building.as_ref() == Some(&setup) {
             return;
         }
         self.proof.building = Some(setup.clone());
-        let job = {
+        // The proof ends in the display's own space, as everything the loupe paints does.
+        let screen = crate::imaging::space::display();
+        let job = cx.background_executor().spawn({
             let setup = setup.clone();
-            // The proof ends in the display's own space, as everything the loupe paints does.
-            let screen = crate::imaging::space::display();
-            cx.background_executor().spawn(async move { Proof::load_for(&setup.path, setup.intent, setup.simulate, &screen).map(Arc::new) })
-        };
+            let screen = screen.clone();
+            async move { Proof::load_for(&setup.path, setup.intent, setup.simulate, setup.black_point_compensation, &screen).map(Arc::new) }
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |this, cx| {
                 // Only the setup asked for last is of any use.
-                if this.proof.building.as_ref() == Some(&setup) {
+                if this.proof.building.as_ref() == Some(&setup) && crate::imaging::space::display() == screen {
                     this.proof.building = None;
                     this.proof.built = Some((setup, result));
                     this.request_develop(cx);
@@ -440,14 +488,17 @@ impl Laika {
             Source::Collection(c) => self.catalog.collections.iter().position(|x| &x.id == c && x.takes_photos()),
             _ => None,
         };
+        let before = self.catalog_before();
         let copy = self.catalog.proof_copy(id, setup);
         self.dirty.insert(copy);
         if let Some(at) = collection
             && self.catalog.collections[at].members.contains(&id)
         {
-            self.catalog.collections[at].members.insert(copy);
+            let collection = self.catalog.collections[at].id.clone();
+                self.catalog.add_to_collection(&collection, &[copy]);
             self.catalog_dirty = true;
         }
+        self.record_added(before, &[copy], "create proof copy");
         self.gallery = None;
         self.timeline = None;
         self.save_now(cx);
@@ -456,8 +507,13 @@ impl Laika {
         self.show_notice(format!("Created a proof copy of {name} for {profile}"), cx);
     }
 
-    /// The paper's white around the photo while it is proofed, as a print sits on its sheet.
+    /// A proofing-only surround, optionally sampled from the simulated paper.
     pub(crate) fn proof_surround(&self) -> Option<Hsla> {
+        if !self.proof.on { return None; }
+        let surround = self.prefs.value(&crate::settings::PROOF_SURROUND);
+        if surround != crate::appearance::Surround::Paper {
+            return Some(surround.color().into());
+        }
         let [r, g, b] = self.proof_pass()?.proof.paper();
         Some(gpui_pre::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)).into())
     }
@@ -467,7 +523,6 @@ impl Laika {
         if !self.proof.on {
             return None;
         }
-        let p = palette(cx);
         let t = theme(cx);
         let setup = self.proof_setup();
         let (text, detail) = match (&setup, &self.proof.built) {
@@ -491,9 +546,9 @@ impl Laika {
                 .rounded(px(t.radii.small))
                 .bg(ui::rgba(0x0a0a0a, 0.7))
                 .text_size(px(t.typography.caption))
-                .text_color(p.text)
+                .text_color(ui::PHOTO_TEXT)
                 .child(text)
-                .children(detail.map(|name| div().font_family(MONO).text_color(p.text_muted).child(name))),
+                .children(detail.map(|name| div().font_family(MONO).text_color(ui::PHOTO_TEXT_MUTED).child(name))),
         )
     }
 
@@ -510,8 +565,8 @@ impl Laika {
         let space = setup.as_ref().and_then(|s| self.proof.profiles.iter().find(|p| p.name == s.profile)).map(|p| p.space);
         let hint = match (tagged, space) {
             (true, _) => "This is a proof copy: it keeps this profile and these settings.",
-            (false, Some(Space::Gray)) => "A grey profile holds no colour, so nothing is marked as out of gamut.",
-            (false, _) => "Shown for an sRGB display. Edits you make to suit the print belong on a proof copy.",
+            (false, Some(Space::Gray)) => crate::strings::text(cx, "A grey profile holds no colour, so nothing is marked as out of gamut."),
+            (false, _) => "The proof uses the active display profile. Print adjustments belong on a proof copy.",
         };
         Some(
             div()
@@ -522,17 +577,18 @@ impl Laika {
                 .p(px(t.spacing.medium))
                 .border_b_1()
                 .border_color(p.border)
-                .child(section_title("Soft proofing", cx))
+                .child(section_title("Soft proofing", cx).child(crate::develop_help::panel_help("soft-proofing", "Soft proofing", cx)))
                 .child(
                     labelled_row("Profile", cx)
-                        .child(div().debug_selector(|| "proof-profile".into()).flex_1().min_w(px(0.0)).child(self.proof.profile.clone())),
+                        .child(div().debug_selector(|| "proof-profile".into()).flex_1().min_w(px(0.0)).child(self.proof.profile.clone().help("tip-proof-profile", "Proof profile", crate::strings::text(cx, "Choose the destination color profile to preview."), CHOOSE))),
                 )
                 .child(
                     labelled_row("Intent", cx)
-                        .child(div().debug_selector(|| "proof-intent".into()).flex_1().min_w(px(0.0)).child(self.proof.intent.clone())),
+                        .child(div().debug_selector(|| "proof-intent".into()).flex_1().min_w(px(0.0)).child(self.proof.intent.clone().help("tip-rendering-intent", "Rendering intent", "Choose how colors outside the destination gamut are mapped.", CHOOSE))),
                 )
-                .child(div().debug_selector(|| "proof-simulate".into()).child(self.proof.simulate.clone()))
-                .child(div().debug_selector(|| "proof-warning".into()).child(self.proof.warning.clone()))
+                .child(div().debug_selector(|| "proof-bpc".into()).child(self.proof.bpc.clone()))
+                .child(div().debug_selector(|| "proof-simulate".into()).child(self.proof.simulate.clone().help("tip-simulate-paper-ink", "Simulate Paper & Ink", crate::strings::text(cx, "Preview the contrast and color of the destination paper and ink."), ACTIVATE)))
+                .child(div().debug_selector(|| "proof-warning".into()).child(self.proof.warning.clone().help("tip-gamut-warning", "Gamut warning", "Mark colors the destination cannot reproduce.", Command::ToggleGamutWarning.label(cx))))
                 .child(
                     div().debug_selector(|| "proof-copy".into()).flex().flex_col().child(
                         Button::new("Create proof copy")
@@ -540,7 +596,8 @@ impl Laika {
                             .variant(ButtonVariant::Secondary)
                             .size(ButtonSize::Small)
                             .disabled(setup.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| this.create_proof_copy(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.create_proof_copy(cx)))
+                            .help("proof-copy-help", "Create proof copy", "Make a virtual copy for these proof settings.", ACTIVATE),
                     ),
                 )
                 .child(div().text_size(px(t.typography.caption)).text_color(p.text_muted).child(hint)),
@@ -573,20 +630,27 @@ mod tests {
     /// are out of gamut and no others.
     #[test]
     fn the_gamut_warning_marks_what_a_printer_cannot_print() {
-        let Ok(proof) = Proof::load_for(Path::new(PRINTER), Intent::Relative, false, &Target::SRGB) else { return };
+        let Ok(proof) = Proof::load_for(Path::new(PRINTER), Intent::Relative, false, true, &Target::SRGB) else { return };
         let proof = Arc::new(proof);
         let pixel = |d: &Developed, i: usize| [d.bgra[i * 4 + 2], d.bgra[i * 4 + 1], d.bgra[i * 4]];
 
-        let (plain, clean) = patches(&Pass { proof: proof.clone(), warn: false }, ClipOverlay::default());
+        let (plain, clean) = patches(&Pass { proof: proof.clone(), gamut_warning: None }, ClipOverlay::default());
         assert_eq!(clean, None);
         assert_ne!(pixel(&plain, 0), [0, 0, 255], "the blue is pulled into what the press can print");
         assert_ne!(pixel(&plain, 0), WARNING);
         assert_eq!(pixel(&plain, 2), [255, 255, 255], "paper white is the display's white unless paper is simulated");
         assert!(pixel(&plain, 1).iter().all(|&c| c.abs_diff(128) <= 3), "grey stays grey: {:?}", pixel(&plain, 1));
 
-        let (warned, clean) = patches(&Pass { proof: proof.clone(), warn: true }, ClipOverlay::default());
+        let (warned, clean) = patches(&Pass { proof: proof.clone(), gamut_warning: Some(WARNING) }, ClipOverlay::default());
         let clean = clean.expect("the proof without marks");
         assert_eq!(pixel(&warned, 0), WARNING, "the blue is marked");
+
+        let custom = [14, 224, 77];
+        let (recoloured, _) = patches(
+            &Pass { proof: proof.clone(), gamut_warning: Some(custom) },
+            ClipOverlay::default(),
+        );
+        assert_eq!(pixel(&recoloured, 0), custom);
         for i in 1..4 {
             assert_eq!(pixel(&warned, i), pixel(&plain, i), "patch {i} is in gamut and shows as proofed");
         }
@@ -597,11 +661,11 @@ mod tests {
         assert_eq!(plain.histogram.r.iter().sum::<u32>(), 4, "every pixel is counted");
 
         // Clipping is judged on the proof: with paper simulated, white is no longer 255.
-        let both = ClipOverlay { highlights: true, shadows: true };
-        let (marked, _) = patches(&Pass { proof: proof.clone(), warn: false }, both);
+        let both = ClipOverlay { highlights: true, shadows: true, ..Default::default() };
+        let (marked, _) = patches(&Pass { proof: proof.clone(), gamut_warning: None }, both);
         assert_eq!(pixel(&marked, 2), [255, 0, 0], "clipped white, as without a proof");
-        let paper = Arc::new(Proof::load_for(Path::new(PRINTER), Intent::Relative, true, &Target::SRGB).unwrap());
-        let (simulated, _) = patches(&Pass { proof: paper.clone(), warn: false }, both);
+        let paper = Arc::new(Proof::load_for(Path::new(PRINTER), Intent::Relative, true, true, &Target::SRGB).unwrap());
+        let (simulated, _) = patches(&Pass { proof: paper.clone(), gamut_warning: None }, both);
         let (white, black) = (pixel(&simulated, 2), pixel(&simulated, 3));
         let off = white.iter().zip(paper.paper()).map(|(a, b)| a.abs_diff(b)).max().unwrap();
         assert!(off <= 1 && white[2] < 250, "white is the paper: {white:?} against {:?}", paper.paper());
@@ -609,11 +673,11 @@ mod tests {
 
         // Two passes over one table are the same pass, and develop into the same space;
         // another table or setting is not.
-        assert!(Pass { proof: proof.clone(), warn: true } == Pass { proof: proof.clone(), warn: true });
-        assert!(Pass { proof: proof.clone(), warn: true } != Pass { proof: proof.clone(), warn: false });
-        assert!(Pass { proof: proof.clone(), warn: true } != Pass { proof: paper.clone(), warn: true });
-        let pass = Pass { proof: proof.clone(), warn: false };
-        assert!(pass.space() == pass.space() && pass.space() != Pass { proof: paper, warn: false }.space());
+        assert!(Pass { proof: proof.clone(), gamut_warning: Some(WARNING) } == Pass { proof: proof.clone(), gamut_warning: Some(WARNING) });
+        assert!(Pass { proof: proof.clone(), gamut_warning: Some(WARNING) } != Pass { proof: proof.clone(), gamut_warning: None });
+        assert!(Pass { proof: proof.clone(), gamut_warning: Some(WARNING) } != Pass { proof: paper.clone(), gamut_warning: Some(WARNING) });
+        let pass = Pass { proof: proof.clone(), gamut_warning: None };
+        assert!(pass.space() == pass.space() && pass.space() != Pass { proof: paper, gamut_warning: None }.space());
         assert!(pass.space().through_table() && pass.gamut().through_table() && pass.space() != pass.gamut());
         assert!(!Target::proofing().through_table());
     }
@@ -626,8 +690,8 @@ mod tests {
     fn a_proof_against_srgb_is_the_photo() {
         use crate::imaging::{Param, Prepared, Settings, Show, develop, develop_to, scene};
         let srgb = Path::new("/System/Library/ColorSync/Profiles/sRGB Profile.icc");
-        let Ok(proof) = Proof::load_for(srgb, Intent::Relative, false, &Target::SRGB) else { return };
-        let pass = Pass { proof: Arc::new(proof), warn: false };
+        let Ok(proof) = Proof::load_for(srgb, Intent::Relative, false, true, &Target::SRGB) else { return };
+        let pass = Pass { proof: Arc::new(proof), gamut_warning: None };
         let prepared = Prepared::new(Arc::new(scene::sample(0).render(600, 400)));
         for settings in [Settings::default(), Settings::default().with(&[(Param::Saturation, 100.0), (Param::Vibrance, 100.0)])] {
             let plain = develop(&prepared, &settings, crate::imaging::DEFAULT_WHITE);
@@ -651,7 +715,7 @@ mod tests {
         assert_eq!(first_choice(&listed[..2]).map(|p| p.name.as_str()), Some("Adobe RGB (1998)"));
         assert_eq!(first_choice(&[]), None);
         // A new profile keeps the intent and simulation already chosen.
-        let like = ProofSetup { profile: "x".into(), path: "/x.icc".into(), intent: Intent::Relative, simulate: true };
+        let like = ProofSetup { profile: "x".into(), path: "/x.icc".into(), intent: Intent::Relative, black_point_compensation: true, simulate: true };
         let next = setup_for(&listed[1], Some(&like));
         assert_eq!((next.profile.as_str(), next.intent, next.simulate), ("Generic CMYK Profile", Intent::Relative, true));
         assert_eq!(next.path, Path::new("/p/Generic CMYK Profile.icc"));

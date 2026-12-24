@@ -2,62 +2,84 @@
 //! the histogram and adjustment panels on the right, with the filmstrip underneath.
 
 use gpui_pre::{
-    App, ClickEvent, Context, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Window, canvas,
+    App, ClickEvent, Context, Div, Entity, FontWeight, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Window, canvas,
     div, img, point, prelude::*, px,
 };
 use mkit::button::{Button, Size as ButtonSize, Variant as ButtonVariant};
 use mkit::disclosure::{DisclosurePanel, DisclosureTrigger};
 use mkit::icon_button::{IconButton, Size as IconSize, Variant as IconVariant};
+use mkit::precision_slider::PrecisionSlider;
 use mkit::tooltip::Tooltip;
 
+use crate::shortcuts::Command;
 use crate::app::{Laika, Zoom, mono_value};
 use crate::assets::Icon;
 use crate::catalog::Flag;
 use crate::imaging::Param;
+use crate::imaging::retouch::Kind as RetouchKind;
 use crate::ui::{
     self, MONO, group_label, icon, layout, numeric, palette, rgba, section_title, theme,
 };
 
-const LEFT_WIDTH: f32 = layout::LEFT_PANEL;
-const RIGHT_WIDTH: f32 = layout::RIGHT_PANEL;
-
+use crate::workspace::{Edge, Section, Side, workspace_header};
+use crate::develop_help::{self as help, ACTIVATE, CHOOSE, ControlHelp, tip};
 
 impl Laika {
-    pub fn render_develop(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub fn render_develop(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.schedule_develop_hint(cx);
+        let (left, right) = self.workspace_widths(window);
+        let left_panel = (left > 0.0).then(|| self.render_develop_left(left, cx));
+        let right_panel = (right > 0.0).then(|| self.render_develop_right(right, cx));
+        let stage = self.render_loupe(cx);
+        let filmstrip = self.render_workspace_filmstrip(window, cx);
         div()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
+            .flex_1().min_h(px(0.0)).flex().flex_col()
             .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex()
-                    .child(self.render_develop_left(cx))
-                    .child(self.render_loupe(cx))
-                    .child(self.render_develop_right(cx)),
+                div().flex_1().min_h(px(0.0)).flex()
+                    .children(left_panel)
+                    .when(left > 0.0 && crate::workspace::SUPPORTED, |body| {
+                        body.child(self.workspace_divider(Edge::Left, left, cx))
+                    })
+                    .child(stage)
+                    .when(right > 0.0 && crate::workspace::SUPPORTED, |body| {
+                        body.child(self.workspace_divider(Edge::Right, right, cx))
+                    })
+                    .children(right_panel),
             )
-            .child(self.render_filmstrip(cx))
+            .children(self.render_develop_hint(cx))
+            .children(filmstrip)
     }
 
     // ---------------------------------------------------------------- left panel
 
-    fn render_develop_left(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_develop_left(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = palette(cx);
         let t = theme(cx);
+        let mut sections: Vec<_> = self.workspace.visible(Side::DevelopLeft).into_iter().map(|section| {
+            match section {
+                Section::Navigator => self.render_navigator(width, cx).into_any_element(),
+                Section::Presets => self.render_presets(cx).into_any_element(),
+                Section::Snapshots => self.render_snapshots(cx).into_any_element(),
+                Section::History => self.render_history(cx).into_any_element(),
+                _ => unreachable!(),
+            }
+        }).collect();
+        if sections.is_empty() {
+            sections.push(self.workspace_sections_button(Side::DevelopLeft, cx));
+        }
         div()
-            .w(px(LEFT_WIDTH))
+            .id("develop-left")
+            .debug_selector(|| "workspace-left".into())
+            .w(px(width))
+            .min_h(px(0.0))
+            .overflow_hidden()
             .flex_none()
             .flex()
             .flex_col()
             .bg(p.surface)
             .border_r_1()
             .border_color(p.border)
-            .child(self.render_navigator(cx))
-            .child(self.render_presets(cx))
-            .child(self.render_snapshots(cx))
-            .child(self.render_history(cx))
+            .child(div().flex_1().min_h(px(0.0)).flex().flex_col().children(sections))
             .child(
                 div()
                     .flex_none()
@@ -71,7 +93,8 @@ impl Laika {
                             .id(ui::id("copy-settings"))
                             .variant(ButtonVariant::Secondary)
                             .size(ButtonSize::Small)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_copy_dialog(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.open_copy_dialog(cx)))
+                            .help("copy-settings-help", "Copy settings", "Choose which current adjustments to copy.", Command::CopySettings.label(cx)),
                     ))
                     .child(stretch(
                         Button::new("Paste")
@@ -79,12 +102,13 @@ impl Laika {
                             .variant(ButtonVariant::Secondary)
                             .size(ButtonSize::Small)
                             .disabled(self.clipboard.is_none())
-                            .on_click(cx.listener(|this, _, _, cx| this.paste_settings(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.paste_settings(cx)))
+                            .help("paste-settings-help", "Paste settings", "Apply the copied adjustments to this photo.", Command::PasteSettings.label(cx)),
                     )),
             )
     }
 
-    fn render_navigator(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_navigator(&mut self, panel_width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = palette(cx);
         let t = theme(cx);
         // A history step or snapshot under the pointer shows here instead of the photo.
@@ -106,7 +130,13 @@ impl Laika {
         });
         let zoom_option = |zoom: Zoom, cx: &mut Context<Self>| {
             let selected = self.zoom == zoom;
-            div()
+            let description = match zoom {
+                Zoom::Fit => "Show the entire photo inside the preview.",
+                Zoom::Fill => "Fill the preview with the photo.",
+                Zoom::Ratio(1) => "Show one source pixel per display pixel.",
+                _ => "Show each source pixel at three times its actual size.",
+            };
+            help::on(div()
                 .id(gpui_pre::ElementId::Name(format!("zoom-{}", zoom.label()).into()))
                 .role(gpui_pre::accesskit::Role::Button)
                 .aria_label(format!("Zoom {}", zoom.label()))
@@ -116,7 +146,7 @@ impl Laika {
                 .text_color(if selected { p.text } else { p.text_muted })
                 .hover(move |s| s.text_color(p.text))
                 .child(zoom.label())
-                .on_click(cx.listener(move |this, _, _, cx| this.set_zoom(zoom, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_zoom(zoom, cx))), zoom.label(), description, "Click to zoom")
         };
         let options = vec![
             zoom_option(Zoom::Fit, cx),
@@ -126,8 +156,8 @@ impl Laika {
         ];
         let (cw, ch) = self.loupe.content.get();
         // Fit the photo's own shape inside a square as wide as the panel.
-        let side = LEFT_WIDTH - 2.0 * t.spacing.medium;
-        let fit = (side / cw).min(side / ch);
+        let side = (panel_width - 2.0 * t.spacing.medium).max(1.0);
+        let fit = (side / cw).min(side.min(200.0) / ch);
         let (width, height) = (cw * fit, ch * fit);
         div()
             .flex()
@@ -138,14 +168,14 @@ impl Laika {
             .border_b_1()
             .border_color(p.border)
             .child(
-                section_title("Navigator", cx).child(
+                workspace_header(Side::DevelopLeft, Section::Navigator, section_title("Navigator", cx).child(
                     div()
                         .flex()
                         .gap(px(t.spacing.xsmall))
                         .text_size(px(t.typography.caption))
                         .font_weight(FontWeight::NORMAL)
                         .children(options),
-                ),
+                ), cx),
             )
             .child(
                 div()
@@ -155,7 +185,7 @@ impl Laika {
                     .h(px(height))
                     .rounded(px(t.radii.small))
                     .overflow_hidden()
-                    .bg(p.background)
+                    .bg(ui::PHOTO_SURROUND)
                     .when_some(image, |e, image| {
                         // A previewed step may be cropped to another shape: show all of it.
                         let fit = if previewing { ObjectFit::Contain } else { ObjectFit::Cover };
@@ -167,6 +197,7 @@ impl Laika {
                         canvas(move |bounds, _, _| loupe.nav_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().size_full()
                     })
                     .id("navigator")
+                    .map(|navigator| help::on(navigator, "Navigator", "Move the preview to the part of the photo you choose.", "Click or drag"))
                     .cursor_pointer()
                     .on_mouse_down(
                         gpui_pre::MouseButton::Left,
@@ -225,7 +256,7 @@ impl Laika {
             let filled = n <= rating;
             let label = if n == 1 { "Rate 1 star".to_string() } else { format!("Rate {n} stars") };
             IconButton::new(
-                label,
+                label.clone(),
                 icon(
                     if filled { Icon::StarFilled } else { Icon::Star },
                     16.0,
@@ -235,9 +266,11 @@ impl Laika {
             .id(ui::id(&format!("star-{n}")))
             .variant(IconVariant::Ghost)
             .size(IconSize::Small)
-            .on_click(cx.listener(move |this, _, _, cx| this.set_rating(n, true, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.cull(window, cx, |app, cx| app.set_rating(n, true, cx))))
+            .help(&format!("rating-{n}-help"), &label, "Set this photo’s star rating.", n.to_string())
         });
         let stars: Vec<_> = stars.collect();
+        let aid_bar = self.render_aid_bar(cx);
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -245,14 +278,17 @@ impl Laika {
             .flex_col()
             .bg(p.background)
             .child(area)
-            .child(
+            .children((!self.workspace.clear_view(self.module)).then(||
                 div()
-                    .h(px(layout::TOOLBAR))
+                    .min_h(ui::scaled(layout::TOOLBAR, cx))
                     .flex_none()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(t.spacing.xsmall))
                     .px(px(t.spacing.medium))
+                    .py(px(t.spacing.xsmall))
                     .bg(p.surface)
                     .border_t_1()
                     .border_color(p.border)
@@ -262,7 +298,7 @@ impl Laika {
                             .items_center()
                             .gap(px(t.spacing.xsmall))
                             .child(Tooltip::new(
-                                "Loupe view  E",
+                                help::text("Loupe view", "Fit the active photo in the Develop preview.", ACTIVATE),
                                 IconButton::new("Loupe view", icon(Icon::Loupe, layout::ICON, p.text))
                                     .id(ui::id("loupe-view"))
                                     .variant(IconVariant::Secondary)
@@ -270,7 +306,7 @@ impl Laika {
                                     .on_click(cx.listener(|this, _, _, cx| this.set_zoom(Zoom::Fit, cx))),
                             ).id(ui::id("loupe-view-tip")))
                             .child(div().debug_selector(|| "before-after".into()).child(Tooltip::new(
-                                "Before and after  \\",
+                                help::text("Before and After", "Compare the current edit with the saved Before view.", Command::ToggleBefore.label(cx)),
                                 Button::new("Before / after")
                                     .id(ui::id("before-after"))
                                     .variant(if self.before { ButtonVariant::Secondary } else { ButtonVariant::Ghost })
@@ -278,19 +314,27 @@ impl Laika {
                                     .leading(icon(Icon::BeforeAfter, layout::ICON, p.text))
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_before(cx))),
                             ).id(ui::id("before-after-tip"))))
+                            .when(crate::before_after::SUPPORTED, |e| e.child(
+                                div().debug_selector(|| "before-after-options".into()).child(
+                                    IconButton::new("Before and After options", icon(Icon::ChevronDown, layout::ICON, p.text))
+                                        .id(ui::id("before-after-options"))
+                                        .variant(IconVariant::Ghost)
+                                        .size(IconSize::Small)
+                                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                            this.open_menu(crate::history::MenuTarget::BeforeAfter, event.position(), window, cx);
+                                        }))
+                            .help("before-after-options-help", "Before and After options", "Choose a comparison layout or copy settings between Before and After.", ACTIVATE),
+                                )
+                            ))
                             .child(view_toggles),
                     )
+                    .child(aid_bar)
                     .children(picker_bar)
-                    .children((!picking).then(|| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(t.spacing.medium))
+                    .when(!picking, |bar| {
+                        bar.child(div().flex().items_center().gap(px(t.spacing.small))
                             .child(div().flex().children(stars))
-                            .child(ui::vertical_rule(cx))
-                            .child(self.render_label_swatches(cx))
-                            .child(ui::vertical_rule(cx))
-                            .child(
+                            .child(self.render_label_swatches(cx)))
+                            .child(div().flex().items_center().child(
                                 Button::new(if picked { "Picked" } else { "Pick" })
                                     .id(ui::id("pick"))
                                     .variant(ButtonVariant::Ghost)
@@ -298,7 +342,7 @@ impl Laika {
                                     .leading(icon(if picked { Icon::FlagFilled } else { Icon::Flag }, layout::ICON, p.text))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_flag(if picked { Flag::Unflagged } else { Flag::Picked }, cx)
-                                    })),
+                                    })).help("pick-help", "Pick flag", "Mark the photo as a pick or clear its pick flag.", Command::TogglePick.label(cx)),
                             )
                             .child(
                                 Button::new(if rejected { "Rejected" } else { "Reject" })
@@ -308,9 +352,9 @@ impl Laika {
                                     .leading(icon(Icon::FlagRejected, layout::ICON, p.text))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_flag(if rejected { Flag::Unflagged } else { Flag::Rejected }, cx)
-                                    })),
-                            )
-                    }))
+                                    })).help("reject-help", "Reject flag", "Mark the photo as rejected or clear its reject flag.", Command::Reject.label(cx)),
+                            ))
+                    })
                     .child(
                         div()
                             .flex()
@@ -321,40 +365,54 @@ impl Laika {
                             .child("Zoom")
                             .child(div().text_color(p.text).child(mono_value(zoom_text, cx))),
                     ),
-            )
+            ))
     }
 
     /// The photo itself: the viewport, with the tools' overlays and the notes over it.
     pub(crate) fn render_loupe_area(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let crop_overlay = self.render_crop_overlay(cx);
         // The picker and the masking tool both work on the photo with a crosshair.
-        let picking = self.picker.on || self.masking.on;
+        let picking = self.picker.on || self.masking.on || self.annotate_panel.is_some();
         let target_overlay = self.render_target_overlay(cx);
         let guided_overlay = self.render_guided_overlay(cx);
+        let retouch_overlay = self.render_retouch_overlay(cx);
         let proof_note = self.render_proof_note(cx);
         let active_caption = self.render_active_caption(cx);
+        let comparison = self.loupe.comparison.get().map(|_| self.comparison_overlay.clone());
         let t = theme(cx);
-        let p = palette(cx);
         let loading = self.loupe.image.borrow().is_none() && self.preview_error.is_none();
         let error = self.preview_error.clone();
-        // Simulating paper, the photo sits on the paper's white, as a print would on its sheet.
-        let surround = self.proof_surround();
+        let ordinary = self.prefs.value(&crate::settings::DEVELOP_SURROUND);
+        let proof = self.proof_surround();
+        let base = Some(ordinary.color().into());
+        let changed = self.loupe.paper.replace(proof) != proof;
+        if (self.loupe.develop_surround.replace(base) != base) || changed {
+            self.viewport.update(cx, |_, cx| cx.notify());
+        }
+        let surround = proof.unwrap_or_else(|| ordinary.color().into());
+        let surround_text = ui::surround_ink(surround.into());
+        let name = if self.proof.on { self.prefs.value(&crate::settings::PROOF_SURROUND).id() } else { ordinary.id() };
+        let view = if self.proof.on { "proof" } else { "develop" };
         div()
             .flex_1()
             .min_h(px(0.0))
             .relative()
             .p(px(t.spacing.small))
-            .when_some(surround, |e, colour| e.bg(colour))
+            .bg(surround)
+            .debug_selector(move || format!("{view}-surround-{name}"))
             .child(self.viewport.clone())
             .children(crop_overlay)
             .children(target_overlay)
             .children(guided_overlay)
+            .children(retouch_overlay)
             // The picker's cursor. Nothing here takes the pointer: the viewport under
             // it still hears every move and press, and the wheel still zooms.
             .when(picking, |e| e.child(div().absolute().inset_0().cursor(gpui_pre::CursorStyle::Crosshair)))
             // The RGB values under the pointer show beneath the histogram.
             .on_mouse_move(cx.listener(|this, e: &gpui_pre::MouseMoveEvent, _, cx| {
-                this.loupe_hover(Some(e.position), cx)
+                if this.comparison_grab.is_none() {
+                    this.loupe_hover(Some(e.position), cx);
+                }
             }))
             .id("loupe-area")
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -367,12 +425,17 @@ impl Laika {
                 gpui_pre::MouseButton::Left,
                 cx.listener(|this, e: &gpui_pre::MouseDownEvent, _, _| {
                     // With the white balance picker a click picks; it doesn't zoom.
-                    this.loupe_press = (!this.picker.on && !this.masking.on).then_some(e.position);
+                    this.loupe_press = (!this.picker.on && !this.masking.on && this.retouch.mode().is_none() && this.annotate_panel.is_none()).then_some(e.position);
                 }),
             )
             .on_mouse_up(
                 gpui_pre::MouseButton::Left,
                 cx.listener(|this, e: &gpui_pre::MouseUpEvent, window, cx| {
+                    if this.comparison_grab.is_some() {
+                        this.finish_comparison_drag(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     window.focus(&this.focus, cx);
                     let Some(start) = this.loupe_press.take() else { return };
                     let moved = f32::from(e.position.x - start.x).abs() + f32::from(e.position.y - start.y).abs();
@@ -381,7 +444,7 @@ impl Laika {
                     }
                 }),
             )
-            .when(self.before, |e| {
+            .when(self.loupe.show_before.get(), |e| {
                 e.child(
                     div()
                         .absolute()
@@ -393,6 +456,7 @@ impl Laika {
                         .items_center()
                         .rounded(px(t.radii.small))
                         .bg(rgba(0x0a0a0a, 0.75))
+                        .text_color(ui::PHOTO_TEXT)
                         .text_size(px(t.typography.caption))
                         .font_weight(FontWeight::MEDIUM)
                         .child("Before"),
@@ -407,7 +471,7 @@ impl Laika {
                         .items_center()
                         .justify_center()
                         .p(px(t.spacing.xxlarge))
-                        .text_color(p.text_muted)
+                        .text_color(surround_text)
                         .child(message),
                 )
             })
@@ -419,18 +483,19 @@ impl Laika {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(p.text_muted)
+                        .text_color(surround_text)
                         .child("Developing…"),
                 )
             })
             .children(proof_note)
             .children(active_caption)
+            .children(comparison)
     }
 
     // ---------------------------------------------------------------- right panel
 
-    fn render_develop_right(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let several = self.selected_photos().len() > 1;
+    fn render_develop_right(&mut self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let several = self.selected_count() > 1;
         let auto_sync = self.auto_sync;
         let p = palette(cx);
         let t = theme(cx);
@@ -441,27 +506,52 @@ impl Laika {
             .collect();
         let exif_row = if exif_row.is_empty() { vec![exif.dimensions] } else { exif_row };
         let tools = [
-            (Icon::Crop, "Crop", "R"),
-            (Icon::Spot, "Spot removal", "Q"),
-            (Icon::Mask, "Masking", "Shift+W"),
-            (Icon::Eye, "Red eye", ""),
+            (Icon::Crop, "Crop", Command::ToggleCropTool),
+            (Icon::Spot, "Spot removal", Command::ToggleSpotRemoval),
+            (Icon::Eraser, "Remove", Command::ToggleRemove),
+            (Icon::Mask, "Masking", Command::ToggleMasking),
+            (Icon::Eye, "Red eye", Command::ToggleEyeCorrection),
+            (Icon::Annotate, "Annotate", Command::ToggleAnnotate),
         ];
 
-        let basic_open = self.basic_open;
-        let basic = self.render_basic(cx);
-        let tone_curve = self.render_tone_curve(cx);
-        let color_mixer = self.render_color_mixer(cx);
-        let color_grading = self.render_color_grading(cx);
-        let detail = self.render_detail(cx);
-        let lens = self.render_lens(cx);
-        let transform = self.render_transform(cx);
-        let effects = self.render_effects(cx);
-        let calibration = self.render_calibration(cx);
+        let mut sections = self.workspace.visible(Side::DevelopRight).into_iter().peekable();
+        let top_quick = (sections.peek() == Some(&Section::Quick)).then(|| {
+            sections.next();
+            self.render_quick(cx)
+        });
+        // Keep the controls for an active tool above Quick, including Crop opened from Quick.
+        let tool_active = self.crop_tool.is_some() || self.masking.on || self.retouch.mode().is_some()
+            || self.look.browsing || self.proof.on || self.annotate_panel.is_some();
+        let (leading_quick, tool_quick) = if tool_active { (None, top_quick) } else { (top_quick, None) };
+        let top_histogram = (sections.peek() == Some(&Section::Histogram)).then(|| {
+            sections.next();
+            self.render_develop_histogram(&exif_row, cx)
+        });
+        let mut adjustments: Vec<_> = sections.map(|section| match section {
+            Section::Quick => self.render_quick(cx).into_any_element(),
+            Section::Histogram => self.render_develop_histogram(&exif_row, cx).into_any_element(),
+            Section::Basic => self.render_basic_section(cx).into_any_element(),
+            Section::ToneCurve => self.render_tone_curve(cx).into_any_element(),
+            Section::ColorMixer => self.render_color_mixer(cx).into_any_element(),
+            Section::ColorGrading => self.render_color_grading(cx).into_any_element(),
+            Section::Detail => self.render_detail(cx).into_any_element(),
+            Section::Lens => self.render_lens(cx).into_any_element(),
+            Section::Transform => self.render_transform(cx).into_any_element(),
+            Section::Effects => self.render_effects(cx).into_any_element(),
+            Section::Calibration => self.render_calibration(cx).into_any_element(),
+            _ => unreachable!(),
+        }).collect();
+        if top_histogram.is_none() && leading_quick.is_none() && tool_quick.is_none() && adjustments.is_empty() {
+            adjustments.push(self.workspace_sections_button(Side::DevelopRight, cx));
+        }
         let profile_browser = self.render_profile_browser(cx);
         let proof_panel = self.render_proof_panel(cx);
         let mask_panel = self.render_mask_panel(cx);
         div()
-            .w(px(RIGHT_WIDTH))
+            .id("develop-right")
+            .debug_selector(|| "workspace-right".into())
+            .w(px(width))
+            .min_h(px(0.0))
             .flex_none()
             .flex()
             .flex_col()
@@ -471,32 +561,12 @@ impl Laika {
             .child(
                 div()
                     .id("develop-panels")
+                    .debug_selector(|| "develop-panels".into())
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(t.spacing.small))
-                            .p(px(t.spacing.medium))
-                            .border_b_1()
-                            .border_color(p.border)
-                            .child(section_title("Histogram", cx).child(Tooltip::new(
-                                "Drag a region to adjust it. J shows clipping in the photo.",
-                                div().id("histogram-hint").text_size(px(t.typography.caption)).text_color(p.text_muted).child(
-                                    if self.clip_overlay.any() { "Clipping shown" } else { "" },
-                                ),
-                            ).id(ui::id("histogram-hint-tip"))))
-                            .child(self.histogram_view.clone())
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .children(exif_row.into_iter().map(|s| numeric(s, cx))),
-                            )
-                            .child(self.render_source_status(cx)),
-                    )
+                    .children(leading_quick)
+                    .children(top_histogram)
                     .children(proof_panel)
                     .child(
                         div()
@@ -506,57 +576,43 @@ impl Laika {
                             .py(px(t.spacing.small))
                             .border_b_1()
                             .border_color(p.border)
-                            .children(tools.into_iter().map(|(glyph, name, key)| {
-                                let masking = glyph == Icon::Mask;
-                                let available = glyph == Icon::Crop || masking;
-                                let active = if masking { self.masking.on } else { available && self.crop_tool.is_some() };
-                                let tip = match (available, key.is_empty()) {
-                                    (true, _) => format!("{name}  {key}"),
-                                    (false, true) => format!("{name} isn't available yet"),
-                                    (false, false) => format!("{name}  {key} · not available yet"),
+                            .children(tools.into_iter().filter(|(_, _, command)| command.available()).map(|(glyph, name, command)| {
+                                let (active, description) = match command {
+                                    Command::ToggleCropTool => (self.crop_tool.is_some(), "Crop the photo or straighten its horizon."),
+                                    Command::ToggleMasking => (self.masking.on, "Adjust just the part of the photo covered by a mask."),
+                                    Command::ToggleSpotRemoval => (self.retouch.mode().is_some_and(|kind| kind.uses_source()), "Heal or clone dust and blemishes from a nearby area."),
+                                    Command::ToggleRemove => (self.retouch.mode() == Some(RetouchKind::Remove), "Paint over an object to fill the area from nearby pixels."),
+                                    Command::ToggleEyeCorrection => (self.retouch.mode().is_some_and(|kind| kind.is_eye()), "Correct flash reflections in a person’s or pet’s eyes."),
+                                    Command::ToggleAnnotate => (self.annotate_panel.is_some(), "Add text, shapes and images to the photo."),
+                                    _ => unreachable!("the Develop tool strip only contains tool commands"),
                                 };
+                                let tip = help::text(name, description, command.label(cx));
                                 Tooltip::new(
                                     tip,
                                     IconButton::new(name, icon(glyph, layout::ICON, p.text))
                                         .id(ui::id(&format!("tool-{name}")))
                                         .variant(if active { IconVariant::Secondary } else { IconVariant::Ghost })
                                         .size(IconSize::Small)
-                                        .disabled(!available)
-                                        .on_click(cx.listener(move |this, _, _, cx| if masking { this.toggle_masking(cx) } else { this.toggle_crop_tool(cx) })),
+                                        .on_click(cx.listener(move |this, _, _, cx| match command {
+                                            Command::ToggleCropTool => this.toggle_crop_tool(cx),
+                                            Command::ToggleMasking => this.toggle_masking(cx),
+                                            Command::ToggleSpotRemoval => this.toggle_retouch(RetouchKind::Heal, cx),
+                                            Command::ToggleRemove => this.toggle_retouch(RetouchKind::Remove, cx),
+                                            Command::ToggleEyeCorrection => this.toggle_retouch(RetouchKind::RedEye, cx),
+                                            Command::ToggleAnnotate => this.toggle_annotate(cx),
+                                            _ => unreachable!("the Develop tool strip only contains tool commands"),
+                                        })),
                                 )
                                 .id(ui::id(&format!("tool-{name}-tip")))
                             })),
                     )
                     .children(self.render_crop_panel(cx))
+                    .children(self.render_retouch_panel(cx))
                     .children(mask_panel)
+                    .children(self.annotate_panel.clone())
                     .children(profile_browser)
-                    .child(
-                        div()
-                            .border_b_1()
-                            .border_color(p.border)
-                            .child(panel_trigger("basic", "Basic", basic_open, cx).on_toggle(toggler(
-                                cx,
-                                |this, cx| {
-                                    this.basic_open = !this.basic_open;
-                                    cx.notify();
-                                },
-                            )))
-                            .when(basic_open, |e| {
-                                e.child(
-                                    DisclosurePanel::new("basic-panel", "Basic")
-                                        .px(px(t.spacing.medium))
-                                        .child(basic),
-                                )
-                            }),
-                    )
-                    .child(tone_curve)
-                    .child(color_mixer)
-                    .child(color_grading)
-                    .child(detail)
-                    .child(lens)
-                    .child(transform)
-                    .child(effects)
-                    .child(calibration),
+                    .children(tool_quick)
+                    .children(adjustments),
             )
             .child(
                 div()
@@ -573,8 +629,9 @@ impl Laika {
                                 .id(ui::id("previous-settings"))
                                 .variant(ButtonVariant::Secondary)
                                 .size(ButtonSize::Small)
-                                .disabled(self.previous_selection.is_none())
-                                .on_click(cx.listener(|this, _, _, cx| this.apply_previous(cx))),
+                                .disabled(self.previous_photo_id().is_none())
+                                .on_click(cx.listener(|this, _, _, cx| this.apply_previous(cx)))
+                                .help("previous-settings-help", "Previous settings", "Apply the adjustments from the previous photo.", Command::PasteFromPrevious.label(cx)),
                         ))
                     })
                     .when(several, |e| {
@@ -585,12 +642,13 @@ impl Laika {
                                 .size(ButtonSize::Small)
                                 .on_click(cx.listener(|this, e: &gpui_pre::ClickEvent, _, cx| {
                                     // ⌘-click switches Auto Sync, as in Lightroom.
-                                    if e.modifiers().platform || this.auto_sync {
+                                    if e.modifiers().secondary() || this.auto_sync {
                                         this.toggle_auto_sync(cx);
                                     } else {
                                         this.open_sync_settings(cx);
                                     }
-                                })),
+                                }))
+                            .help("sync-settings-help", "Sync settings", "Copy the chosen adjustments to the selected photos.", help::sync_binding(cx)),
                         ))
                     })
                     .child(stretch(
@@ -599,9 +657,47 @@ impl Laika {
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Small)
                             .leading(icon(Icon::Reset, layout::ICON_SMALL, p.text))
-                            .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.reset(cx)))
+                            .help("reset-help", "Reset Develop settings", "Return this photo’s adjustments to their defaults.", Command::ResetSettings.label(cx)),
                     )),
             )
+    }
+
+    fn render_develop_histogram(&mut self, exif: &[String], cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let t = theme(cx);
+        let clipping = Command::ToggleClipping.label(cx);
+        let help = if self.scope_view() == crate::view_aids::Scope::Histogram {
+            format!("Drag a region to adjust it. {clipping} shows clipping in the photo.")
+        } else {
+            format!("{clipping} shows clipping in the photo.")
+        };
+        let title = div().flex().items_center().h(ui::scaled(layout::SECTION_TITLE, cx)).gap(px(t.spacing.small))
+            .child(self.render_scope_choice(cx)).child(Tooltip::new(
+            help,
+            div().id("histogram-hint").text_size(px(t.typography.caption)).text_color(p.text_muted)
+                .child(if self.clip_overlay.any() { "Clipping shown" } else { "" }),
+        ).id(ui::id("histogram-hint-tip")));
+        div().flex().flex_col().gap(px(t.spacing.small)).p(px(t.spacing.medium))
+            .border_b_1().border_color(p.border)
+            .child(workspace_header(Side::DevelopRight, Section::Histogram, title, cx))
+            .child(self.render_scope(cx))
+            .child(self.render_hdr_preview(cx))
+            .child(div().flex().justify_between().children(exif.iter().map(|s| numeric(s.clone(), cx))))
+            .child(self.render_source_status(cx))
+    }
+
+    fn render_basic_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let section = Section::Basic;
+        let open = self.basic_open;
+        let trigger = panel_trigger(section.id(), section.title(), open, cx)
+            .on_toggle(toggler(cx, move |app, cx| app.toggle_adjustment(section, cx)));
+        div().border_b_1().border_color(palette(cx).border)
+            .child(adjustment_header(section, trigger, cx))
+            .when(open, |panel| panel.child(
+                DisclosurePanel::new("basic-panel", "Basic").px(px(theme(cx).spacing.medium))
+                    .child(self.render_basic(cx)),
+            ))
     }
 
     fn render_basic(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -614,16 +710,17 @@ impl Laika {
             .flex_col()
             .gap(px(t.spacing.xsmall))
             .child(profile)
+            .child(self.render_negative(cx))
             .child(
                 labelled_row("Treatment", cx)
-                    .child(div().flex_1().min_w(px(0.0)).child(self.treatment.clone())),
+                    .child(div().flex_1().min_w(px(0.0)).child(self.treatment.clone().help("tip-treatment", "Treatment", crate::strings::text(cx, "Choose color or black-and-white rendering."), CHOOSE))),
             )
             .child(
                 labelled_row("White bal.", cx)
                     .h(px(t.controls.large))
-                    .child(div().flex_1().min_w(px(0.0)).child(self.white_balance.clone()))
+                    .child(div().flex_1().min_w(px(0.0)).child(self.white_balance.clone().help("tip-white-balance", "White balance", "Choose a white balance or use the value recorded by the camera.", CHOOSE)))
                     .child(div().debug_selector(|| "wb-picker".into()).child(Tooltip::new(
-                        "White balance picker  W",
+                        help::text("White balance picker", crate::strings::text(cx, "Sample a neutral area to correct the photo’s color cast."), Command::ToggleWhitePicker.label(cx)),
                         IconButton::new("White balance picker", icon(Icon::Pipette, layout::ICON, if picking { p.text } else { p.text_muted }))
                             .id(ui::id("wb-picker"))
                             .variant(if picking { IconVariant::Secondary } else { IconVariant::Ghost })
@@ -641,7 +738,7 @@ impl Laika {
                     .justify_between()
                     .child(group_label("Tone", cx))
                     .child(Tooltip::new(
-                        "Auto tone  ⌘U",
+                        help::text("Auto tone", "Set a starting exposure and contrast from the photo.", Command::AutoTone.label(cx)),
                         Button::new("Auto")
                             .id(ui::id("auto-tone"))
                             .variant(ButtonVariant::Outline)
@@ -653,7 +750,7 @@ impl Laika {
             .child(
                 div()
                     .mt(px(t.spacing.small))
-                    .h(px(layout::SECTION_TITLE))
+                    .h(ui::scaled(layout::SECTION_TITLE, cx))
                     .flex()
                     .items_center()
                     .child(group_label("Presence", cx)),
@@ -669,15 +766,38 @@ impl Laika {
 
     /// [`Self::slider_row`] under another label, where the parameter's own would repeat.
     pub(crate) fn slider_row_labelled(&mut self, param: Param, label: &'static str, cx: &mut Context<Self>) -> Div {
-        let p = palette(cx);
-        let t = theme(cx);
-        let value = self.photo().settings.get(param);
         let slider = self
             .sliders
             .iter()
             .find(|(p, _)| *p == param)
             .map(|(_, s)| s.clone())
             .expect("a slider per parameter");
+        self.render_param_slider(param, label, slider, cx)
+    }
+
+    pub(crate) fn develop_slider(&self, slider: Entity<PrecisionSlider>, cx: &mut Context<Self>) -> Entity<PrecisionSlider> {
+        use crate::{develop_defaults::FineDrag, settings::{SLIDER_DOUBLE_RESET, SLIDER_FINE, SLIDER_WHEEL}};
+        use mkit::precision_slider::{FineModifier, PointerSettings};
+        let pointer = PointerSettings {
+            wheel: self.prefs.value(&SLIDER_WHEEL),
+            fine: match self.prefs.value(&SLIDER_FINE) {
+                FineDrag::Shift => FineModifier::Shift,
+                FineDrag::Alt => FineModifier::Alt,
+                FineDrag::Control => FineModifier::Control,
+                FineDrag::Primary => FineModifier::Primary,
+                FineDrag::Disabled => FineModifier::Disabled,
+            },
+            double_click_reset: self.prefs.value(&SLIDER_DOUBLE_RESET),
+        };
+        slider.update(cx, |slider, cx| slider.set_pointer_settings(pointer, cx));
+        slider
+    }
+
+    pub(crate) fn render_param_slider(&self, param: Param, label: &'static str, slider: Entity<PrecisionSlider>, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let t = theme(cx);
+        let value = self.photo().settings.get(param);
+        let slider = self.develop_slider(slider, cx);
         div()
             .h(px(t.controls.small))
             .flex()
@@ -685,7 +805,7 @@ impl Laika {
             .gap(px(t.spacing.small))
             .child(
                 div()
-                    .w(px(layout::LABEL))
+                    .w(ui::scaled(layout::LABEL, cx))
                     .flex_none()
                     // "Smoothness" is a hair wider than the column: let it run into the gap.
                     .whitespace_nowrap()
@@ -694,17 +814,19 @@ impl Laika {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                            if e.click_count == 2 {
+                            if e.click_count == 2 && this.prefs.value(&crate::settings::SLIDER_DOUBLE_RESET) {
                                 this.edit(cx, |photo| photo.set_param(param, param.default_value()));
                             }
                         }),
                     ),
             )
             .child(
-                div().flex_1().min_w(px(0.0)).child(slider))
+                div().flex_1().min_w(px(0.0))
+                    .debug_selector(move || format!("develop-slider-{}", param.key()))
+                    .child(help::slider_tip(param, param.label(), slider)))
             .child(
                 div()
-                    .w(px(layout::VALUE_WIDTH))
+                    .w(ui::scaled(layout::VALUE_WIDTH, cx))
                     .h(px(20.0))
                     .flex_none()
                     .flex()
@@ -720,131 +842,6 @@ impl Laika {
             )
     }
 
-    // ---------------------------------------------------------------- filmstrip
-
-    fn render_filmstrip(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let p = palette(cx);
-        let t = theme(cx);
-        let visible = self.visible_photos();
-        let selected = self.selected;
-        let photo_name = self.photo().name.clone();
-        let source_name = self.catalog.source_name(&self.source);
-        // A window of frames around the selection keeps the strip cheap in a large catalog.
-        const SPAN: usize = 40;
-        let at = visible.iter().position(|&id| id == selected).unwrap_or(0);
-        let start = at.saturating_sub(SPAN / 2).min(visible.len().saturating_sub(SPAN));
-        let window: Vec<usize> = visible.iter().skip(start).take(SPAN).copied().collect();
-        let cells: Vec<_> = window
-            .iter()
-            .map(|&id| {
-                let image = self.thumb(id, cx);
-                let photo = self.catalog.photo(id);
-                let edited = photo.is_edited();
-                let copy_badge = crate::copies::copy_badge(photo, true);
-                let (rejected, label) = (photo.rejected(), self.catalog.label_index(&photo.label));
-                let is_active = id == selected;
-                let is_selected = self.is_selected(id);
-                div()
-                    .id(("filmstrip", id))
-                    .debug_selector(|| format!("filmstrip-{id}"))
-                    .w(px(layout::FILMSTRIP_CELL.0))
-                    .h(px(layout::FILMSTRIP_CELL.1))
-                    .flex_none()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(t.radii.small))
-                    .cursor_pointer()
-                    .when(is_selected, |e| {
-                        e.bg(p.muted).border_2().border_color(if is_active { p.text } else { p.text_muted })
-                    })
-                    .hover(move |s| s.bg(p.muted))
-                    .child(
-                        div()
-                            .w(px(layout::FILMSTRIP_THUMB.0))
-                            .h(px(layout::FILMSTRIP_THUMB.1))
-                            .overflow_hidden()
-                            .bg(p.elevated)
-                            .when_some(image, |e, image| {
-                                e.child(
-                                    img(image)
-                                        .size_full()
-                                        .object_fit(ObjectFit::Cover)
-                                        .when(rejected, |i| i.opacity(ui::REJECTED_OPACITY)),
-                                )
-                            }),
-                    )
-                    .when_some(label, |e, index| {
-                        e.child(div().absolute().left(px(8.0)).bottom(px(7.0)).child(ui::label_dot(index, 6.0)))
-                    })
-                    .when_some(copy_badge, |e, badge| e.child(div().absolute().left(px(6.0)).top(px(5.0)).child(badge)))
-                    .when(edited, |e| {
-                        e.child(
-                            div()
-                                .absolute()
-                                .right(px(8.0))
-                                .bottom(px(7.0))
-                                .size(px(5.0))
-                                .rounded(px(t.radii.pill))
-                                .bg(p.text)
-                                .border_1()
-                                .border_color(p.background),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                        window.focus(&this.focus, cx);
-                        this.click_photo(id, e.modifiers(), cx)
-                    }))
-                    // Onto the reference pane, to pin it there.
-                    .on_drag(self.dragged_from(id), |dragged, _, _, cx| cx.new(|_| dragged.label()))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
-                            this.photo_context_menu(id, e.position, window, cx)
-                        }),
-                    )
-            })
-            .collect();
-        let sep = || div().child("/");
-        div()
-            .h(px(layout::FILMSTRIP))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(p.surface)
-            .border_t_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .h(px(layout::FILMSTRIP_BAR))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(t.spacing.small))
-                    .px(px(t.spacing.large))
-                    .text_size(px(t.typography.caption))
-                    .text_color(p.text_muted)
-                    .child(div().text_color(p.text).child(source_name))
-                    .child(sep())
-                    .child(format!("{} photos", visible.len()))
-                    .child(sep())
-                    .child(format!("{} selected", self.selected_photos().len()))
-                    .child(sep())
-                    .child(div().font_family(MONO).child(photo_name)),
-            )
-            .child(
-                div()
-                    .id("filmstrip")
-                    .flex_1()
-                    .flex()
-                    .gap(px(t.spacing.xsmall))
-                    .px(px(t.spacing.large))
-                    .pb(px(t.spacing.small))
-                    .overflow_x_scroll()
-                    .children(cells),
-            )
-    }
 }
 
 /// Adapt a view callback to the trigger's `Fn(&mut Window, &mut App)` toggle handler.
@@ -861,13 +858,20 @@ pub(crate) fn toggler(
 pub(crate) fn panel_trigger(id: &str, label: &str, open: bool, cx: &App) -> DisclosureTrigger {
     let t = theme(cx);
     let p = palette(cx);
-    DisclosureTrigger::new(id.to_string(), label.to_string())
+    DisclosureTrigger::new(id.to_string(), crate::strings::text(cx, label).to_string())
         .expanded(open)
-        .h(px(layout::PANEL_HEADER))
+        .h(ui::scaled(layout::PANEL_HEADER, cx))
         .px(px(t.spacing.medium))
         .rounded(px(0.0))
         .bg(p.surface)
         .border_color(gpui_pre::transparent_black())
+}
+
+pub(crate) fn adjustment_header(
+    section: Section, trigger: DisclosureTrigger, cx: &mut Context<Laika>,
+) -> gpui_pre::Stateful<Div> {
+    workspace_header(Side::DevelopRight, section,
+        tip(&format!("open-{}-help", section.id()), crate::strings::text(cx, section.title()), "Expand or collapse this panel.", ACTIVATE, trigger), cx)
 }
 
 /// A row with the design's 84px label column.
@@ -879,7 +883,7 @@ pub(crate) fn labelled_row(label: &'static str, cx: &App) -> Div {
         .flex()
         .items_center()
         .gap(px(t.spacing.small))
-        .child(div().w(px(layout::LABEL)).flex_none().text_color(p.text_muted).child(label))
+        .child(div().w(ui::scaled(layout::LABEL, cx)).flex_none().text_color(p.text_muted).child(label))
 }
 
 /// Let an mkit button fill its share of a row.

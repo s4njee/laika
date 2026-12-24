@@ -19,6 +19,7 @@ mkit = { path = "vendor/mkit/crates/mkit", version = "0.1.0", default-features =
     "viewport",
     "search-field",
     "text-field",
+    "text-area",
     "tag-input",
     "empty-state",
     "dialog",
@@ -32,12 +33,15 @@ mkit = { path = "vendor/mkit/crates/mkit", version = "0.1.0", default-features =
     "form-layout",
     "scrubbable-number-field",
     "context-menu",
+    "menu-bar",
+    "command-palette",
     "badge",
     "histogram",
     "curve-editor",
     "colour-tools",
     "combobox",
     "toggle-button",
+    "toggle-group",
     "virtual-list",
     "split-pane",
     "layer-panel",
@@ -45,15 +49,19 @@ mkit = { path = "vendor/mkit/crates/mkit", version = "0.1.0", default-features =
 gpui_pre = { package = "gpui-pre", version = "=0.3.5" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.5" }
 gpui-kit = "=0.6.4"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
 serde_json = "1"
 sha2 = "0.10"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = "=0.10.4"
 # The GPU develop pipeline (imaging/gpu.rs): compute passes through wgpu. Which GPU API it
 # reaches them by is the target's, below.
 wgpu = { version = "29", default-features = false, features = ["std", "wgsl"] }
 bytemuck = "1"
+base64 = "0.22"
+cosmic-text = { version = "=0.19.0", default-features = false, features = ["std", "swash"] }
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std"] }
 moxcms = "0.8"
 # EXIF from a file's bytes, where ImageIO isn't there to ask (imaging/exif.rs).
 kamadak-exif = "0.6"
@@ -75,6 +83,62 @@ gpui_pre = { package = "gpui-pre", version = "=0.3.5", features = ["test-support
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rusqlite = { version = "0.40", features = ["bundled", "backup", "serialize"] }
 pollster = "0.4"
+tempfile = "3"
+zip = { version = "9.9", default-features = false }
+gamut-core = "3.0"
+gamut-jxl = { version = "=0.5.0", default-features = false, features = ["encode"] }
+jxl-oxide = { version = "=0.12.6", default-features = false, features = ["image"] }
+pdf-writer = "=0.16.0"
+jpeg-encoder = "=0.7.1"
+flate2 = "1"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+laika-plugin = { path = "crates/laika-plugin" }
+url = "2.5"
+serde = { version = "1", features = ["derive"] }
+semver = "1"
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+curl = "=0.4.51"
+ssh2 = { version = "=0.9.7", features = ["vendored-openssl"] }
+libssh2-sys = "=0.3.4"
+uuid = { version = "1", features = ["serde", "v4"] }
+image = { version = "0.25", default-features = false, features = ["avif"] }
+webpx = { version = "=0.4.1", default-features = false, features = ["encode", "icc", "std"] }
+crc32fast = "1"
+roxmltree = "0.21"
+tract = { version = "=0.23.12", default-features = false, features = ["onnx"] }
+tract-onnx = { version = "=0.23.12", default-features = false }
+tiff = { version = "=0.11.3", default-features = false }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = "=0.22.11"
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "print"] }
+cosmic-text = { version = "=0.19.0", default-features = false, features = ["fontconfig"] }
+image = { version = "0.25", default-features = false, features = ["avif-native"] }
+libloading = "0.8"
+x11rb = { version = "0.13", features = ["randr", "xinerama"] }
+zbus = "5"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61.3", features = [
+    "Win32_Devices_PortableDevices",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Memory",
+    "Win32_System_Variant",
+    "Win32_UI_Controls_Dialogs",
+] }
+
+# On Linux and Windows, where Core Image isn't there: camera RAW files through FlashRaw
+# (MIT OR Apache-2.0, pure Rust; imaging/flash_raw.rs). Pinned exactly: its demosaic and
+# highlight defaults may change between minor versions. Its ICC support (moxcms) isn't needed.
+[target.'cfg(not(any(target_os = "macos", target_family = "wasm")))'.dependencies]
+flashraw = { version = "=0.7.0", default-features = false, features = ["rayon", "simd", "mmap"] }
 
 # In a browser: WebGPU, and the clock is the page's. This build has no threads, so wgpu's
 # handles may be kept in the statics imaging/gpu.rs keeps them in ("fragile": that stops
@@ -82,8 +146,8 @@ pollster = "0.4"
 [target.'cfg(target_family = "wasm")'.dependencies]
 wgpu = { version = "29", default-features = false, features = ["webgpu", "fragile-send-sync-non-atomic-wasm"] }
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
-# Camera RAW files from their bytes (imaging/camera_raw.rs), where Core Image isn't there.
-rawler = { version = "0.8", default-features = false }
+# FlashRaw in the browser, without file mapping or native threads.
+flashraw = { version = "=0.7.0", default-features = false }
 # SQLite in the page, for one thing: reading a Photos library's database (apple_photos.rs).
 # The catalog itself is not kept in it there (db/memory.rs).
 rusqlite = { version = "0.40", features = ["serialize"] }
@@ -115,10 +179,15 @@ web-sys = { version = "0.3", features = [
 wgpu = { version = "29", default-features = false, features = ["metal"] }
 core-foundation = "0.10"
 core-graphics = "0.24"
-core-text = "21"
 foreign-types = "0.5"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL", "NSFileManager", "NSError", "NSDictionary", "NSValue"] }
+block2 = "0.6"
+objc2-image-capture-core = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "libc", "ICDevice", "ICDeviceBrowser", "ICCameraDevice", "ICCameraFile",
+    "ICCameraFolder", "ICCameraItem", "ImageCaptureConstants", "objc2-core-graphics",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "NSApplication", "NSControl", "NSPanel", "NSPopUpButton", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSSavePanel", "NSTextField", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString", "NSURL", "NSFileManager", "NSError", "NSDictionary", "NSValue", "NSLocale", "NSCalendar", "NSDateFormatter", "NSFormatter"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFString"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGColorSpace"] }
 objc2-core-image = { version = "0.3", default-features = false, features = [
@@ -143,6 +212,20 @@ opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3
 
+# FlashRaw decodes RAW files on Linux and Windows: unoptimized, one takes seconds, not a
+# fraction of one.
+[profile.dev.package.flashraw]
+opt-level = 3
+
+[profile.dev.package.flashraw-core]
+opt-level = 3
+
+[profile.dev.package.flashraw-codecs]
+opt-level = 3
+
+[profile.dev.package.flashraw-formats]
+opt-level = 3
+
 # Export resizes full-size photos with the image crate's Lanczos filter.
 [profile.dev.package.image]
 opt-level = 3
@@ -165,5 +248,11 @@ opt-level = 3
 [profile.web.package.zune-jpeg]
 opt-level = 3
 
-[profile.web.package.rawler]
+[profile.web.package.flashraw]
+opt-level = 3
+
+[profile.web.package.flashraw-codecs]
+opt-level = 3
+
+[profile.web.package.flashraw-formats]
 opt-level = 3

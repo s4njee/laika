@@ -137,6 +137,7 @@ impl Compare {
 /// What a metadata column lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnKind {
+    Person,
     Date,
     Camera,
     Lens,
@@ -150,7 +151,7 @@ pub enum ColumnKind {
 }
 
 impl ColumnKind {
-    pub const ALL: [ColumnKind; 10] = [
+    pub const ALL: [ColumnKind; 11] = [
         ColumnKind::Date,
         ColumnKind::Camera,
         ColumnKind::Lens,
@@ -158,6 +159,7 @@ impl ColumnKind {
         ColumnKind::Iso,
         ColumnKind::FocalLength,
         ColumnKind::Keyword,
+        ColumnKind::Person,
         ColumnKind::Location,
         ColumnKind::FileType,
         ColumnKind::Label,
@@ -172,6 +174,7 @@ impl ColumnKind {
             ColumnKind::Iso => "iso",
             ColumnKind::FocalLength => "focal-length",
             ColumnKind::Keyword => "keyword",
+            ColumnKind::Person => "person",
             ColumnKind::Location => "location",
             ColumnKind::FileType => "file-type",
             ColumnKind::Label => "label",
@@ -187,6 +190,7 @@ impl ColumnKind {
             ColumnKind::Iso => "ISO",
             ColumnKind::FocalLength => "Focal length",
             ColumnKind::Keyword => "Keyword",
+            ColumnKind::Person => "Person",
             ColumnKind::Location => "Location",
             ColumnKind::FileType => "File type",
             ColumnKind::Label => "Label",
@@ -203,6 +207,7 @@ impl ColumnKind {
             ColumnKind::Iso => ("ISO speed", "ISO speeds"),
             ColumnKind::FocalLength => ("focal length", "focal lengths"),
             ColumnKind::Keyword => ("keyword", "keywords"),
+            ColumnKind::Person => ("person", "people"),
             ColumnKind::Location => ("location", "locations"),
             ColumnKind::FileType => ("file type", "file types"),
             ColumnKind::Label => ("label", "labels"),
@@ -224,6 +229,7 @@ impl ColumnKind {
             ColumnKind::Iso => "Unknown ISO",
             ColumnKind::FocalLength => "Unknown focal length",
             ColumnKind::Keyword => "No keywords",
+            ColumnKind::Person => "No confirmed people",
             ColumnKind::Location => "No location",
             ColumnKind::FileType => "Unknown type",
             ColumnKind::Label => "No label",
@@ -234,8 +240,9 @@ impl ColumnKind {
     pub fn values(self, photo: &Photo) -> Vec<String> {
         let or_unknown = |text: &str| if text.trim().is_empty() { self.unknown().to_string() } else { text.trim().to_string() };
         match self {
-            // The day, as the photo's capture time is written ("Sep 28, 2026 · 19:07").
-            ColumnKind::Date => vec![or_unknown(photo.captured.split(" · ").next().unwrap_or_default())],
+            ColumnKind::Date => vec![photo.capture_time.map_or_else(|| self.unknown().to_string(), |time| {
+                time.date().format("%b %-d, %Y").to_string()
+            })],
             ColumnKind::Camera => vec![or_unknown(&photo.exif.camera)],
             ColumnKind::Lens => vec![or_unknown(&photo.exif.lens)],
             ColumnKind::Aperture => vec![or_unknown(&photo.exif.aperture)],
@@ -248,13 +255,16 @@ impl ColumnKind {
                     photo.keywords.clone()
                 }
             }
-            // To a tenth of a degree (about 10 km): places, not exact spots.
-            ColumnKind::Location => vec![match photo.exif.location {
-                Some((lat, lon)) => {
-                    format!("{:.1}° {}, {:.1}° {}", lat.abs(), if lat < 0.0 { "S" } else { "N" }, lon.abs(), if lon < 0.0 { "W" } else { "E" })
+            ColumnKind::Person => {
+                if photo.people.is_empty() { vec![self.unknown().into()] } else { photo.people.clone() }
+            }
+            ColumnKind::Location => {
+                let names = crate::places::names_of(photo);
+                if !names.is_empty() {
+                    return (1..=names.len()).map(|depth| names[..depth].join(" › ")).collect();
                 }
-                None => self.unknown().to_string(),
-            }],
+                vec![photo.gps().map_or_else(|| self.unknown().into(), |gps| format!("{:.1}°, {:.1}°", gps.lat, gps.lon))]
+            }
             ColumnKind::FileType => vec![match photo.name.rsplit_once('.') {
                 Some((_, extension)) if !extension.is_empty() && extension.len() <= 5 => extension.to_uppercase(),
                 _ => self.unknown().to_string(),
@@ -325,6 +335,7 @@ pub struct LibraryFilter {
     /// Virtual copies or masters; `None` is either.
     pub copies: Option<bool>,
     pub columns: Vec<Column>,
+    pub date_range: Option<crate::dates::DateRange>,
 }
 
 impl Default for LibraryFilter {
@@ -343,6 +354,7 @@ impl Default for LibraryFilter {
             edited: None,
             copies: None,
             columns: Self::default_columns(),
+            date_range: None,
         }
     }
 }
@@ -377,24 +389,35 @@ impl LibraryFilter {
 
     /// Nothing is held back: every photo of the source shows.
     pub fn is_off(&self) -> bool {
-        !(self.text_active() || self.attribute_active() || self.metadata_active())
+        !(self.text_active() || self.attribute_active() || self.metadata_active() || self.date_range.is_some())
     }
 
     /// The same criteria with every mode switched off (the bar's None).
     pub fn switched_off(&self) -> LibraryFilter {
-        LibraryFilter { text_on: false, attribute_on: false, metadata_on: false, ..self.clone() }
+        LibraryFilter { text_on: false, attribute_on: false, metadata_on: false, date_range: None, ..self.clone() }
     }
 
-    fn text_matches(&self, photo: &Photo) -> bool {
-        if !self.text_active() {
+    fn search_terms(&self) -> Vec<String> {
+        if self.text_on {
+            self.text.split_whitespace().map(str::to_lowercase).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn text_matches(&self, photo: &Photo, asked: &[String]) -> bool {
+        if asked.is_empty() {
             return true;
         }
         let mut hay: Vec<&str> = Vec::new();
+        let locations;
         match self.field {
             TextField::Any => {
                 hay.extend([photo.name.as_str(), photo.title.as_str(), photo.caption.as_str(), photo.label.as_str()]);
                 hay.extend([photo.exif.camera.as_str(), photo.exif.lens.as_str()]);
                 hay.extend(photo.keywords.iter().map(String::as_str));
+                locations = crate::places::names_of(photo);
+                hay.extend(locations.iter().map(String::as_str));
             }
             TextField::Filename => hay.push(&photo.name),
             TextField::Title => hay.push(&photo.title),
@@ -402,15 +425,16 @@ impl LibraryFilter {
             TextField::Keywords => hay.extend(photo.keywords.iter().map(String::as_str)),
         }
         let text = hay.join("\n").to_lowercase();
-        let asked: Vec<String> = self.text.split_whitespace().map(str::to_lowercase).collect();
-        let found = words(&text);
         match self.rule {
             TextRule::ContainsAll => asked.iter().all(|w| text.contains(w.as_str())),
             TextRule::Contains => asked.iter().any(|w| text.contains(w.as_str())),
-            TextRule::ContainsWords => asked.iter().all(|w| found.iter().any(|f| f == w)),
             TextRule::DoesntContain => !asked.iter().any(|w| text.contains(w.as_str())),
-            TextRule::StartsWith => asked.iter().any(|w| found.iter().any(|f| f.starts_with(w.as_str()))),
-            TextRule::EndsWith => asked.iter().any(|w| found.iter().any(|f| f.ends_with(w.as_str()))),
+            TextRule::ContainsWords => {
+                let found = words(&text);
+                asked.iter().all(|w| found.contains(w))
+            }
+            TextRule::StartsWith => words(&text).iter().any(|f| asked.iter().any(|w| f.starts_with(w.as_str()))),
+            TextRule::EndsWith => words(&text).iter().any(|f| asked.iter().any(|w| f.ends_with(w.as_str()))),
         }
     }
 
@@ -460,32 +484,40 @@ impl LibraryFilter {
     }
 
     /// Whether the modes and the first `columns` metadata columns let `photo` through.
-    fn matches_up_to(&self, photo: &Photo, label_names: &[String; 5], columns: usize) -> bool {
-        self.text_matches(photo)
+    fn matches_up_to(&self, photo: &Photo, label_names: &[String; 5], columns: usize, asked: &[String]) -> bool {
+        self.date_range.is_none_or(|range| range.matches(photo))
             && self.attribute_matches(photo, label_names)
+            && self.text_matches(photo, asked)
             && (!self.metadata_on || self.columns.iter().take(columns).all(|c| Self::column_matches(c, photo)))
     }
 
     /// Whether the filter lets `photo` through. `label_names` are the catalog's names for the
     /// five colour labels.
-    pub fn matches(&self, photo: &Photo, label_names: &[String; 5]) -> bool {
-        self.matches_up_to(photo, label_names, self.columns.len())
+    pub fn matcher<'a>(&'a self, label_names: &'a [String; 5]) -> impl Fn(&Photo) -> bool + 'a {
+        let asked = self.search_terms();
+        move |photo| self.matches_up_to(photo, label_names, self.columns.len(), &asked)
     }
 
     /// What each metadata column lists: its values among the photos the modes and the columns
     /// to its left let through, with how many photos have each. A value chosen in a column
     /// that no photo has any more is still listed, with a count of zero, so it can be let go.
     pub fn facets<'a>(&self, photos: impl Iterator<Item = &'a Photo> + Clone, label_names: &[String; 5]) -> Vec<Vec<Facet>> {
+        let asked = self.search_terms();
         self.columns
             .iter()
             .enumerate()
             .map(|(i, column)| {
                 let mut found: BTreeMap<String, (usize, i64)> = BTreeMap::new();
-                for photo in photos.clone().filter(|p| self.matches_up_to(p, label_names, i)) {
+                for photo in photos.clone().filter(|p| self.matches_up_to(p, label_names, i, &asked)) {
+                    let order = if column.kind == ColumnKind::Date {
+                        photo.capture_time.map_or(i64::MAX, crate::capture_time::CaptureTime::local_seconds)
+                    } else {
+                        photo.captured_at
+                    };
                     for value in column.kind.values(photo) {
                         let entry = found.entry(value).or_insert((0, i64::MAX));
                         entry.0 += 1;
-                        entry.1 = entry.1.min(photo.captured_at);
+                        entry.1 = entry.1.min(order);
                     }
                 }
                 for value in &column.selected {
@@ -532,6 +564,7 @@ impl LibraryFilter {
             "labels": self.labels,
             "edited": self.edited,
             "copies": self.copies,
+            "date_range": self.date_range.map(crate::dates::DateRange::to_json),
             "columns": self.columns.iter().map(|c| json!({ "kind": c.kind.id(), "selected": c.selected })).collect::<Vec<_>>(),
         })
     }
@@ -558,6 +591,7 @@ impl LibraryFilter {
             stars: v.get("stars").and_then(Value::as_u64).unwrap_or(0).min(5) as u8,
             edited: v.get("edited").and_then(Value::as_bool),
             copies: v.get("copies").and_then(Value::as_bool),
+            date_range: crate::dates::DateRange::from_json(&v["date_range"]),
             ..Default::default()
         };
         bools("flags", &mut filter.flags);
@@ -702,7 +736,8 @@ mod tests {
     }
 
     fn passing(filter: &LibraryFilter, catalog: &Catalog, names: &[String; 5]) -> Vec<usize> {
-        catalog.photos().iter().filter(|p| filter.matches(p, names)).map(|p| p.id).collect()
+        let matches = filter.matcher(names);
+        catalog.photos().iter().filter(|p| matches(p)).map(|p| p.id).collect()
     }
 
     /// The backlog's example: four stars or more, picked, shot with the 24–70 at ƒ/8 or wider.

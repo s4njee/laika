@@ -1,10 +1,22 @@
-Laika desktop builds for macOS, Linux, and Windows.
+### Photo albums on macOS and Linux
 
-| Platform | Download |
-| --- | --- |
-| macOS, Apple Silicon and Intel | `*-macos-universal.dmg` |
-| Linux, x86-64 | `*-linux-x64.AppImage` |
-| Windows, x86-64 | `*-windows-x64.zip` |
+Turn a Library selection into a responsive photo album with layout and theme presets, captions, alt text, and a full-size viewer. Export a self-contained folder for offline browsing or static hosting. Activity names photos exported from smart previews and reports their size limits.
+
+In the Album toolbar, select **?** to open the guide to building, exporting, and publishing an album.
+
+<!-- BEGIN GENERATED DOWNLOADS -->
+### Which download?
+
+| Platform | Download | System requirements | Camera RAW | Other capabilities |
+| --- | --- | --- | --- | --- |
+| Mac with Apple Silicon or Intel | `*-macos-universal.dmg` | macOS 15 build baseline | Core Image. Check your camera in Apple’s lists for [macOS 15](https://support.apple.com/en-us/120534), [26](https://support.apple.com/en-us/122870) or [27](https://support.apple.com/en-us/127493). | JPEG, PNG, TIFF, HEIC, Apple Photos import, XMP read/write, Trash, Subject and People masks where Vision is available, display profiles, text watermarks, camera cards |
+| Linux x86-64 | `*-linux-x64.AppImage`<br>`*-linux-x64.tar.gz` | Ubuntu 24.04-class desktop with Vulkan. FUSE for AppImage | FlashRaw for formats such as NEF, CR2, CR3, ARW, RAF, ORF, RW2 and DNG. Check the [format and capture-mode list](https://github.com/ybouane/flashraw/blob/b589404090c992b051dc314d5cbe638a2c177187/docs/formats.md). | JPEG, PNG, TIFF, XMP read/write, Trash, text watermarks, camera cards |
+| Windows x86-64 | `*-windows-x64.zip` | Direct3D 11. Built on Windows Server 2025 | FlashRaw for formats such as NEF, CR2, CR3, ARW, RAF, ORF, RW2 and DNG. Check the [format and capture-mode list](https://github.com/ybouane/flashraw/blob/b589404090c992b051dc314d5cbe638a2c177187/docs/formats.md). | JPEG, PNG, TIFF, text watermarks |
+
+Minimum macOS and Windows versions are unverified.
+
+Sky and Object masks are available on all three platforms.
+<!-- END GENERATED DOWNLOADS -->
 
 ### macOS
 
@@ -20,12 +32,17 @@ For the unnotarized preview, approve only the copy from this release page.
 
 Put the AppImage where you want to keep it. In GNOME Files, right-click it, open **Properties → Permissions**, and turn on **Executable as Program**. Then double-click the file. The first run adds **Laika** to the apps menu for your account. If you move the file later, open it once at the new location to update the shortcut.
 
-The AppImage targets Ubuntu 24.04–class systems with working FUSE and a Vulkan-capable graphics stack. The `.tar.gz` remains available for packagers. It contains `Laika/laika` and its companion `lensfun` directory.
+The tarball contains `Laika/laika` and its companion `lensfun` directory.
 
 ### Windows
 
 Extract the ZIP and run `Laika.exe` from the extracted folder with the `lensfun` data alongside it. The Windows binary is unsigned.
 
-Core Image RAW decoding, Apple Photos integration and Apple-only metadata support are available on macOS.
+On Linux and Windows, a RAW may open with a darker, flatter look. Develop offers camera-matching profiles.
 
 `SHA256SUMS.txt` covers all downloadable packages.
+
+<!-- Regenerate the tables after changing src/host.rs
+rustc --edition=2024 scripts/release-downloads.rs -o target/release-downloads
+target/release-downloads --write
+-->

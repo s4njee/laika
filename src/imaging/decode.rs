@@ -1,7 +1,6 @@
 //! Decoding image files into develop sources. On macOS this goes through ImageIO, which reads
 //! HEIC, the camera RAW formats macOS supports, and applies orientation and colour profiles.
-//! Elsewhere it falls back to the `image` crate ([`decode_bytes`]: JPEG, PNG and TIFF, as
-//! 8-bit sRGB).
+//! On Linux, HEIC uses the system decoder and the `image` crate covers other raster formats.
 
 use std::path::Path;
 
@@ -23,14 +22,25 @@ fn scale_of(path: &Path, width: u32, height: u32) -> f32 {
 
 /// Decode `path` with its long edge at most `max_edge` pixels (`None` for full size).
 pub fn decode_file(path: &Path, max_edge: Option<u32>) -> Result<SourceImage, String> {
-    if !path.exists() {
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        return Err(format!("{name} isn't on this Mac. It may only be in iCloud."));
+    let metadata = std::fs::metadata(path).map_err(|error| read_error(path, &error))?;
+    if !metadata.is_file() {
+        return Err(format!("Couldn't read “{}”. Choose a photo file and try again.", photo_name(path)));
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if is_jpeg_xl(path) {
+        let data = std::fs::read(path).map_err(|error| read_error(path, &error))?;
+        return decode_jpeg_xl(&data, max_edge).map_err(|error| decode_error(path, &error));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if super::raw::is_raw(path) && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+        && let Some(source) = super::tiff_xmp::read_merged_dng(path, max_edge)
+    {
+        return source;
     }
     #[cfg(target_os = "macos")]
     {
         if super::raw::is_raw(path) && max_edge.is_none_or(|edge| edge > RAW_PREVIEW_EDGE) {
-            let raw = super::raw::decode(path, max_edge)?;
+            let raw = super::raw::decode(path, max_edge).map_err(|error| decode_error(path, &error))?;
             let scale = scale_of(path, raw.width, raw.height);
             let built_in = super::raw::corrects_lens(path);
             let shot = super::macos::shot_info(path).map(|shot| std::sync::Arc::new(super::lens::ShotInfo { built_in, ..shot }));
@@ -44,19 +54,123 @@ pub fn decode_file(path: &Path, max_edge: Option<u32>) -> Result<SourceImage, St
         // A file that holds more than 8-bit sRGB can (Display P3, Adobe RGB, 16 bits) comes
         // with its pixels as light too. Having them doesn't make it a RAW: no As-shot white.
         let decoded = if max_edge.is_none_or(|edge| edge > RAW_PREVIEW_EDGE) {
-            super::macos::decode_wide(path, max_edge)?
+            super::macos::decode_wide(path, max_edge)
         } else {
-            super::macos::decode(path, max_edge)?
-        };
+            super::macos::decode(path, max_edge)
+        }.map_err(|error| decode_error(path, &error))?;
         let scale = scale_of(path, decoded.width, decoded.height);
         let shot = super::macos::shot_info(path).map(std::sync::Arc::new);
         Ok(SourceImage { width: decoded.width, height: decoded.height, rgb: decoded.rgb, linear: decoded.linear, as_shot: None, scale, shot, reference: None })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let bytes = std::fs::read(path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-        decode_bytes(&bytes, max_edge).map_err(|e| format!("Couldn't read {}: {e}", path.display()))
+        // Camera RAW through FlashRaw (`flash_raw.rs`): as on a Mac, a small decode is the
+        // camera's embedded JPEG, and anything bigger the RAW itself, as light.
+        #[cfg(not(target_family = "wasm"))]
+        if super::raw::is_raw(path) {
+            return match max_edge {
+                Some(edge) if edge <= RAW_PREVIEW_EDGE => super::raw::preview(path, edge).map_err(|error| decode_error(path, &error)),
+                _ => {
+                    let raw = super::raw::decode(path, max_edge).map_err(|error| decode_error(path, &error))?;
+                    let scale = super::raw::dimensions(path).map_or(1.0, |(w, h)| (raw.width.max(raw.height) as f32 / w.max(h).max(1) as f32).min(1.0));
+                    let shot = super::raw::shot(path).map(std::sync::Arc::new);
+                    let reference = super::raw::camera_reference(path).map(std::sync::Arc::new);
+                    Ok(SourceImage::from_linear(raw.width, raw.height, raw.linear, raw.as_shot)
+                        .at_scale(scale)
+                        .with_shot(shot)
+                        .with_reference(reference))
+                }
+            };
+        }
+        let bytes = std::fs::read(path).map_err(|error| read_error(path, &error))?;
+        #[cfg(target_os = "linux")]
+        if is_heif(path) {
+            return decode_heif(&bytes, max_edge).map(|(source, _)| source).map_err(|error| match error {
+                super::heif::Error::Unavailable => format!("Couldn't decode “{}”. {}", photo_name(path), super::heif::NEEDS_CODEC),
+                super::heif::Error::Invalid(reason) => decode_error(path, &reason),
+            });
+        }
+        #[cfg(target_os = "windows")]
+        if is_heif(path) {
+            return decode_heif(&bytes, max_edge).map(|(source, _)| source)
+                .map_err(|error| decode_error(path, &error));
+        }
+        decode_bytes(&bytes, max_edge).map_err(|error| decode_error(path, &error))
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn is_heif(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn decode_heif(bytes: &[u8], max_edge: Option<u32>) -> Result<(SourceImage, (u32, u32)), super::heif::Error> {
+    let (image, profile) = super::heif::decode(bytes)?;
+    let size = (image.width(), image.height());
+    Ok((source_image(image, profile, bytes, max_edge), size))
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn decode_heif(bytes: &[u8], max_edge: Option<u32>) -> Result<(SourceImage, (u32, u32)), String> {
+    let (image, profile) = super::heif_windows::decode(bytes)?;
+    let size = (image.width(), image.height());
+    Ok((source_image(image, profile, bytes, max_edge), size))
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn heif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    return super::heif::size(bytes).ok();
+    #[cfg(target_os = "windows")]
+    super::heif_windows::size(bytes)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn is_jpeg_xl(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn jpeg_xl_signature(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xff\x0a") || bytes.starts_with(b"\0\0\0\x0cJXL \x0d\x0a\x87\x0a")
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn jpeg_xl_dimensions(reader: impl std::io::Read) -> Option<(u32, u32)> {
+    use image::ImageDecoder;
+    let decoder = jxl_oxide::integration::JxlDecoder::new(reader).ok()?;
+    Some(decoder.dimensions())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn decode_jpeg_xl(bytes: &[u8], max_edge: Option<u32>) -> Result<SourceImage, String> {
+    use image::ImageDecoder;
+    let mut decoder = jxl_oxide::integration::JxlDecoder::new(bytes).map_err(|e| e.to_string())?;
+    decoder.set_limits(image::Limits::default()).map_err(|e| e.to_string())?;
+    let profile = decoder.icc_profile().map_err(|e| e.to_string())?;
+    // The decoder applies codestream orientation while rendering.
+    let image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    Ok(source_image(image, profile, bytes, max_edge))
+}
+
+fn photo_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
+}
+
+fn read_error(path: &Path, error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    let name = photo_name(path);
+    match error.kind() {
+        ErrorKind::NotFound => format!("Couldn't find “{name}”. Reconnect its drive or use Locate missing photo in the Library."),
+        ErrorKind::PermissionDenied => format!("Couldn't read “{name}” because access was denied. Check the file permissions, then try again."),
+        _ => format!("Couldn't read “{name}” ({error}). Check that the file is accessible, then try again."),
+    }
+}
+
+fn decode_error(path: &Path, error: &str) -> String {
+    log::warn!("Couldn't decode {}: {error}", path.display());
+    format!("Couldn't decode “{}”. Try another copy of the photo, or convert it to JPEG or TIFF in another app.", photo_name(path))
 }
 
 /// Decode a file's bytes with the `image` crate, its long edge at most `max_edge` pixels
@@ -69,17 +183,29 @@ pub fn decode_file(path: &Path, max_edge: Option<u32>) -> Result<SourceImage, St
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn decode_bytes(bytes: &[u8], max_edge: Option<u32>) -> Result<SourceImage, String> {
     use image::ImageDecoder;
+    #[cfg(not(target_family = "wasm"))]
+    if jpeg_xl_signature(bytes) {
+        return decode_jpeg_xl(bytes, max_edge);
+    }
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
+    let tiff = reader.format() == Some(image::ImageFormat::Tiff);
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-    let space = decoder.icc_profile().ok().flatten().and_then(|icc| super::space::Reader::of(&icc));
+    let profile = decoder.icc_profile().ok().flatten().or_else(|| {
+        tiff.then(|| super::tiff_xmp::icc_profile(bytes)).flatten()
+    });
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     image.apply_orientation(orientation);
+    Ok(source_image(image, profile, bytes, max_edge))
+}
+
+fn source_image(image: image::DynamicImage, profile: Option<Vec<u8>>, bytes: &[u8], max_edge: Option<u32>) -> SourceImage {
+    let space = profile.and_then(|icc| super::space::Reader::of(&icc));
     let shot = super::exif::read(bytes).and_then(|shot| shot.info()).map(std::sync::Arc::new);
     let max_edge = max_edge.unwrap_or(u32::MAX);
     let deep = !matches!(image.color(), image::ColorType::L8 | image::ColorType::La8 | image::ColorType::Rgb8 | image::ColorType::Rgba8);
     if !deep && space.is_none() {
-        return Ok(SourceImage::from_dynamic(&image, max_edge).with_shot(shot));
+        return SourceImage::from_dynamic(&image, max_edge).with_shot(shot);
     }
     // Shrunk first, as code values and at the file's own depth, then each pixel to light.
     let (w, h) = (image.width(), image.height());
@@ -93,15 +219,19 @@ pub fn decode_bytes(bytes: &[u8], max_edge: Option<u32>) -> Result<SourceImage, 
         }
     };
     let scale = pixels.width() as f32 / w.max(1) as f32;
-    Ok(SourceImage::from_wide(pixels.width(), pixels.height(), linear).at_scale(scale).with_shot(shot))
+    SourceImage::from_wide(pixels.width(), pixels.height(), linear).at_scale(scale).with_shot(shot)
 }
 
 /// Decode a file's bytes, going by its name for the kind of file it is: a camera RAW, where
-/// those are read from bytes ([`super::camera_raw`]), or else a picture [`decode_bytes`]
+/// those are read from bytes, or else a picture [`decode_bytes`]
 /// reads. With the picture comes the size in pixels it has at full size.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn decode_named(name: &str, bytes: &[u8], max_edge: Option<u32>) -> Result<(SourceImage, (u32, u32)), String> {
-    #[cfg(any(target_family = "wasm", test))]
+    #[cfg(any(target_family = "wasm", all(test, target_os = "linux")))]
+    if super::raw::is_raw(Path::new(name)) {
+        return super::raw::decode_bytes(name, bytes, max_edge);
+    }
+    #[cfg(all(test, not(any(target_family = "wasm", target_os = "linux"))))]
     if super::camera_raw::is_raw(name) {
         return super::camera_raw::decode(bytes, max_edge);
     }
@@ -117,6 +247,10 @@ pub fn decode_named(name: &str, bytes: &[u8], max_edge: Option<u32>) -> Result<(
 pub fn size_of(bytes: &[u8]) -> Option<(u32, u32)> {
     use image::ImageDecoder;
     use image::metadata::Orientation;
+    #[cfg(not(target_family = "wasm"))]
+    if jpeg_xl_signature(bytes) {
+        return jpeg_xl_dimensions(bytes);
+    }
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
     let on_its_side = matches!(decoder.orientation().ok()?, Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH);
@@ -126,6 +260,17 @@ pub fn size_of(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod plain_tests {
     use super::*;
+
+    #[test]
+    fn missing_and_damaged_files_name_the_photo_and_the_next_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Photo.jpg");
+        let missing = decode_file(&path, None).err().unwrap();
+        assert!(missing.contains("Couldn't find “Photo.jpg”") && missing.contains("Locate missing photo"), "{missing}");
+        std::fs::write(&path, b"invalid JPEG data").unwrap();
+        let damaged = decode_file(&path, None).err().unwrap();
+        assert!(damaged.contains("Couldn't decode “Photo.jpg”") && damaged.contains("Try another copy"), "{damaged}");
+    }
 
     /// A PNG comes back pixel for pixel, a larger one shrunk says how much, a JPEG that says
     /// it was shot on its side is stood up, and what is no picture is an error.

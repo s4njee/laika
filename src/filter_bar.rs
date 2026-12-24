@@ -18,6 +18,7 @@ use mkit::virtual_list::{self, ListItem, VirtualList};
 use crate::app::Laika;
 use crate::assets::Icon;
 use crate::catalog::Source;
+use crate::dates::DateRange;
 use crate::filter::{Column, ColumnKind, Compare, Facet, FilterPresets, LibraryFilter, MAX_COLUMNS, TextField, TextRule};
 use crate::ui::{self, icon, layout, palette, theme};
 
@@ -47,7 +48,7 @@ pub struct FilterBar {
     pub lock: bool,
     per_source: HashMap<Source, LibraryFilter>,
     /// The modes that were on when the filters were last switched off with ⌘L.
-    resting: Option<[bool; 3]>,
+    resting: Option<([bool; 3], Option<DateRange>)>,
     /// ⌘F is waiting for the search field to be drawn (frames left to wait), and the frame
     /// it was last drawn in.
     pub(crate) focus_search: u8,
@@ -61,6 +62,7 @@ pub struct FilterBar {
     preset_menu: (Vec<String>, bool),
     preset_subscription: Subscription,
     columns: Vec<ColumnView>,
+    facet_query: Option<crate::library_index::QueryKey>,
 }
 
 fn preset_select(names: &[String], deletable: bool, cx: &mut Context<Laika>) -> (Entity<Select>, Subscription) {
@@ -130,6 +132,7 @@ pub fn new_bar(cx: &mut Context<Laika>) -> (FilterBar, Vec<Subscription>) {
         preset_menu: (names, false),
         preset_subscription,
         columns: Vec::new(),
+        facet_query: None,
     };
     (bar, subscriptions)
 }
@@ -140,13 +143,18 @@ impl Laika {
         if self.filter == filter {
             return;
         }
+        self.cancel_scrub_range(cx);
         let text_changed = self.filter.text != filter.text;
+        let had_date_range = self.filter.date_range.is_some();
         self.filter = filter;
         if text_changed && self.search.read(cx).query() != self.filter.text {
             let text = self.filter.text.clone();
             self.search.update(cx, |search, cx| search.set_query(text, cx));
         }
         self.prune_selection(cx);
+        if had_date_range || self.date_limited() {
+            self.reconcile_date_selection(cx);
+        }
         self.reveal_pending = true;
         cx.notify();
     }
@@ -177,12 +185,39 @@ impl Laika {
     /// ⌘L: the filters off, or back on as they were.
     pub fn toggle_filters(&mut self, cx: &mut Context<Self>) {
         let on = [self.filter.text_on, self.filter.attribute_on, self.filter.metadata_on];
-        if on.contains(&true) {
+        let range = self.filter.date_range;
+        if on.contains(&true) || range.is_some() {
             self.set_filter(self.filter.switched_off(), cx);
-            self.filter_bar.resting = Some(on);
-        } else if let Some([text, attribute, metadata]) = self.filter_bar.resting.take() {
-            self.change_filter(cx, |f| (f.text_on, f.attribute_on, f.metadata_on) = (text, attribute, metadata));
+            self.filter_bar.resting = Some((on, range));
+        } else if let Some(([text, attribute, metadata], range)) = self.filter_bar.resting.take() {
+            self.change_filter(cx, |f| (f.text_on, f.attribute_on, f.metadata_on, f.date_range) = (text, attribute, metadata, range));
         }
+    }
+
+    pub(crate) fn date_limited(&self) -> bool {
+        self.filter.date_range.is_some() || matches!(self.source, Source::Dates(..) | Source::OnThisDay)
+    }
+
+    pub(crate) fn reconcile_date_selection(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible_order();
+        if !visible.contains(&self.selected) && let Some(&first) = visible.first() {
+            self.select(first, cx);
+        }
+    }
+
+    pub(crate) fn set_date_range(&mut self, range: Option<DateRange>, cx: &mut Context<Self>) {
+        self.filter_bar.resting = None;
+        self.change_filter(cx, |filter| filter.date_range = range);
+        self.save_ui_state();
+    }
+
+    pub(crate) fn date_filter_chip(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let label = self.filter.date_range?.label(self.prefs.region().order);
+        Some(div().debug_selector(|| "filter-date-range".into()).child(
+            Button::new(format!("{label}  ×")).id(ui::id("filter-date-range")).size(ButtonSize::Small)
+                .variant(ButtonVariant::Secondary).aria_label(format!("Clear date filter {label}"))
+                .on_activate(crate::develop::toggler(cx, |app, cx| app.set_date_range(None, cx))),
+        ))
     }
 
     /// ⌘F: the Text mode on and the search field ready to type in.
@@ -352,6 +387,11 @@ impl Laika {
         if !filter.metadata_on || self.module != crate::app::Module::Library {
             return;
         }
+        let query = self.library_query();
+        if self.filter_bar.facet_query.as_ref() == Some(&query) {
+            return;
+        }
+        self.filter_bar.facet_query = Some(query);
         // The columns: one list each, rebuilt when a column changes what it lists.
         let kinds: Vec<ColumnKind> = filter.columns.iter().map(|c| c.kind).collect();
         if self.filter_bar.columns.iter().map(|c| c.kind).ne(kinds.iter().copied()) {
@@ -408,20 +448,22 @@ impl Laika {
     pub fn render_filter_modes(&mut self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let t = theme(cx);
-        let off = !(self.filter.text_on || self.filter.attribute_on || self.filter.metadata_on);
+        let off = !(self.filter.text_on || self.filter.attribute_on || self.filter.metadata_on || self.filter.date_range.is_some());
         let lock = self.filter_bar.lock;
-        let shown = self.visible_photos().len();
-        let of = self.catalog.count(&self.source);
+        let shown = self.visible_order().len();
+        let of = self.source_count(&self.source);
         div()
-            .flex_1()
             .flex()
+            .min_w(px(0.0))
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(t.spacing.medium))
+            .gap(px(t.spacing.small))
             .debug_selector(|| "filter-bar".into())
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(t.spacing.xsmall))
                     .child(div().mr(px(t.spacing.small)).text_color(p.text_muted).child("Filter"))
@@ -436,7 +478,8 @@ impl Laika {
                                 .size(ButtonSize::Small)
                                 .on_click(cx.listener(|this, _, _, cx| this.filter_none(cx))),
                         ),
-                    ),
+                    )
+                    .children(self.date_filter_chip(cx)),
             )
             .child(
                 div()
@@ -446,6 +489,7 @@ impl Laika {
                     .child(
                         div()
                             .debug_selector(|| "filter-count".into())
+                            .whitespace_nowrap()
                             .text_size(px(t.typography.caption))
                             .text_color(p.text_muted)
                             .child(if self.filter.is_off() { format!("{of} photos") } else { format!("{shown} of {of}") }),
@@ -511,6 +555,7 @@ impl Laika {
     fn render_filter_text(&mut self, cx: &mut Context<Self>) -> Div {
         self.filter_bar.search_drawn = self.frame;
         self.filter_row("filter-text-row", cx)
+            .flex_wrap()
             .child(div().w(px(190.0)).flex_none().child(self.filter_bar.field.clone()))
             .child(div().w(px(150.0)).flex_none().child(self.filter_bar.rule.clone()))
             .child(div().flex_1().min_w(px(120.0)).debug_selector(|| "filter-search".into()).child(self.search.clone()))

@@ -107,10 +107,13 @@ fn gaussian(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(any(target_os = "macos", target_os = "linux"), derive(serde::Serialize, serde::Deserialize), serde(rename_all = "kebab-case"))]
 pub enum ColorSpace {
     Srgb,
+    #[cfg_attr(any(target_os = "macos", target_os = "linux"), serde(rename = "p3"))]
     DisplayP3,
     AdobeRgb,
+    #[cfg_attr(any(target_os = "macos", target_os = "linux"), serde(rename = "prophoto"))]
     ProPhoto,
 }
 
@@ -157,6 +160,10 @@ pub enum Corner {
 /// Lay an RGBA overlay (a rendered watermark) over the photo at `corner`, `margin` pixels in,
 /// at `opacity`.
 pub fn composite(image: &mut Rgb16, overlay: &image::RgbaImage, corner: Corner, margin: u32, opacity: f32) {
+    composite_at_range(image, overlay, corner, margin, opacity, false);
+}
+
+pub(crate) fn composite_at_range(image: &mut Rgb16, overlay: &image::RgbaImage, corner: Corner, margin: u32, opacity: f32, hdr: bool) {
     let (w, h) = image.dimensions();
     let (ow, oh) = overlay.dimensions();
     let (x0, y0) = match corner {
@@ -166,6 +173,12 @@ pub fn composite(image: &mut Rgb16, overlay: &image::RgbaImage, corner: Corner, 
         Corner::BottomRight => (w as i64 - ow as i64 - margin as i64, h as i64 - oh as i64 - margin as i64),
         Corner::Centre => ((w as i64 - ow as i64) / 2, (h as i64 - oh as i64) / 2),
     };
+    composite_at(image, overlay, x0, y0, opacity, hdr);
+}
+
+/// Composite a raster layer at a frame-relative pixel position, clipping to the photo.
+pub(crate) fn composite_at(image: &mut Rgb16, overlay: &image::RgbaImage, x0: i64, y0: i64, opacity: f32, hdr: bool) {
+    let (w, h) = image.dimensions();
     for (ox, oy, px) in overlay.enumerate_pixels() {
         let (x, y) = (x0 + ox as i64, y0 + oy as i64);
         if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
@@ -177,8 +190,43 @@ pub fn composite(image: &mut Rgb16, overlay: &image::RgbaImage, corner: Corner, 
         }
         let dst = image.get_pixel_mut(x as u32, y as u32);
         for c in 0..3 {
-            let over = px[c] as f32 / 255.0 * 65535.0;
+            let over = overlay_sample(px[c], hdr);
             dst[c] = (dst[c] as f32 * (1.0 - a) + over * a) as u16;
+        }
+    }
+}
+
+fn overlay_sample(code: u8, hdr: bool) -> f32 {
+    let code = f32::from(code) / 255.0;
+    let value = if hdr { super::hdr::pack(super::develop::srgb_to_linear(code)) } else { code };
+    value * 65535.0
+}
+
+/// Convert a solid overlay colour from sRGB into the same samples as raster overlays.
+pub(crate) fn solid_overlay(colour: [u8; 3], target: &super::space::Target, hdr: bool) -> Rgb<u16> {
+    Rgb(target.from_srgb_codes(colour).map(|code| overlay_sample(code, hdr).round() as u16))
+}
+
+/// Fill the space between two nested rectangles with an opaque overlay colour.
+pub(crate) fn composite_frame(image: &mut Rgb16, [x, y, w, h]: [u32; 4], width: u32, colour: Rgb<u16>) {
+    let stride = image.width() as usize * 3;
+    for (row, pixels) in image.as_mut().chunks_exact_mut(stride).enumerate().skip(y as usize).take(h as usize) {
+        let (start, end) = (x as usize * 3, (x + w) as usize * 3);
+        let pixels = &mut pixels[start..end];
+        let row = row as u32 - y;
+        if row < width || row >= h - width {
+            for pixel in pixels.chunks_exact_mut(3) {
+                pixel.copy_from_slice(&colour.0);
+            }
+        } else {
+            let side = width as usize * 3;
+            let right = pixels.len() - side;
+            for pixel in pixels[..side].chunks_exact_mut(3) {
+                pixel.copy_from_slice(&colour.0);
+            }
+            for pixel in pixels[right..].chunks_exact_mut(3) {
+                pixel.copy_from_slice(&colour.0);
+            }
         }
     }
 }

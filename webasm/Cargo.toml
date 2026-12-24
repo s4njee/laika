@@ -1,8 +1,8 @@
 [package]
-name = "laika-web"
+name = "silverprint-web"
 version = "0.1.0"
 edition = "2024"
-description = "Laika's Develop module in the browser: the proof of concept (see plan.md)."
+description = "Silverprint's Develop module in the browser: the proof of concept (see plan.md)."
 license = "Apache-2.0"
 publish = false
 
@@ -13,7 +13,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-mkit = { path = "../vendor/mkit/crates/mkit", version = "0.1.0", default-features = false, features = [
+mkit = { path = "../../mk7s/mkit/crates/mkit", version = "0.1.0", default-features = false, features = [
     "button",
     "precision-slider",
     "segmented-control",
@@ -49,6 +49,9 @@ log = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
 serde_json = "1"
 bytemuck = "1"
+base64 = "0.22"
+cosmic-text = { version = "=0.19.0", default-features = false, features = ["std", "swash"] }
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std"] }
 moxcms = "0.8"
 # EXIF from a file's bytes, where ImageIO isn't there to ask (imaging/exif.rs).
 kamadak-exif = "0.6"

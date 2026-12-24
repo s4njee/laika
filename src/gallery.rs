@@ -2,16 +2,17 @@
 //! keep each photo's shape. Esc returns to the grid; `=` and `-` change the row height.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui_pre::{
-    ClickEvent, Context, Div, IntoElement, ObjectFit, Stateful, Window, div, img, prelude::*, px,
+    ClickEvent, Context, Div, IntoElement, ObjectFit, RenderImage, Stateful, Window, div, img, prelude::*, px,
     uniform_list,
 };
 
-use crate::app::{LibraryView, Laika};
+use crate::shortcuts::Command;
+use crate::app::Laika;
 use crate::catalog::PhotoId;
-use crate::ui::{palette, rgba, theme};
+use crate::ui::{self, palette, rgba, theme};
 
 /// The gutter between gallery photos.
 pub const GAP: f32 = 2.0;
@@ -79,7 +80,6 @@ impl Laika {
     }
 
     pub fn render_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let p = palette(cx);
         let t = theme(cx);
         let visible = self.visible_photos();
         let width = f32::from(window.viewport_size().width);
@@ -110,7 +110,7 @@ impl Laika {
             .relative()
             .flex_1()
             .min_h(px(0.0))
-            .bg(p.background)
+            .bg(ui::PHOTO_SURROUND)
             .child(list)
             .when(self.gallery_hint, |e| {
                 e.child(
@@ -128,8 +128,9 @@ impl Laika {
                                 .rounded(px(t.radii.pill))
                                 .bg(rgba(0x0a0a0a, 0.8))
                                 .text_size(px(t.typography.caption))
-                                .text_color(p.text)
-                                .child("Gallery · Esc to exit · F full screen · = and − resize"),
+                                .text_color(ui::PHOTO_TEXT)
+                                .child(format!("Gallery · {} to exit · {} full screen · {} and {} resize", Command::ExitGallery.label(cx),
+                                    Command::FullScreenPreview.label(cx), Command::LargerPhotos.label(cx), Command::SmallerPhotos.label(cx))),
                         ),
                 )
             })
@@ -137,21 +138,26 @@ impl Laika {
 
     /// A chromeless photo: just the image, an outline when selected, and click handling.
     pub fn photo_tile(&mut self, id: PhotoId, cx: &mut Context<Self>) -> Stateful<Div> {
+        let image = self.thumb(id, cx);
+        self.photo_tile_with_image(id, image, cx)
+    }
+
+    pub(crate) fn photo_tile_with_image(&mut self, id: PhotoId, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = palette(cx);
         let t = theme(cx);
-        let image = self.thumb(id, cx);
         let failed = self.thumb_failed.contains_key(&id);
+        let stack_badge = self.stack_badge(id, cx);
         let active = id == self.selected;
         let selected = self.is_selected(id);
         let (rejected, label) = {
             let photo = self.catalog.photo(id);
             (photo.rejected(), self.catalog.label_index(&photo.label))
         };
-        div()
+        let tile = div()
             .id(("tile", id))
             .relative()
             .overflow_hidden()
-            .bg(p.elevated)
+            .bg(ui::PHOTO_SURROUND)
             .cursor_pointer()
             .when_some(image, |e, image| {
                 e.child(
@@ -188,14 +194,20 @@ impl Laika {
                         .when(!active, |e| e.bg(rgba(0xffffff, 0.14))),
                 )
             })
+            .children(stack_badge)
+            .on_mouse_down(gpui_pre::MouseButton::Right, cx.listener(move |this, e: &gpui_pre::MouseDownEvent, window, cx| {
+                this.photo_context_menu(id, e.position, window, cx);
+            }))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
+                if this.painting_keywords() { return; }
                 let modifiers = e.modifiers();
                 this.click_photo(id, modifiers, cx);
-                if e.click_count() >= 2 && !modifiers.platform && !modifiers.shift {
-                    this.set_library_view(LibraryView::Loupe, cx);
+                if e.click_count() >= 2 && !modifiers.secondary() && !modifiers.shift {
+                    this.open_library_photo(this.prefs.value(&crate::settings::DOUBLE_CLICK_OPENS), cx);
                 }
-            }))
+            }));
+        self.keyword_paint_tile(tile, id, cx)
     }
 }
 

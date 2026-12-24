@@ -11,6 +11,7 @@
 //!   barely show.
 //! - The switch in the panel's header turns the panel's work off without losing it.
 
+use crate::develop_help::{ControlHelp, ACTIVATE};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,9 +25,11 @@ use mkit::disclosure::DisclosurePanel;
 use mkit::switch::{self, Switch};
 use mkit::viewport::{TransformChanged, ViewTransform, Viewport};
 
+use crate::shortcuts::key_label;
 use crate::app::{Module, Laika, render_image};
 use crate::catalog::{Origin, PhotoId, load_source};
-use crate::develop::{panel_trigger, toggler};
+use crate::workspace::Section;
+use crate::develop::{adjustment_header, panel_trigger, toggler};
 use crate::imaging::{Developed, Param, Prepared, Settings, Show, SourceImage, develop_region_showing, region_apron};
 use crate::ui::{self, group_label, layout, palette, theme};
 
@@ -211,7 +214,7 @@ fn cut(source: &SourceImage, region: Region, apron: u32) -> SourceImage {
 }
 
 fn render_pane(job: PaneJob) -> Result<PaneOutput, String> {
-    let (full, region, source, sample) = match &job.origin {
+    let (full, region, mut source, sample) = match &job.origin {
         Origin::Sample(_) => {
             let whole = match job.sample {
                 Some(whole) => whole,
@@ -240,7 +243,26 @@ fn render_pane(job: PaneJob) -> Result<PaneOutput, String> {
     };
     let apron = region_apron(full.0);
     let origin = (region.x - apron as i64, region.y - apron as i64);
-    let developed = develop_region_showing(&source, apron, origin, full, &job.preview, &job.settings, job.white, job.show);
+    let edits = job.settings.retouches;
+    if !edits.is_empty() {
+        match (&job.origin, &sample) {
+            (Origin::File { path } | Origin::ApplePhotos { path, .. }, _) => {
+                crate::imaging::tiles::retouch_region(&mut source, path, 0, origin, full, &job.preview, edits)?;
+            }
+            (Origin::Sample(_), Some(whole)) => {
+                use crate::imaging::retouch::{Donor, apply};
+                let result: Result<(), std::convert::Infallible> = apply(
+                    &mut source, (origin.0 as i32, origin.1 as i32), full, &job.preview, edits,
+                    |rect| Ok(Donor::read(rect, whole, (0, 0))),
+                );
+                result.unwrap();
+            }
+            _ => unreachable!("the sample original was loaded above"),
+        }
+    }
+    let corrected = job.preview.retouched(edits);
+    let preview = corrected.as_deref().unwrap_or(&job.preview);
+    let developed = develop_region_showing(&source, apron, origin, full, preview, &job.settings, job.white, job.show);
     let rendered = Rendered { photo: job.photo, settings: job.settings, show: job.show, full, region };
     Ok(PaneOutput { developed, rendered, sample })
 }
@@ -248,6 +270,11 @@ fn render_pane(job: PaneJob) -> Result<PaneOutput, String> {
 impl Laika {
     /// What the loupe, the tiles and the 1:1 preview paint: the photo, or the sharpening mask.
     pub fn show_mode(&self) -> Show {
+        if self.module == crate::app::Module::Develop && self.retouch.mode().is_some()
+            && let Some(sensitivity) = self.retouch.spots
+        {
+            return Show::Spots(sensitivity);
+        }
         // The sharpening mask, the masking tool's overlay, or the photo.
         if self.detail.mask_preview { Show::SharpenMask } else { self.mask_show().unwrap_or(Show::Photo) }
     }
@@ -374,7 +401,9 @@ impl Laika {
     /// Called every frame; a develop only starts when something it shows has changed.
     pub fn request_detail_pane(&mut self, cx: &mut Context<Self>) {
         let id = self.selected;
-        let open = self.module == Module::Develop && self.has_photos() && self.open_panels.contains(&PANEL);
+        let open = self.module == Module::Develop && self.has_photos() && self.open_panels.contains(&PANEL)
+            && self.workspace.shown(self.module, crate::workspace::Edge::Right)
+            && self.workspace.section_shown(crate::workspace::Side::DevelopRight, Section::Detail);
         if !open || self.preview.photo != Some(id) {
             return;
         }
@@ -398,7 +427,8 @@ impl Laika {
         }
         let (Some(pane), Some(preview)) = (self.detail_pane_pixels(), self.preview.prepared.clone()) else { return };
         let photo = self.catalog.photo(id);
-        let (settings, show) = (photo.settings, self.show_mode());
+        let show = match self.show_mode() { Show::Spots(_) => Show::Photo, show => show };
+        let settings = photo.settings;
         let current = self.detail.pane.rendered.is_some_and(|r| {
             r.settings == settings && r.show == show && r.region.contains(&visible_region(self.detail.pane.focus, r.full, pane))
         });
@@ -460,22 +490,16 @@ impl Laika {
         let t = theme(cx);
         let open = self.open_panels.contains(&PANEL);
         let trigger = panel_trigger(PANEL, "Detail", open, cx)
-            .trailing(div().debug_selector(|| "detail-switch".into()).child(self.detail.switch.clone()))
-            .on_toggle(toggler(cx, |this, cx| {
-                if let Some(i) = this.open_panels.iter().position(|p| *p == PANEL) {
-                    this.open_panels.remove(i);
-                } else {
-                    this.open_panels.push(PANEL);
-                }
-                cx.notify();
-            }));
+            .trailing(div().debug_selector(|| "detail-switch".into()).child(self.detail.switch.clone().help("tip-detail", "Detail", "Enable sharpening and noise reduction for this photo.", ACTIVATE)))
+            .on_toggle(toggler(cx, |app, cx| app.toggle_adjustment(Section::Detail, cx)));
+        let trigger = adjustment_header(Section::Detail, trigger, cx);
         if !open {
             return div().border_b_1().border_color(p.border).child(trigger);
         }
         let heading = |label: &'static str, cx: &Context<Self>| {
-            group_label(label, cx).mt(px(t.spacing.small)).h(px(layout::SECTION_TITLE)).flex().items_center()
+            group_label(label, cx).mt(px(t.spacing.small)).h(ui::scaled(layout::SECTION_TITLE, cx)).flex().items_center()
         };
-        let caption = |text: &'static str| div().text_size(px(t.typography.caption)).text_color(p.text_muted).child(text);
+        let caption = |text: gpui_pre::SharedString| div().text_size(px(t.typography.caption)).text_color(p.text_muted).child(text);
         let sharpening = [Param::SharpenAmount, Param::SharpenRadius, Param::SharpenDetail].map(|param| self.slider_row(param, cx));
         let masking = self.slider_row(Param::SharpenMasking, cx);
         let luminance =
@@ -489,7 +513,10 @@ impl Laika {
             .pb(px(t.spacing.small))
             .child(
                 div()
+                    .id("detail-pane")
                     .debug_selector(|| "detail-pane".into())
+                    .map(|pane| crate::develop_help::on(pane, "Detail preview",
+                        "Inspect the part of the photo affected by sharpening and noise reduction.", "Drag to pan"))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.detail.pane.dragging = true))
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.detail.pane.dragging = false))
                     .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.detail.pane.dragging = false))
@@ -500,11 +527,11 @@ impl Laika {
                     .bg(p.background)
                     .child(self.detail.pane.viewport.clone()),
             )
-            .child(caption(if masked { "The sharpening mask: white is sharpened" } else { "1:1 · drag to look elsewhere" }))
+            .child(caption(if masked { "The sharpening mask: white is sharpened" } else { "1:1 · drag to look elsewhere" }.into()))
             .child(heading("Sharpening", cx))
             .children(sharpening)
             .child(div().debug_selector(|| "detail-masking".into()).child(masking))
-            .child(caption("Hold ⌥ while moving Masking to see the mask"))
+            .child(caption(format!("Hold {} while moving Masking to see the mask", key_label("alt")).into()))
             .child(heading("Noise reduction", cx))
             .children(luminance)
             .child(div().h(px(t.spacing.small)))
@@ -515,7 +542,8 @@ impl Laika {
                         .id(ui::id("detail-reset"))
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_detail(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_detail(cx)))
+                        .help("detail-reset-help", "Reset Detail", "Restore the default sharpening and noise reduction.", ACTIVATE),
                 ),
             );
         div()

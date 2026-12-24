@@ -16,12 +16,32 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{Origin, Photo, WHITE_BALANCE, white_balance_id};
+use crate::capture_time::CaptureTime;
+use crate::geo::Location;
+use crate::metadata_policy::WritePolicy;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::metadata_policy::Placement;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SidecarEdit {
+    pub date: Option<Option<CaptureTime>>,
+    pub location: Option<Option<Location>>,
+}
+
+impl SidecarEdit {
+    pub fn of(photo: &Photo) -> Self {
+        Self {
+            date: photo.xmp.capture_pending.then_some(photo.capture_time),
+            location: photo.xmp.location_pending.then_some(photo.location_edit),
+        }
+    }
+}
 use crate::imaging::color::{target_kelvin, temp_offset};
 use crate::imaging::curve::{Channel, PointCurve, SPLIT_PATHS};
 use crate::imaging::{DEFAULT_WHITE, Param, Settings};
 
 /// The catalog fields that travel in XMP.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Managed {
     pub rating: u8,
     /// The colour label's name (`xmp:Label`); empty for none.
@@ -29,9 +49,31 @@ pub struct Managed {
     pub keywords: Vec<String>,
     pub title: String,
     pub caption: String,
+    pub(crate) details: crate::photo_metadata::Values,
+    /// A capture date explicitly present in the sidecar. Camera dates use their own sync path.
+    pub(crate) capture_time: Option<CaptureTime>,
+    pub(crate) location: Option<crate::geo::Location>,
     pub settings: Settings,
     /// The original's width over height, to turn a crop into Lightroom's terms.
     pub aspect: f32,
+}
+
+impl std::fmt::Debug for Managed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("Managed");
+        debug.field("rating", &self.rating)
+            .field("label", &self.label)
+            .field("keywords", &self.keywords)
+            .field("title", &self.title)
+            .field("caption", &self.caption)
+            .field("settings", &self.settings)
+            .field("aspect", &self.aspect);
+        // Empty descriptive metadata yields the same digest as it did in older catalogs.
+        if !self.details.is_empty() {
+            debug.field("details", &self.details);
+        }
+        debug.finish()
+    }
 }
 
 impl Managed {
@@ -42,6 +84,9 @@ impl Managed {
             keywords: photo.keywords.clone(),
             title: photo.title.clone(),
             caption: photo.caption.clone(),
+            details: photo.details.clone(),
+            capture_time: None,
+            location: None,
             settings: photo.settings,
             aspect: photo.photo_aspect(),
         }
@@ -53,8 +98,55 @@ impl Managed {
         // file. (And leaving them out keeps the digests stored before there were masks.)
         let mut plain = self.clone();
         plain.settings.masks = Default::default();
-        let text = format!("{plain:?}").replace(", masks: MaskSet(0)", "");
+        plain.settings.retouches = Default::default();
+        plain.settings.annotations = Default::default();
+        plain.settings.cutout_background = Default::default();
+        plain.settings.negative = None;
+        let text = format!("{plain:?}")
+            .replace(", masks: MaskSet(0)", "")
+            .replace(", retouches: Retouches(0)", "")
+            .replace(", annotations: AnnotationSet(0)", "")
+            .replace(", cutout_background: Transparent", "")
+            .replace(", orientation: Normal", "")
+            .replace(", point_colours: []", "")
+            .replace(", negative: None", "");
         Sha256::digest(text.as_bytes()).iter().take(12).map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub(crate) fn for_policy(&self, policy: WritePolicy) -> Self {
+        let mut values = self.clone();
+        if !policy.ratings {
+            values.rating = 0;
+            values.label.clear();
+        }
+        if !policy.keywords { values.keywords.clear(); }
+        if !policy.develop { values.settings = Settings::default(); }
+        if !policy.location {
+            values.location = None;
+            values.details.retain(|field| field.category() != crate::photo_metadata::Category::Location);
+        }
+        values
+    }
+
+    pub(crate) fn preserve_catalog_only(&mut self, photo: &Photo, policy: WritePolicy) {
+        if !policy.ratings { self.rating = photo.rating; self.label = photo.label.clone(); }
+        if !policy.develop { self.settings = photo.settings; }
+        if !policy.keywords { self.keywords = photo.keywords.clone(); }
+        if !policy.location {
+            self.location = None;
+            self.details.retain(|field| field.category() != crate::photo_metadata::Category::Location);
+            for (field, value) in photo.details.iter() {
+                if field.category() == crate::photo_metadata::Category::Location {
+                    self.details.insert(field, value.to_owned());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn file_digest(&self) -> String {
+        let mut file = self.clone();
+        file.keywords.sort_unstable();
+        format!("{}:{:?}:{:?}", file.digest(), file.capture_time, file.location)
     }
 
     /// Equal as far as XMP can carry them (XMP rounds Kelvin, tint and slider values).
@@ -75,9 +167,16 @@ impl Managed {
         };
         close
             && self.settings.bw == other.settings.bw
+            && self.settings.point_colours == other.settings.point_colours
             && self.settings.curve.same_curve(&other.settings.curve)
+            && self.settings.orientation == other.settings.orientation
+            && self.settings.profile == other.settings.profile
+            && self.settings.lens.lens == other.settings.lens.lens
+            && self.settings.lens.profile == other.settings.lens.profile
+            && self.settings.lens.remove_ca == other.settings.lens.remove_ca
             && sorted(&self.keywords) == sorted(&other.keywords)
             && self.label.eq_ignore_ascii_case(&other.label)
+            && self.details.same_values(&other.details)
             && (self.rating, &self.title, &self.caption) == (other.rating, &other.title, &other.caption)
     }
 
@@ -87,6 +186,14 @@ impl Managed {
         photo.keywords = self.keywords.clone();
         photo.title = self.title.clone();
         photo.caption = self.caption.clone();
+        photo.details = self.details.clone();
+        if let Some(time) = self.capture_time {
+            photo.set_capture_time(Some(time));
+        }
+        if let Some(location) = self.location && photo.location_edit != Some(location) {
+            photo.location_edit = Some(location);
+            photo.place_suggestion = None;
+        }
         // A file doesn't say whether the Tone curve, Color mixer, Color grading and Detail
         // panels are switched on; that stays as it is.
         let before = photo.settings;
@@ -101,6 +208,10 @@ impl Managed {
         photo.settings.calibration_on = before.calibration_on;
         // Nor does it hold masks: reading a file's settings leaves the photo's where they are.
         photo.settings.masks = before.masks;
+        photo.settings.retouches = before.retouches;
+        photo.settings.annotations = before.annotations;
+        photo.settings.cutout_background = before.cutout_background;
+        photo.settings.negative = before.negative;
     }
 }
 
@@ -115,6 +226,35 @@ pub struct Sync {
     pub file_changed: bool,
     /// Why the last write failed.
     pub error: Option<String>,
+    /// The current catalog capture time still needs to be written to the sidecar.
+    pub capture_pending: bool,
+    pub location_pending: bool,
+    /// A sidecar-only write must not cause unchanged catalog metadata to be embedded.
+    pub(crate) capture_only_digest: Option<String>,
+}
+
+impl Sync {
+    pub(crate) fn sidecar_pending(&self) -> bool {
+        self.capture_pending || self.location_pending
+    }
+
+    pub(crate) fn pending(&self, policy: WritePolicy) -> bool {
+        self.capture_pending || (self.location_pending && policy.location)
+    }
+
+    // Legacy catalogs stored just the catalog digest. The second value records the file's
+    // metadata independently, including keywords expanded for output.
+    pub(crate) fn catalog_digest(&self) -> Option<&str> {
+        self.digest.as_deref().map(|digest| digest.split_once('|').map_or(digest, |(catalog, _)| catalog))
+    }
+
+    pub(crate) fn file_digest(&self) -> Option<&str> {
+        self.digest.as_deref()?.split_once('|').map(|(_, file)| file)
+    }
+
+    pub(crate) fn set_digests(&mut self, catalog: &str, file: &str) {
+        self.digest = Some(format!("{catalog}|{file}"));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,13 +284,18 @@ pub fn writable_path(photo: &Photo) -> Option<&Path> {
 }
 
 pub fn status(photo: &Photo) -> Status {
+    status_with(photo, WritePolicy::default())
+}
+
+pub(crate) fn status_with(photo: &Photo, policy: WritePolicy) -> Status {
     if writable_path(photo).is_none() {
         return Status::CatalogOnly;
     }
     if photo.xmp.error.is_some() {
         return Status::Failed;
     }
-    let catalog_newer = photo.xmp.digest.as_deref() != Some(Managed::of(photo).digest().as_str());
+    let catalog_newer = photo.xmp.pending(policy)
+        || photo.xmp.catalog_digest() != Some(Managed::of(photo).for_policy(policy).digest().as_str());
     match (catalog_newer, photo.xmp.file_changed) {
         (false, false) => Status::InSync,
         (true, false) => Status::CatalogNewer,
@@ -166,30 +311,54 @@ pub enum Store {
     Sidecar(PathBuf),
     /// In a JPEG, through ImageIO.
     Jpeg,
-    /// In a PNG, through ImageIO (which can't delete, so cleared fields are written empty).
+    /// In a PNG international text chunk.
     Png,
     /// In a TIFF or DNG's XMP tag.
     Tiff,
 }
 
 pub fn store_for(path: &Path) -> Store {
+    if crate::video::is_clip(path) {
+        // A card can have a photo and a video with the same stem.
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".xmp");
+        return Store::Sidecar(PathBuf::from(name));
+    }
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "jpg" | "jpeg" | "jpe" => Store::Jpeg,
         "png" => Store::Png,
         "tif" | "tiff" | "dng" => Store::Tiff,
-        _ => Store::Sidecar(path.with_extension("xmp")),
+        _ => {
+            let sidecar = path.with_extension("xmp");
+            if !sidecar.exists() {
+                let upper = path.with_extension("XMP");
+                if upper.exists() {
+                    return Store::Sidecar(upper);
+                }
+            }
+            Store::Sidecar(sidecar)
+        }
+    }
+}
+
+/// Use the existing RAW sidecar. Formats with embedded metadata use the complete filename
+/// so a JPEG's date correction cannot overwrite the sidecar of its RAW partner.
+pub(crate) fn sidecar_path(path: &Path) -> PathBuf {
+    match store_for(path) {
+        Store::Sidecar(sidecar) => sidecar,
+        _ => {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".xmp");
+            PathBuf::from(name)
+        }
     }
 }
 
 /// Size and modification time of the file holding `path`'s XMP ("none" for a missing sidecar),
 /// to notice changes cheaply.
 pub fn stamp(path: &Path) -> String {
-    let holder = match store_for(path) {
-        Store::Sidecar(sidecar) => sidecar,
-        _ => path.to_path_buf(),
-    };
-    match std::fs::metadata(&holder) {
+    let stamp_for = |holder: &Path| match std::fs::metadata(holder) {
         Ok(m) => {
             let modified = m
                 .modified()
@@ -199,6 +368,14 @@ pub fn stamp(path: &Path) -> String {
             format!("{modified}:{}", m.len())
         }
         Err(_) => "none".into(),
+    };
+    match store_for(path) {
+        Store::Sidecar(sidecar) => stamp_for(&sidecar),
+        _ => {
+            let embedded = stamp_for(path);
+            let sidecar = stamp_for(&sidecar_path(path));
+            if sidecar == "none" { embedded } else { format!("{embedded}/{sidecar}") }
+        }
     }
 }
 
@@ -318,46 +495,76 @@ fn number(text: Option<String>) -> Option<f32> {
     text?.trim().trim_start_matches('+').parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use io::*;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn from_lightroom_crop(l: f32, t: f32, r: f32, b: f32, angle: f32, aspect: f32) -> crate::imaging::Crop {
+    let (w, h) = (aspect, 1.0);
+    let (qx, qy) = ((l + r) / 2.0 * w, (t + b) / 2.0 * h);
+    let (px, py) = crate::imaging::geometry::Warp::plain(w, h).to_canvas(qx, qy, angle);
+    let (hw, hh) = ((r - l) / 2.0, (b - t) / 2.0);
+    crate::imaging::Crop { left: px / w - hw, top: py / h - hh, right: px / w + hw, bottom: py / h + hh, angle }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod io {
     use super::*;
+    use crate::imaging::point_colour::{PointColours, XMP_COLOURS, XMP_VARIANCE};
+    use crate::imaging::sidecar_xmp::Xmp as SidecarXmp;
+    #[cfg(target_os = "macos")]
     use crate::imaging::tiff_xmp;
     use crate::imaging::xmp::{self, Xmp};
 
+    const CAPTURE_DATE: &str = "exif:DateTimeOriginal";
+
+    /// Old catalogs held only the leaf of a file's keyword. Retain the file's path for
+    /// those flat keywords and write any explicitly cataloged path in full.
+    fn preserve_keyword_paths(previous: &[String], keywords: &[String]) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        keywords.iter().flat_map(|word| {
+            let paths: Vec<_> = previous.iter().filter(|path| {
+                !word.contains('|') && crate::keywords::leaf(path) == word
+            }).collect();
+            if paths.is_empty() { vec![word] } else { paths }
+        }).filter(|word| seen.insert(*word)).cloned().collect()
+    }
+
     /// Set `m` on `target`. `current` is the packet as it is now (the same tree as `target` for
     /// sidecars and DNG; the file's metadata when `target` is a JPEG delta).
+    #[cfg(test)]
     pub(super) fn apply(current: &Xmp, target: &mut Xmp, m: &Managed, as_shot: Option<(f32, f32)>) {
+        apply_with(current, target, m, as_shot, WritePolicy::default());
+    }
+
+    fn apply_with(current: &Xmp, target: &mut Xmp, m: &Managed, as_shot: Option<(f32, f32)>, policy: WritePolicy) {
+        if policy.ratings {
         target.set("xmp:Rating", &m.rating.to_string());
         if !m.label.is_empty() {
             target.set("xmp:Label", &m.label);
         } else if current.contains("xmp:Label") {
             target.clear_value("xmp:Label");
         }
-        if m.keywords.is_empty() {
+        }
+        if policy.keywords {
+        let flat = crate::keywords::unique(m.keywords.iter().map(|word| policy.keyword_style.term(word)));
+        if flat.is_empty() {
             if current.contains("dc:subject") {
                 target.clear_bag("dc:subject");
             }
         } else {
-            target.set_bag("dc:subject", &m.keywords);
+            target.set_bag("dc:subject", &flat);
         }
-        // Lightroom reads keywords from lr:hierarchicalSubject when it's there, so keep it in
-        // step: drop entries whose keyword is gone, add new keywords at the top level.
-        if let Some(hierarchy) = current.list("lr:hierarchicalSubject") {
-            let leaf = |entry: &String| entry.rsplit('|').next().unwrap_or(entry).to_string();
-            let mut kept: Vec<String> = hierarchy.iter().filter(|e| m.keywords.contains(&leaf(e))).cloned().collect();
-            for keyword in &m.keywords {
-                if !kept.iter().any(|e| leaf(e) == *keyword) {
-                    kept.push(keyword.clone());
-                }
-            }
-            if kept.is_empty() {
+        let hierarchy = current.list("lr:hierarchicalSubject");
+        if hierarchy.is_some() || m.keywords.iter().any(|word| word.contains('|')) {
+            let previous = hierarchy.unwrap_or_default();
+            let paths = preserve_keyword_paths(&previous, &m.keywords);
+            if paths.is_empty() {
                 target.clear_bag("lr:hierarchicalSubject");
-            } else if kept != hierarchy {
-                target.set_bag("lr:hierarchicalSubject", &kept);
+            } else if paths != previous {
+                target.set_bag("lr:hierarchicalSubject", &paths);
             }
+        }
         }
         for (path, value) in [("dc:title", &m.title), ("dc:description", &m.caption)] {
             if value.is_empty() {
@@ -368,17 +575,29 @@ mod io {
                 target.set_text(path, value);
             }
         }
+        if policy.location {
+            m.details.write_details(current, target);
+        } else {
+            let mut details = m.details.clone();
+            details.retain(|field| field.category() != crate::photo_metadata::Category::Location);
+            details.write_details(current, target);
+        }
+        if !policy.develop { return; }
         // Develop settings. An unedited photo only gets them if the file already had some, so
         // a rating change doesn't stamp Camera Raw settings on every JPEG.
-        let has_settings = current.contains("crs:HasSettings") || current.contains("crs:Exposure2012");
-        if m.settings.is_default() && !has_settings {
+        let has_settings = current.contains("crs:HasSettings") || current.contains("crs:Exposure2012") || current.contains(XMP_COLOURS);
+        let mut file_settings = m.settings;
+        file_settings.negative = None;
+        file_settings.annotations = Default::default();
+        file_settings.cutout_background = Default::default();
+        if file_settings.is_default() && !has_settings {
             return;
         }
         let s = &m.settings;
         // Keep whatever process version the file has (Lightroom writes its newest); a packet
         // without one gets Process Version 5, which the 2012 slider names belong to.
         if !current.contains("crs:ProcessVersion") {
-            target.set("crs:ProcessVersion", "11.0");
+            target.set("crs:ProcessVersion", if s.point_colours.is_empty() { "11.0" } else { "15.4" });
         }
         target.set("crs:HasSettings", "True");
         // "Not yet applied to the pixels": without it Lightroom takes the settings in a JPEG or
@@ -427,6 +646,11 @@ mod io {
         target.set("crs:ToneCurveName2012", s.curve.point_curve_name());
         for channel in Channel::ALL {
             target.set_seq(channel.crs_path(), &s.curve.point(channel).to_xmp());
+        }
+        if !s.point_colours.is_empty() || current.contains(XMP_COLOURS) {
+            let (records, variance) = s.point_colours.to_xmp();
+            target.set_seq(XMP_COLOURS, &records);
+            target.set_seq(XMP_VARIANCE, &variance);
         }
         // The vignette's style, as Camera Raw numbers it. The profile is Laika's own:
         // Camera Raw's profiles are Adobe's, and neither app has the other's.
@@ -483,7 +707,13 @@ mod io {
                 s.transform.guides().iter().map(|g| g.iter().map(|v| format!("{v:.5}")).collect::<Vec<_>>().join(" ")).collect();
             target.set(xmp::laika::UPRIGHT_GUIDES, &lines.join("; "));
         }
-        let crop = s.crop;
+        let orientation = s.orientation;
+        if orientation != Default::default() {
+            target.set(xmp::laika::ORIENTATION, &(orientation as u8).to_string());
+        } else if current.contains(xmp::laika::ORIENTATION) {
+            target.clear_value(xmp::laika::ORIENTATION);
+        }
+        let crop = orientation.inverse().crop(s.crop);
         if crop.is_full() {
             target.set("crs:HasCrop", "False");
         } else {
@@ -507,29 +737,14 @@ mod io {
         ((qx - hw) / w, (qy - hh) / h, (qx + hw) / w, (qy + hh) / h)
     }
 
-    fn from_lightroom_crop(l: f32, t: f32, r: f32, b: f32, angle: f32, aspect: f32) -> crate::imaging::Crop {
-        let (w, h) = (aspect, 1.0);
-        let (qx, qy) = ((l + r) / 2.0 * w, (t + b) / 2.0 * h);
-        let (px, py) = crate::imaging::geometry::Warp::plain(w, h).to_canvas(qx, qy, angle);
-        let (hw, hh) = ((r - l) / 2.0, (b - t) / 2.0);
-        crate::imaging::Crop { left: px / w - hw, top: py / h - hh, right: px / w + hw, bottom: py / h + hh, angle }
-    }
-
     /// The managed fields a packet holds. Missing ones read as empty or default, as Lightroom's
     /// Read Metadata from File treats them.
     pub fn extract(doc: &Xmp, as_shot: Option<(f32, f32)>, aspect: f32) -> Managed {
         let rating = number(doc.get("xmp:Rating")).map_or(0, |r| r.round().clamp(0.0, 5.0) as u8);
-        let mut keywords = doc.list("dc:subject").unwrap_or_default();
-        if keywords.is_empty() {
-            keywords = doc
-                .list("lr:hierarchicalSubject")
-                .unwrap_or_default()
-                .iter()
-                .map(|e| e.rsplit('|').next().unwrap_or(e).to_string())
-                .collect();
-        }
-        let mut seen = std::collections::HashSet::new();
-        keywords.retain(|k| !k.trim().is_empty() && seen.insert(k.clone()));
+        let keywords = crate::keywords::read_metadata_words(
+            doc.list("dc:subject").unwrap_or_default(),
+            doc.list("lr:hierarchicalSubject").unwrap_or_default(),
+        );
         let mut settings = Settings::default();
         // Settings marked as already applied describe how the pixels were made (an export from
         // Lightroom, say): applying them again would develop the photo twice.
@@ -540,6 +755,9 @@ mod io {
                 keywords,
                 title: doc.get("dc:title").unwrap_or_default(),
                 caption: doc.get("dc:description").unwrap_or_default(),
+                details: crate::photo_metadata::Values::read_details(doc),
+                capture_time: None,
+                location: None,
                 settings,
                 aspect,
             };
@@ -559,6 +777,10 @@ mod io {
             if let Some(curve) = doc.list(channel.crs_path()).and_then(|items| PointCurve::from_xmp(&items)) {
                 *settings.curve.point_mut(channel) = curve;
             }
+        }
+        let list = |path| doc.list(path).or_else(|| doc.get(path).map(|text| vec![text]));
+        if let Some(records) = list(XMP_COLOURS) {
+            settings.point_colours = PointColours::from_xmp(&records, &list(XMP_VARIANCE).unwrap_or_default()).unwrap_or_default();
         }
         if let Some(style) = number(doc.get(CRS_VIGNETTE_STYLE)).and_then(|n| crate::imaging::effects::VignetteStyle::from_crs(n as u8)) {
             settings.effects.style = style;
@@ -620,12 +842,19 @@ mod io {
             settings.set(Param::Temp, number(doc.get("crs:IncrementalTemperature")).unwrap_or(0.0).round());
             settings.set(Param::Tint, number(doc.get("crs:IncrementalTint")).unwrap_or(0.0).round());
         }
+        settings.orientation = crate::imaging::orientation::Orientation::from_code(
+            doc.get(xmp::laika::ORIENTATION).and_then(|code| code.parse().ok()).unwrap_or(1),
+        );
+        settings.crop = settings.orientation.crop(settings.crop);
         Managed {
             rating,
             label: doc.get("xmp:Label").map(|l| l.trim().to_string()).unwrap_or_default(),
             keywords,
             title: doc.get("dc:title").unwrap_or_default(),
             caption: doc.get("dc:description").unwrap_or_default(),
+            details: crate::photo_metadata::Values::read_details(doc),
+            capture_time: None,
+            location: None,
             settings,
             aspect,
         }
@@ -639,68 +868,396 @@ mod io {
         }
     }
 
-    /// The XMP Laika reads for a file: its sidecar if it has one, otherwise what's in the
-    /// file (its XMP packet plus IPTC and EXIF, which ImageIO maps into XMP).
+    #[cfg(target_os = "macos")]
+    fn read_png_packet(path: &Path) -> Result<Xmp, String> {
+        match crate::imaging::metadata_file::read(path)?.xmp {
+            Some(packet) => Xmp::parse(&packet),
+            None => Ok(xmp::read_embedded(path).unwrap_or_default()),
+        }
+    }
+
+    const FULL_SIDECAR: &str = "silverprint:ManagedSidecar";
+
+    fn sidecar_is_current(path: &Path, sidecar: &Path) -> bool {
+        let modified = |file: &Path| std::fs::metadata(file).and_then(|metadata| metadata.modified()).ok();
+        modified(sidecar) >= modified(path)
+    }
+
+    fn full_sidecar(doc: &Xmp) -> bool {
+        [FULL_SIDECAR, "xmp:Rating", "xmp:Label", "dc:subject", "lr:hierarchicalSubject",
+            "dc:creator", "dc:rights", "dc:title", "dc:description", "crs:HasSettings", "crs:Exposure2012"
+        ].into_iter().any(|property| doc.contains(property))
+    }
+
     pub fn read_packet(path: &Path) -> Result<Xmp, String> {
-        if let Store::Sidecar(sidecar) = store_for(path)
-            && let Some(doc) = read_sidecar(&sidecar)?
+        let (mut doc, _) = read_document(path, Placement::Automatic)?;
+        let (date, location) = corrections(path)?;
+        if let Some(date) = date { doc.set(CAPTURE_DATE, &date.xmp_date()); }
+        if let Some(location) = location {
+            for field in GPS_FIELDS { doc.clear_value(field); }
+            for (field, value) in gps_properties(location) { doc.set(field, &value); }
+        }
+        Ok(doc)
+    }
+
+    fn read_document(path: &Path, placement: Placement) -> Result<(Xmp, bool), String> {
+        let sidecar = sidecar_path(path);
+        if let Some(doc) = read_sidecar(&sidecar)?
+            && (matches!(store_for(path), Store::Sidecar(_)) || full_sidecar(&doc)
+                && (placement == Placement::Sidecar
+                    || placement == Placement::Automatic && sidecar_is_current(path, &sidecar)))
         {
-            return Ok(doc);
+            return Ok((doc, true));
         }
+        Ok((read_original_packet(path)?, false))
+    }
+
+    fn read_original_packet(path: &Path) -> Result<Xmp, String> {
         if !path.exists() {
             return Err("the file is missing".into());
         }
-        Ok(xmp::read_embedded(path).unwrap_or_default())
+        #[cfg(target_os = "macos")]
+        return match store_for(path) {
+            Store::Png => read_png_packet(path),
+            Store::Tiff => match xmp::read_embedded(path) {
+                Some(packet) => Ok(packet),
+                None => tiff_xmp::read(path)?.map_or_else(|| Ok(Xmp::new()), |packet| Xmp::parse(&packet)),
+            },
+            _ => Ok(xmp::read_embedded(path).unwrap_or_default()),
+        };
+        #[cfg(target_os = "linux")]
+        xmp::read_embedded(path)
     }
 
-    /// Read the managed fields from a photo's file, with the stamp to record.
+    fn aspect(path: &Path) -> Option<f32> {
+        let ratio = |(w, h): (u32, u32)| w as f32 / h.max(1) as f32;
+        #[cfg(target_os = "macos")]
+        return crate::imaging::macos::dimensions(path).map(ratio);
+        #[cfg(target_os = "linux")]
+        {
+            use image::{ImageDecoder, metadata::Orientation};
+            if crate::imaging::raw::is_raw(path)
+                && let Some(size) = crate::imaging::raw::dimensions(path)
+            {
+                return Some(ratio(size));
+            }
+            let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+            let (w, h) = decoder.dimensions();
+            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            let swapped = matches!(orientation, Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH);
+            Some(ratio(if swapped { (h, w) } else { (w, h) }))
+        }
+    }
+
+    /// Read the managed fields from a photo's file and sidecar.
     pub fn read(path: &Path, as_shot: Option<(f32, f32)>) -> Result<(Managed, String), String> {
-        let doc = read_packet(path)?;
-        // The original's shape, to read a crop in Lightroom's terms.
-        let aspect = crate::imaging::macos::dimensions(path).map_or(1.5, |(w, h)| w as f32 / h.max(1) as f32);
-        Ok((extract(&doc, as_shot, aspect), stamp(path)))
+        read_with(path, as_shot, WritePolicy::default())
     }
 
-    /// Write `m` into a photo's XMP, keeping everything else in the packet, then read it back
-    /// to check it landed. Returns the new stamp.
+    pub(crate) fn read_with(path: &Path, as_shot: Option<(f32, f32)>, policy: WritePolicy) -> Result<(Managed, String), String> {
+        let (doc, _) = read_document(path, policy.placement(path))?;
+        let (capture_time, location) = corrections(path)?;
+        let aspect = aspect(path).unwrap_or(1.5);
+        Ok((Managed { capture_time, location, ..extract(&doc, as_shot, aspect) }, stamp(path)))
+    }
+
+    fn embedded_corrections(path: &Path) -> Result<Option<SidecarXmp>, String> {
+        if matches!(store_for(path), Store::Sidecar(_)) { return Ok(None); }
+        crate::imaging::metadata_file::read(path)?.xmp
+            .map(|packet| SidecarXmp::parse(&packet)).transpose()
+    }
+
+    fn corrections(path: &Path) -> Result<(Option<CaptureTime>, Option<Location>), String> {
+        let sidecar = sidecar_path(path);
+        let sidecar_doc = capture_packet(&sidecar)?;
+        let embedded = embedded_corrections(path)?;
+        let (first, second) = if sidecar_is_current(path, &sidecar) {
+            (sidecar_doc.as_ref(), embedded.as_ref())
+        } else {
+            (embedded.as_ref(), sidecar_doc.as_ref())
+        };
+        let mut docs = [first, second].into_iter().flatten();
+        let date = docs.clone().find_map(sidecar_capture_time);
+        let location = docs.find_map(sidecar_location);
+        Ok((date, location))
+    }
+
+    fn capture_packet(path: &Path) -> Result<Option<SidecarXmp>, String> {
+        match std::fs::read(path) {
+            Ok(bytes) => SidecarXmp::parse(&bytes).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn sidecar_capture_time(doc: &SidecarXmp) -> Option<CaptureTime> {
+        CaptureTime::parse_metadata(&doc.get(CAPTURE_DATE)?)
+    }
+
+    const GPS_ORIGIN: &str = "silverprint:GPSOrigin";
+    const GPS_LAT: &str = "exif:GPSLatitude";
+    const GPS_LON: &str = "exif:GPSLongitude";
+    const GPS_ALT: &str = "exif:GPSAltitude";
+    const GPS_ALT_REF: &str = "exif:GPSAltitudeRef";
+    const GPS_DIRECTION: &str = "exif:GPSImgDirection";
+    const GPS_DIRECTION_REF: &str = "exif:GPSImgDirectionRef";
+
+    fn xmp_number(value: &str) -> Option<f64> {
+        let value = value.trim();
+        if let Some((num, den)) = value.split_once('/') {
+            let denominator = den.parse::<f64>().ok()?;
+            return (denominator != 0.0).then_some(num.parse::<f64>().ok()? / denominator);
+        }
+        value.parse().ok()
+    }
+
+    fn xmp_coordinate(value: &str) -> Option<f64> {
+        let value = value.trim();
+        let hemisphere = value.chars().last()?.to_ascii_uppercase();
+        if !matches!(hemisphere, 'N' | 'S' | 'E' | 'W') {
+            return xmp_number(value);
+        }
+        let mut parts = value[..value.len() - 1].split(',');
+        let deg = xmp_number(parts.next()?)?;
+        let min = parts.next().map(xmp_number).unwrap_or(Some(0.0))?;
+        let sec = parts.next().map(xmp_number).unwrap_or(Some(0.0))?;
+        let coordinate = deg.abs() + min / 60.0 + sec / 3600.0;
+        Some(if matches!(hemisphere, 'S' | 'W') { -coordinate } else { coordinate })
+    }
+
+    fn sidecar_location(doc: &SidecarXmp) -> Option<Location> {
+        use crate::geo::{Gps, Provenance};
+        let source = doc.get(GPS_ORIGIN).as_deref().and_then(Provenance::parse);
+        let gps = doc.get(GPS_LAT).as_deref().and_then(xmp_coordinate)
+            .zip(doc.get(GPS_LON).as_deref().and_then(xmp_coordinate))
+            .and_then(|(lat, lon)| Gps::new(lat, lon))
+            .map(|gps| gps.with_details(
+                doc.get(GPS_ALT).as_deref().and_then(xmp_number).map(|v| {
+                    if doc.get(GPS_ALT_REF).as_deref() == Some("1") { -v } else { v }
+                }),
+                doc.get(GPS_DIRECTION).as_deref().and_then(xmp_number),
+            ));
+        (source.is_some() || gps.is_some()).then_some(Location { gps, source: source.unwrap_or(Provenance::File) })
+    }
+
+    fn gps_properties(location: Location) -> Vec<(&'static str, String)> {
+        let mut fields = vec![(GPS_ORIGIN, location.source.id().into())];
+        let Some(gps) = location.gps else { return fields };
+        let coordinate = |at: f64, positive, negative| {
+            let degree = at.abs().floor();
+            let minutes = (at.abs() - degree) * 60.0;
+            let side = if at < 0.0 { negative } else { positive };
+            format!("{degree},{minutes:.12}{side}")
+        };
+        fields.push((GPS_LAT, coordinate(gps.lat, 'N', 'S')));
+        fields.push((GPS_LON, coordinate(gps.lon, 'E', 'W')));
+        if let Some(at) = gps.altitude {
+            fields.push((GPS_ALT, format!("{}/1000", (at.abs() * 1000.0).round())));
+            fields.push((GPS_ALT_REF, if at < 0.0 { "1" } else { "0" }.into()));
+        }
+        if let Some(at) = gps.direction {
+            fields.push((GPS_DIRECTION, format!("{}/1000", (at * 1000.0).round().min(359_999.0))));
+            fields.push((GPS_DIRECTION_REF, "T".into()));
+        }
+        fields
+    }
+
+    const GPS_FIELDS: [&str; 7] = [GPS_ORIGIN, GPS_LAT, GPS_LON, GPS_ALT, GPS_ALT_REF, GPS_DIRECTION, GPS_DIRECTION_REF];
+
+    pub(crate) fn write_corrections(path: &Path, edit: SidecarEdit, policy: WritePolicy) -> Result<String, String> {
+        let store = store_for(path);
+        let date_in_original = policy.can_embed_capture(path);
+        let gps_in_original = !matches!(store, Store::Sidecar(_)) && policy.placement(path) == Placement::Embedded;
+        let embedded = SidecarEdit {
+            date: if date_in_original { edit.date } else { None },
+            location: if gps_in_original { edit.location } else { None },
+        };
+        let sidecar = SidecarEdit {
+            date: if !date_in_original || sidecar_path(path).is_file() { edit.date } else { None },
+            location: if !gps_in_original || sidecar_path(path).is_file() { edit.location } else { None },
+        };
+        if embedded.date.is_some() || embedded.location.is_some() {
+            let current = read_original_packet(path)?;
+            let mut target = writable_packet(&store, &current);
+            update_corrections(&mut target, embedded);
+            save_packet(path, store, &target)?;
+            let back = embedded_corrections(path)?.ok_or("the original has no XMP after writing")?;
+            verify_corrections(&back, embedded)?;
+        }
+        if sidecar.date.is_some() || sidecar.location.is_some() {
+            write_sidecar_edit(path, sidecar)?;
+        }
+        Ok(stamp(path))
+    }
+
+    fn update_corrections(doc: &mut Xmp, edit: SidecarEdit) {
+        if let Some(date) = edit.date {
+            if let Some(date) = date { doc.set(CAPTURE_DATE, &date.xmp_date()); }
+            else { doc.clear_value(CAPTURE_DATE); }
+        }
+        if let Some(location) = edit.location {
+            for field in GPS_FIELDS { doc.clear_value(field); }
+            if let Some(location) = location {
+                for (field, value) in gps_properties(location) { doc.set(field, &value); }
+            }
+        }
+    }
+
+    /// Update corrections on the sidecar without touching the original.
+    pub(crate) fn write_sidecar_edit(path: &Path, edit: SidecarEdit) -> Result<String, String> {
+        if !path.exists() { return Err("the file is missing".into()); }
+        let sidecar = sidecar_path(path);
+        let existing = capture_packet(&sidecar)?;
+        if existing.is_none() && edit.date.flatten().is_none() && edit.location.flatten().is_none() {
+            return Ok(stamp(path));
+        }
+        let mut doc = existing.unwrap_or_else(|| {
+            if matches!(store_for(path), Store::Sidecar(_)) {
+                read_original_packet(path).ok()
+                    .and_then(|doc| SidecarXmp::parse(&doc.serialize()).ok()).unwrap_or_default()
+            } else {
+                SidecarXmp::new()
+            }
+        });
+        if let Some(date) = edit.date {
+            if let Some(date) = date { doc.set(CAPTURE_DATE, &date.xmp_date()); }
+            else { doc.clear_value(CAPTURE_DATE); }
+        }
+        if let Some(location) = edit.location {
+            for field in GPS_FIELDS { doc.clear_value(field); }
+            if let Some(location) = location {
+                for (field, value) in gps_properties(location) { doc.set(field, &value); }
+            }
+        }
+        write_atomically(&sidecar, &doc.serialize())?;
+        let saved = capture_packet(&sidecar)?.ok_or("the sidecar is missing after the write")?;
+        verify_corrections(&saved, edit)?;
+        Ok(stamp(path))
+    }
+
+    fn verify_corrections(saved: &SidecarXmp, edit: SidecarEdit) -> Result<(), String> {
+        if edit.date.is_some_and(|date| sidecar_capture_time(saved) != date) {
+            return Err("the XMP did not keep the capture time".into());
+        }
+        if let Some(expected) = edit.location {
+            let same = match (expected, sidecar_location(saved)) {
+                (None, None) => true,
+                (Some(a), Some(b)) if a.source == b.source => match (a.gps, b.gps) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.distance(b) < 0.000_001
+                        && near_gps_value(a.altitude, b.altitude)
+                        && near_gps_value(a.direction.map(|v| v.min(359.999)), b.direction),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !same { return Err("the XMP did not keep the location".into()); }
+        }
+        Ok(())
+    }
+
+    fn near_gps_value(a: Option<f64>, b: Option<f64>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => (a - b).abs() <= 0.001,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_capture_date(path: &Path, date: Option<CaptureTime>) -> Result<String, String> {
+        write_sidecar_edit(path, SidecarEdit { date: Some(date), location: None })
+    }
+
+    #[cfg(test)]
     pub fn write(path: &Path, m: &Managed, as_shot: Option<(f32, f32)>) -> Result<String, String> {
-        if !path.exists() {
-            return Err("the file is missing".into());
+        write_with(path, m, as_shot, WritePolicy::default()).map(|(stamp, _)| stamp)
+    }
+
+    /// Update the selected XMP groups and verify the packet in the chosen holder.
+    pub(crate) fn write_with(
+        path: &Path, m: &Managed, as_shot: Option<(f32, f32)>, policy: WritePolicy,
+    ) -> Result<(String, Managed), String> {
+        if !path.exists() { return Err("the file is missing".into()); }
+        let mut expected = Managed { aspect: aspect(path).unwrap_or(m.aspect), ..m.clone() };
+        let store = policy.store(path);
+        let current = match &store {
+            Store::Sidecar(sidecar) => match read_sidecar(sidecar)? {
+                Some(existing) => existing,
+                None => read_original_packet(path)?,
+            },
+            _ => read_original_packet(path)?,
+        };
+        #[cfg(target_os = "macos")]
+        let mut target = if store == Store::Tiff {
+            tiff_xmp::read(path)?.map_or_else(|| Ok(Xmp::new()), |packet| Xmp::parse(&packet))?
+        } else {
+            writable_packet(&store, &current)
+        };
+        #[cfg(target_os = "linux")]
+        let mut target = writable_packet(&store, &current);
+        if matches!(store, Store::Sidecar(_)) && !matches!(store_for(path), Store::Sidecar(_)) {
+            target.set(FULL_SIDECAR, "True");
         }
-        // Convert the crop with the file's own shape, as reading it back will.
-        let file_aspect = crate::imaging::macos::dimensions(path).map(|(w, h)| w as f32 / h.max(1) as f32);
-        let with_aspect = Managed { aspect: file_aspect.unwrap_or(m.aspect), ..m.clone() };
-        let m = &with_aspect;
-        match store_for(path) {
-            Store::Sidecar(sidecar) => {
-                let current = read_sidecar(&sidecar)?.unwrap_or_default();
-                let mut target = current.clone();
-                apply(&current, &mut target, m, as_shot);
-                write_atomically(&sidecar, &target.serialize())?;
-            }
-            store @ (Store::Jpeg | Store::Png) => {
-                let current = xmp::read_embedded(path).unwrap_or_default();
-                let mut target = if store == Store::Png { Xmp::delta_blank() } else { Xmp::delta() };
-                apply(&current, &mut target, m, as_shot);
-                xmp::embed(path, &target)?;
-            }
-            Store::Tiff => {
-                let current = match tiff_xmp::read(path)? {
-                    Some(packet) => Xmp::parse(&packet)?,
-                    None => Xmp::new(),
-                };
-                let mut target = current.clone();
-                apply(&current, &mut target, m, as_shot);
-                tiff_xmp::write(path, &target.serialize())?;
+        apply_with(&current, &mut target, &expected, as_shot, policy);
+        let mut details = crate::photo_metadata::Values::read_details(&current);
+        details.merge(&expected.details);
+        expected.details = details;
+        if let Some(previous) = current.list("lr:hierarchicalSubject") {
+            expected.keywords = preserve_keyword_paths(&previous, &expected.keywords);
+        }
+        if let Store::Sidecar(sidecar) = &store {
+            // Keep edits made by the capture-time and GPS writer, including in an older
+            // supplementary sidecar that is becoming a full metadata sidecar.
+            if let Some(authored) = capture_packet(sidecar)? {
+                for field in std::iter::once(CAPTURE_DATE).chain(GPS_FIELDS) {
+                    if let Some(value) = authored.get(field) { target.set(field, &value); }
+                }
             }
         }
-        let (back, stamp) = read(path, as_shot)?;
-        if !back.same_as(m) {
+        save_packet(path, store.clone(), &target)?;
+        let back = match store {
+            Store::Sidecar(sidecar) => read_sidecar(&sidecar)?.ok_or("the sidecar is missing after the write")?,
+            _ => read_original_packet(path)?,
+        };
+        let (capture_time, location) = corrections(path)?;
+        let back = Managed { capture_time, location, ..extract(&back, as_shot, expected.aspect) };
+        if !back.for_policy(policy).same_as(&expected.for_policy(policy)) {
+            #[cfg(test)]
+            eprintln!("XMP readback differs for {}\nExpected: {:?}\nRead back: {:?}", path.display(), expected, back);
             return Err("the file didn't keep the new metadata".into());
         }
-        Ok(stamp)
+        Ok((stamp(path), back))
     }
 
+    fn writable_packet(store: &Store, current: &Xmp) -> Xmp {
+        #[cfg(target_os = "macos")]
+        if *store == Store::Jpeg { return Xmp::delta(); }
+        let mut target = current.clone();
+        #[cfg(target_os = "linux")]
+        if !matches!(store, Store::Sidecar(_)) { target.keep_clear_values(); }
+        #[cfg(target_os = "macos")]
+        if *store == Store::Png { target.keep_clear_values(); }
+        target
+    }
+
+    fn save_packet(path: &Path, store: Store, target: &Xmp) -> Result<(), String> {
+        match store {
+            Store::Sidecar(sidecar) => write_atomically(&sidecar, &target.serialize()),
+            #[cfg(target_os = "macos")]
+            Store::Jpeg => xmp::embed(path, target),
+            #[cfg(target_os = "macos")]
+            Store::Tiff => tiff_xmp::write(path, &target.serialize()),
+            Store::Png => crate::imaging::metadata_file::write_xmp(path, &target.serialize()),
+            #[cfg(target_os = "linux")]
+            Store::Jpeg | Store::Tiff => crate::imaging::metadata_file::write_xmp(path, &target.serialize()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    use crate::imaging::metadata_file::atomic_write as write_atomically;
+
+    #[cfg(target_os = "macos")]
     fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write;
         let name = path.file_name().ok_or("bad path")?.to_string_lossy();
@@ -718,26 +1275,36 @@ mod io {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn read(_: &Path, _: Option<(f32, f32)>) -> Result<(Managed, String), String> {
-    Err("reading XMP needs macOS".into())
+    Err("Reading XMP is unavailable on this platform".into())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn write(_: &Path, _: &Managed, _: Option<(f32, f32)>) -> Result<String, String> {
-    Err("writing XMP needs macOS".into())
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn write_with(_: &Path, _: &Managed, _: Option<(f32, f32)>, _: WritePolicy) -> Result<(String, Managed), String> {
+    Err("Writing XMP is unavailable on this platform".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn read_with(path: &Path, as_shot: Option<(f32, f32)>, _: WritePolicy) -> Result<(Managed, String), String> {
+    read(path, as_shot)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn write_corrections(_: &Path, _: SidecarEdit, _: WritePolicy) -> Result<String, String> {
+    Err("Writing XMP is unavailable on this platform".into())
 }
 
 /// A photo's XMP as it is now, if its file changed since the last sync (`None` when the stamp is
 /// the same). The caller compares it with the catalog.
-pub fn changed_on_disk(path: &Path, sync: &Sync, as_shot: Option<(f32, f32)>) -> Result<Option<(Managed, String)>, String> {
+pub(crate) fn changed_on_disk(path: &Path, sync: &Sync, as_shot: Option<(f32, f32)>, policy: WritePolicy) -> Result<Option<(Managed, String)>, String> {
     if sync.stamp.as_deref() == Some(stamp(path).as_str()) {
         return Ok(None);
     }
-    read(path, as_shot).map(Some)
+    read_with(path, as_shot, policy).map(Some)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
     use crate::imaging::grading::{Part, Zone};
@@ -834,6 +1401,9 @@ mod tests {
             keywords: vec!["harbour".into(), "night".into()],
             title: "Harbour at dusk".into(),
             caption: "Long exposure from the pier".into(),
+            details: Default::default(),
+            capture_time: None,
+            location: None,
             settings,
             aspect: 1.5,
         }
@@ -949,6 +1519,60 @@ mod tests {
     }
 
     #[test]
+    fn catalog_and_xmp_round_trip_orientation_with_a_reflected_crop() {
+        use crate::imaging::orientation::Orientation;
+        let orientation = Orientation::Transverse;
+        let mut m = sample(None);
+        m.settings.crop = orientation.crop(m.settings.crop);
+        m.settings.orientation = orientation;
+        let catalog = crate::db::settings_to_json(&m.settings);
+        assert_eq!(crate::db::settings_from_json(&catalog), m.settings);
+        let mut target = Xmp::new();
+        apply(&Xmp::new(), &mut target, &m, None);
+        let restored = extract(&Xmp::parse(&target.serialize()).unwrap(), None, m.aspect);
+        assert!(m.same_as(&restored));
+        assert_eq!(restored.settings.orientation, orientation);
+        assert!(restored.settings.crop.angle < 0.0);
+        let mut cleared = target.clone();
+        apply(&target, &mut cleared, &Managed::default(), None);
+        assert_eq!(extract(&cleared, None, 1.5).settings.orientation, Orientation::Normal);
+    }
+
+    #[test]
+    fn point_colour_writes_and_clears_the_develop_xmp() {
+        use crate::imaging::point_colour::{PointColours, XMP_COLOURS};
+        let mut expected = Managed::default();
+        expected.settings.point_colours = PointColours::from_xmp(
+            &[crate::imaging::point_colour::tests::ORANGE.into()], &["0.15".into()],
+        ).unwrap();
+        let mut current = Xmp::new();
+        current.set("crs:LocalSaturation", "-45");
+        let mut saved = current.clone();
+        apply(&current, &mut saved, &expected, None);
+        let file = Xmp::parse(&saved.serialize()).unwrap();
+        assert!(extract(&file, None, 1.0).same_as(&expected));
+        assert_eq!(file.get("crs:LocalSaturation").as_deref(), Some("-45"));
+        let mut cleared = file.clone();
+        apply(&file, &mut cleared, &Managed::default(), None);
+        let read = Xmp::parse(&cleared.serialize()).unwrap();
+        assert!(extract(&read, None, 1.0).settings.point_colours.is_empty());
+        assert_eq!(read.list(XMP_COLOURS).unwrap()[0], ["-1.000000"; 19].join(", "));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jacket.jpg");
+        image::RgbImage::from_pixel(12, 8, image::Rgb([195, 30, 45])).save(&path).unwrap();
+        let policy = WritePolicy { jpeg: crate::metadata_policy::Placement::Sidecar, ..WritePolicy::default() };
+        write_with(&path, &expected, None, policy).unwrap();
+        assert_eq!(read_photo_point_colours(&path), expected.settings.point_colours);
+        write_with(&path, &Managed::default(), None, policy).unwrap();
+        assert!(read_photo_point_colours(&path).is_empty());
+
+        fn read_photo_point_colours(path: &Path) -> PointColours {
+            super::read(path, None).unwrap().0.settings.point_colours
+        }
+    }
+
+    #[test]
     fn unedited_photos_get_no_develop_settings() {
         let mut doc = Xmp::new();
         apply(&Xmp::new(), &mut doc, &Managed { rating: 2, ..Managed::default() }, None);
@@ -966,23 +1590,45 @@ mod tests {
         img.save(&jpeg).unwrap();
         let png = dir.join("b.png");
         img.save(&png).unwrap();
+        #[cfg(target_os = "macos")]
         let sips = |format: &str, out: &Path| {
             let status = std::process::Command::new("sips").args(["-s", "format", format]).arg(&jpeg).arg("--out").arg(out).output();
             assert!(status.unwrap().status.success());
         };
         let tiff = dir.join("c.tif");
-        sips("tiff", &tiff);
-        let heic = dir.join("d.heic");
-        sips("heic", &heic);
+        #[cfg(target_os = "macos")]
+        let sidecar_original = {
+            sips("tiff", &tiff);
+            let path = dir.join("d.heic");
+            sips("heic", &path);
+            path
+        };
+        #[cfg(target_os = "linux")]
+        let sidecar_original = {
+            img.save(&tiff).unwrap();
+            let path = dir.join("d.nef");
+            // A stand-in for a sidecar host. A separate test exercises a real camera DNG.
+            std::fs::copy(&tiff, &path).unwrap();
+            path
+        };
+        #[cfg(target_os = "macos")]
+        let pixels = |p: &Path| crate::imaging::macos::decode(p, None).unwrap().rgb;
+        #[cfg(target_os = "linux")]
+        let pixels = |p: &Path| image::load_from_memory(&std::fs::read(p).unwrap()).unwrap().into_rgb8().into_raw();
         std::fs::write(dir.join("d.xmp"), crate::imaging::xmp::tests::LIGHTROOM_SIDECAR).unwrap();
         let m = sample(None);
-        for path in [&jpeg, &png, &tiff, &heic] {
-            let before = crate::imaging::macos::decode(path, None).unwrap().rgb;
+        for path in [&jpeg, &png, &tiff, &sidecar_original] {
+            let before = pixels(path);
             let stamp = write(path, &m, None).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert_eq!(stamp, super::stamp(path));
             let (back, _) = read(path, None).unwrap();
-            assert!(back.same_as(&m), "{}: {back:?}", path.display());
-            assert_eq!(crate::imaging::macos::decode(path, None).unwrap().rgb, before, "{}", path.display());
+            let expected = if path == &sidecar_original {
+                Managed { keywords: vec!["Places|harbour".into(), "night".into()], ..m.clone() }
+            } else {
+                m.clone()
+            };
+            assert!(back.same_as(&expected), "{}: {back:?}", path.display());
+            assert_eq!(pixels(path), before, "{}", path.display());
             // A second write with fewer fields removes what was cleared.
             let cleared = Managed { title: String::new(), keywords: vec![], label: String::new(), ..m.clone() };
             write(path, &cleared, None).unwrap();
@@ -1053,13 +1699,18 @@ mod tests {
         let samples = PathBuf::from(std::env::var("RAW_SAMPLES").expect("set RAW_SAMPLES"));
         let dir = temp_dir("dng");
         let path = dir.join("pentax.dng");
-        std::fs::copy(samples.join("pentax.dng"), &path).unwrap();
-        let exif = crate::imaging::macos::camera_info(&path);
+        let fixture = samples.join("pentax-k1m2.dng");
+        let fixture = if fixture.is_file() { fixture } else { samples.join("pentax.dng") };
+        std::fs::copy(fixture, &path).unwrap();
+        let exif = crate::ingest::probe(&path).unwrap().exif;
         let as_shot = crate::imaging::raw::as_shot(&path);
-        let m = sample(as_shot);
+        let mut m = sample(as_shot);
+        m.details = read(&path, as_shot).unwrap().0.details;
         write(&path, &m, as_shot).unwrap();
-        assert!(read(&path, as_shot).unwrap().0.same_as(&m));
-        assert_eq!(crate::imaging::macos::camera_info(&path), exif);
+        let actual = read(&path, as_shot).unwrap().0;
+        assert!(actual.same_as(&m), "Camera DNG readback differed: {actual:?}");
+        let back = crate::ingest::probe(&path).unwrap().exif;
+        assert_eq!((back.camera, back.lens, back.dimensions, back.iso), (exif.camera, exif.lens, exif.dimensions, exif.iso));
         assert!(crate::imaging::raw::decode(&path, Some(600)).is_ok());
         assert!(!dir.join("pentax.xmp").exists());
         std::fs::remove_dir_all(dir).ok();
@@ -1087,5 +1738,132 @@ mod iptc_tests {
         assert_eq!((m.title.as_str(), m.caption.as_str()), ("Glacier lagoon", "Ice at dawn"));
         assert_eq!(m.keywords, ["ice", "Iceland"]);
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn gps_sidecar_round_trips_and_preserves_camera_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("photo.jpg");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([62, 101, 170])).save(&path).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let gps = crate::geo::Gps::new(64.1466, -21.9426).unwrap().with_details(Some(-3.0), Some(14.5));
+    let location = Location { gps: Some(gps), source: crate::geo::Provenance::Gpx };
+    write_sidecar_edit(&path, SidecarEdit { date: None, location: Some(Some(location)) }).unwrap();
+    let read_back = read(&path, None).unwrap().0.location.unwrap();
+    assert_eq!(read_back.source, location.source);
+    let at = read_back.gps.unwrap();
+    assert!(at.distance(gps) < 0.000_001);
+    assert_eq!((at.altitude, at.direction), (gps.altitude, gps.direction));
+    let removed = Location { gps: None, source: crate::geo::Provenance::User };
+    write_sidecar_edit(&path, SidecarEdit { date: None, location: Some(Some(removed)) }).unwrap();
+    assert_eq!(read(&path, None).unwrap().0.location, Some(removed));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_embeds_and_camera_raw_keeps_a_lightroom_sidecar() {
+        let temp = tempfile::tempdir().unwrap();
+        let jpeg = temp.path().join("harbour.jpg");
+        let raw = temp.path().join("harbour.nef");
+        image::RgbImage::from_pixel(56, 48, image::Rgb([33, 81, 135])).save(&jpeg).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/welcome-samples/Frozen-harbor.nef");
+        std::fs::copy(fixture, &raw).unwrap();
+        let raw_bytes = std::fs::read(&raw).unwrap();
+        let pixels = image::open(&jpeg).unwrap().into_rgb8();
+        let mut managed = Managed { rating: 4, label: "Yellow".into(),
+            keywords: vec!["Places|Iceland|Harbour".into()], ..Default::default() };
+        managed.settings.set(Param::Exposure, 0.75);
+        let policy = WritePolicy { jpeg: Placement::Embedded, ..Default::default() };
+        write_with(&jpeg, &managed, None, policy).unwrap();
+        write_with(&raw, &managed, None, policy).unwrap();
+        let embedded = crate::imaging::metadata_file::read(&jpeg).unwrap().xmp.unwrap();
+        let sidecar = sidecar_path(&raw);
+        let raw_xmp = std::fs::read(&sidecar).unwrap();
+        for bytes in [&embedded, &raw_xmp] {
+            let packet = crate::imaging::sidecar_xmp::Xmp::parse(bytes).unwrap();
+            assert_eq!(packet.get("xmp:Rating").as_deref(), Some("4"));
+            assert_eq!(packet.get("crs:Exposure2012").as_deref(), Some("+0.75"));
+            assert_eq!(packet.list("lr:hierarchicalSubject").unwrap(), ["Places|Iceland|Harbour"]);
+        }
+        assert_eq!(sidecar.file_name().unwrap(), "harbour.xmp");
+        assert!(!sidecar_path(&jpeg).exists());
+        assert_eq!(image::open(&jpeg).unwrap().into_rgb8(), pixels);
+        assert_eq!(std::fs::read(&raw).unwrap(), raw_bytes);
+
+        // The desktop runners also provide an independent XMP reader.
+        for path in [&jpeg, &sidecar] {
+            if let Ok(output) = std::process::Command::new("exiftool")
+                .args(["-s3", "-XMP-xmp:Rating", "-XMP-crs:Exposure2012"]).arg(path).output()
+            {
+                assert!(output.status.success(), "{:?}", output);
+                let values = String::from_utf8_lossy(&output.stdout);
+                let mut lines = values.lines();
+                assert_eq!(lines.next(), Some("4"), "{values}");
+                assert_eq!(lines.next().and_then(|line| line.parse::<f64>().ok()), Some(0.75), "{values}");
+                println!("ExifTool read the XMP rating and Camera Raw exposure from {}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn storage_and_field_choices_preserve_existing_metadata() {
+        use crate::metadata_policy::KeywordStyle;
+        use crate::photo_metadata::Field;
+
+        let temp = tempfile::tempdir().unwrap();
+        for (extension, format) in [("jpg", image::ImageFormat::Jpeg), ("png", image::ImageFormat::Png),
+            ("tiff", image::ImageFormat::Tiff), ("dng", image::ImageFormat::Tiff)]
+        {
+            let photo = temp.path().join(format!("still.{extension}"));
+            image::RgbImage::from_pixel(24, 20, image::Rgb([18, 51, 89])).save_with_format(&photo, format).unwrap();
+            let mut original = Managed { rating: 5, label: "Blue".into(),
+                keywords: vec!["Places|Old".into()], ..Default::default() };
+            original.details.insert(Field::City, "Reykjavík".into());
+            original.settings.set(Param::Exposure, 0.5);
+            write_with(&photo, &original, None, WritePolicy::default()).unwrap();
+            let bytes = std::fs::read(&photo).unwrap();
+            let mut changed = Managed { title: "New title".into(),
+                keywords: vec!["Places|New".into()], ..Default::default() };
+            changed.details.insert(Field::City, "Do not write".into());
+            let policy = WritePolicy {
+                jpeg: Placement::Sidecar, png: Placement::Sidecar, tiff: Placement::Sidecar, dng: Placement::Sidecar,
+                ratings: false, develop: false, location: false, keyword_style: KeywordStyle::Slash, ..Default::default()
+            };
+            write_with(&photo, &changed, None, policy).unwrap();
+            let packet = crate::imaging::sidecar_xmp::Xmp::parse(&std::fs::read(sidecar_path(&photo)).unwrap()).unwrap();
+            assert_eq!(packet.list("dc:subject").unwrap(), ["Places/New"]);
+            assert_eq!(packet.list("lr:hierarchicalSubject").unwrap(), ["Places|New"]);
+            let (back, _) = read_with(&photo, None, policy).unwrap();
+            assert_eq!((back.rating, back.label.as_str(), back.title.as_str()), (5, "Blue", "New title"));
+            assert_eq!(back.settings.get(Param::Exposure), 0.5);
+            assert_eq!(back.details.get(Field::City), Some("Reykjavík"));
+            assert_eq!(back.keywords, ["Places|New"]);
+            assert_eq!(std::fs::read(&photo).unwrap(), bytes, "{extension} writes only its sidecar");
+        }
+    }
+
+    #[test]
+    fn opting_in_embeds_the_corrected_capture_time_and_gps() {
+        use crate::geo::{Gps, Provenance};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clock.jpg");
+        image::RgbImage::from_pixel(24, 20, image::Rgb([34, 67, 89])).save(&path).unwrap();
+        let date = CaptureTime::parse_metadata("2026-06-17T15:43:26+02:00").unwrap();
+        let gps = Location { gps: Gps::new(48.5, -3.25), source: Provenance::User };
+        let policy = WritePolicy { jpeg: Placement::Embedded, embed_capture: true, ..Default::default() };
+        write_corrections(&path, SidecarEdit { date: Some(Some(date)), location: Some(Some(gps)) }, policy).unwrap();
+        assert!(!sidecar_path(&path).exists());
+        let embedded = crate::imaging::metadata_file::read(&path).unwrap().xmp.unwrap();
+        let packet = crate::imaging::sidecar_xmp::Xmp::parse(&embedded).unwrap();
+        assert_eq!(packet.get("exif:DateTimeOriginal").as_deref(), Some("2026-06-17T15:43:26+02:00"));
+        let (read, _) = read_with(&path, None, policy).unwrap();
+        assert_eq!((read.capture_time, read.location), (Some(date), Some(gps)));
     }
 }

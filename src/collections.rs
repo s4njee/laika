@@ -23,7 +23,7 @@ use crate::ui::{self, icon, layout, list_row, numeric, palette, theme};
 /// Photos on their way from the grid to a collection.
 #[derive(Clone, Debug)]
 pub struct DraggedPhotos {
-    pub ids: Vec<PhotoId>,
+    pub ids: std::rc::Rc<[PhotoId]>,
 }
 
 /// A collection on its way into a set.
@@ -63,7 +63,9 @@ impl DraggedPhotos {
 #[derive(Clone, Debug, PartialEq)]
 enum Pending {
     /// A new collection (or set) inside this set.
-    New { set: bool, parent: Option<String> },
+    New { set: bool, parent: Option<String>, photos: Vec<PhotoId> },
+    /// A new album of these photos, inside this set.
+    NewAlbum { parent: Option<String>, photos: Vec<PhotoId> },
     Rename(String),
     Delete(String),
 }
@@ -81,6 +83,7 @@ pub fn new_collection_items() -> Vec<MenuItem> {
         MenuItem::new("new-collection", "Create collection…"),
         MenuItem::new("new-smart", "Create smart collection…"),
         MenuItem::new("new-set", "Create collection set…"),
+        MenuItem::new("new-album", "Create album…"),
     ]
 }
 
@@ -94,7 +97,7 @@ impl Laika {
         self.catalog_dirty = true;
         self.save_now(cx);
         // What is showing may have gained or lost photos.
-        let visible = self.visible_photos();
+        let visible = self.selectable_order();
         if !visible.is_empty() {
             let mut active = self.selected;
             self.selection.retain_visible(&mut active, &visible);
@@ -111,9 +114,13 @@ impl Laika {
     pub(crate) fn create_collection_of_kind(&mut self, kind: &str, parent: Option<String>, cx: &mut Context<Self>) {
         match kind {
             "new-smart" => self.new_smart_collection(parent, cx),
+            "new-album" => {
+                let photos = if self.has_photos() { self.selected_photos() } else { Vec::new() };
+                self.begin_album(parent, photos, cx);
+            }
             "new-collection" | "new-set" => {
                 let set = kind == "new-set";
-                self.collections_panel.pending = Some(Pending::New { set, parent });
+                self.collections_panel.pending = Some(Pending::New { set, parent, photos: Vec::new() });
                 self.ask_about_collection(false, if set { "Collection set" } else { "Collection" }.into(), cx);
             }
             _ => {}
@@ -122,15 +129,52 @@ impl Laika {
 
     /// ⌘N in the Library: a new collection, beside the one showing (inside its set, if any).
     pub fn new_collection(&mut self, cx: &mut Context<Self>) {
-        let parent = match &self.source {
+        self.create_collection_of_kind("new-collection", self.collection_parent(), cx);
+    }
+
+    fn collection_parent(&self) -> Option<String> {
+        match &self.source {
             Source::Collection(id) => self.catalog.collection(id).and_then(|c| if c.set { Some(c.id.clone()) } else { c.parent.clone() }),
             _ => None,
-        };
-        self.create_collection_of_kind("new-collection", parent, cx);
+        }
+    }
+
+    pub(crate) fn new_collection_from_photos(&mut self, name: String, photos: Vec<PhotoId>, cx: &mut Context<Self>) {
+        if self.history_dialog.is_none() && !photos.is_empty() {
+            self.collections_panel.pending = Some(Pending::New { set: false, parent: self.collection_parent(), photos });
+            self.ask_about_collection(false, name, cx);
+        }
+    }
+
+    /// A new album of the selected photos, in the order shown, beside the collection showing.
+    pub(crate) fn new_album_from_selection(&mut self, cx: &mut Context<Self>) {
+        if self.has_photos() {
+            self.create_collection_of_kind("new-album", self.collection_parent(), cx);
+        }
+    }
+
+    pub(crate) fn new_empty_album(&mut self, cx: &mut Context<Self>) {
+        self.begin_album(None, Vec::new(), cx);
+    }
+
+    pub(crate) fn new_album_from_picks(&mut self, cx: &mut Context<Self>) {
+        let photos: Vec<_> = self.catalog.photos().iter()
+            .filter(|photo| photo.picked())
+            .map(|photo| photo.id)
+            .collect();
+        if !photos.is_empty() {
+            self.begin_album(self.collection_parent(), photos, cx);
+        }
+    }
+
+    fn begin_album(&mut self, parent: Option<String>, photos: Vec<PhotoId>, cx: &mut Context<Self>) {
+        self.collections_panel.pending = Some(Pending::NewAlbum { parent, photos });
+        self.ask_about_collection(false, "Album".into(), cx);
     }
 
     pub(crate) fn collection_dialog_title(&self) -> String {
         match &self.collections_panel.pending {
+            Some(Pending::NewAlbum { .. }) => "New album".into(),
             Some(Pending::New { set: true, .. }) => "New collection set".into(),
             Some(Pending::New { .. }) => "New collection".into(),
             Some(Pending::Rename(_)) => "Rename collection".into(),
@@ -146,19 +190,52 @@ impl Laika {
     /// The name dialog was confirmed.
     pub(crate) fn finish_collection_name(&mut self, name: &str, cx: &mut Context<Self>) {
         match self.collections_panel.pending.take() {
-            Some(Pending::New { set, parent }) => {
+            Some(Pending::New { set, parent, mut photos }) => {
+                let before = self.catalog_before();
                 let id = self.catalog.create_collection(name, parent.as_deref(), set, None);
+                photos.retain(|&id| self.catalog.contains(id));
+                if !photos.is_empty() {
+                    self.catalog.add_to_collection(&id, &photos);
+                }
                 if let Some(parent) = &parent {
                     self.collections_panel.collapsed.remove(parent);
                 }
                 // A new collection with photos selected in a grid elsewhere is usually made
                 // to put them in: it becomes the target, as Lightroom offers.
                 let made = self.catalog.collection(&id).map(|c| c.name.clone()).unwrap_or_default();
+                self.record_catalog(before, if set { "create collection set" } else { "create collection" });
                 self.collections_changed(cx);
                 self.show_notice(format!("Created {} “{made}”", if set { "the set" } else { "the collection" }), cx);
             }
+            Some(Pending::NewAlbum { parent, photos: members }) => {
+                let before = self.catalog_before();
+                let id = self.catalog.create_album(name, parent.as_deref(), &members);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Some(name) = self.catalog_setting(&crate::settings::ALBUM_ENCODING_PRESET)
+                    && let Some(preset) = crate::album::output::available_presets(&crate::export::presets_path())
+                        .find(|preset| preset.name == name)
+                    && let Some(album) = self.catalog.albums.get_mut(&id)
+                {
+                    album.output = preset.settings;
+                }
+                if let Some(parent) = &parent {
+                    self.collections_panel.collapsed.remove(parent);
+                }
+                let made = self.catalog.collection(&id).map(|c| c.name.clone()).unwrap_or_default();
+                let count = self.catalog.albums.get(&id).map_or(0, |album| album.cells.len());
+                self.record_catalog(before, "create album");
+                self.remember_album(&id);
+                if self.module == crate::app::Module::Album {
+                    self.album_workspace.filter = Default::default();
+                }
+                self.collections_changed(cx);
+                let what = if count == 0 { String::new() } else { format!(" with {}", photos(count)) };
+                self.show_notice(format!("Created the album “{made}”{what}"), cx);
+            }
             Some(Pending::Rename(id)) => {
+                let before = self.catalog_before();
                 if let Some(name) = self.catalog.rename_collection(&id, name) {
+                    self.record_catalog(before, "rename collection");
                     self.collections_changed(cx);
                     self.show_notice(format!("Renamed to “{name}”"), cx);
                 }
@@ -187,7 +264,9 @@ impl Laika {
             }
             _ => false,
         };
+        let before = self.catalog_before();
         let gone = self.catalog.delete_collection(&id);
+        self.record_catalog(before, "delete collection");
         if showing_it {
             self.set_source(Source::All, cx);
         }
@@ -222,6 +301,8 @@ impl Laika {
             items.extend(new_collection_items());
         } else if collection.smart.is_some() {
             items.push(MenuItem::new("edit-smart", "Edit smart collection…"));
+        } else if self.catalog.albums.get(id).is_some() {
+            items.push(MenuItem::new("duplicate-album", "Duplicate album"));
         } else {
             let is_target = self.catalog.target.as_deref() == Some(id);
             items.push(MenuItem::new("target", if is_target { "Stop using as target collection" } else { "Set as target collection" }));
@@ -234,8 +315,9 @@ impl Laika {
 
     pub(crate) fn collection_menu_chosen(&mut self, id: &str, item: &str, cx: &mut Context<Self>) {
         match item {
-            "new-collection" | "new-smart" | "new-set" => self.create_collection_of_kind(item, Some(id.to_string()), cx),
+            "new-collection" | "new-smart" | "new-set" | "new-album" => self.create_collection_of_kind(item, Some(id.to_string()), cx),
             "edit-smart" => self.edit_smart_collection(id, cx),
+            "duplicate-album" => self.duplicate_album(id, cx),
             "target" => self.toggle_target_collection(id, cx),
             "rename" => self.rename_collection_dialog(id, cx),
             "delete" => self.delete_collection_dialog(id, cx),
@@ -244,11 +326,21 @@ impl Laika {
         }
     }
 
+    fn duplicate_album(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.catalog_before();
+        let Some(copy) = self.catalog.duplicate_album(id) else { return };
+        self.record_catalog(before, "duplicate album");
+        self.collections_changed(cx);
+        let name = self.catalog.collection(&copy).map(|c| c.name.clone()).unwrap_or_default();
+        self.show_notice(format!("Duplicated as “{name}”"), cx);
+    }
+
     /// Make a collection the one B works on, or (if it is already) give that back to the
     /// Quick collection.
     pub fn toggle_target_collection(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(collection) = self.catalog.collection(id).filter(|c| c.takes_photos()) else { return };
         let name = collection.name.clone();
+        let before = self.catalog_before();
         if self.catalog.target.as_deref() == Some(id) {
             self.catalog.target = None;
             self.show_notice("B adds to the Quick collection again", cx);
@@ -256,6 +348,7 @@ impl Laika {
             self.catalog.target = Some(id.to_string());
             self.show_notice(format!("“{name}” is the target collection: B adds to it"), cx);
         }
+        self.record_catalog(before, "target collection");
         self.collections_changed(cx);
     }
 
@@ -267,6 +360,7 @@ impl Laika {
         };
         let ids = self.targets();
         let inside = self.catalog.collection(&id).is_some_and(|c| c.members.contains(&self.selected));
+        let before = self.catalog_before();
         let text = if inside {
             let n = self.catalog.remove_from_collection(&id, &ids);
             format!("Removed {} from {name}", photos(n))
@@ -274,6 +368,7 @@ impl Laika {
             let n = self.catalog.add_to_collection(&id, &ids);
             format!("Added {} to {name}", photos(n))
         };
+        self.record_catalog(before, "collection membership");
         self.collections_changed(cx);
         self.show_notice(text, cx);
     }
@@ -281,7 +376,9 @@ impl Laika {
     /// Put photos into a collection: the hover button, or a drop from the grid.
     pub fn add_photos_to_collection(&mut self, id: &str, ids: &[PhotoId], cx: &mut Context<Self>) {
         let Some(name) = self.catalog.collection(id).filter(|c| c.takes_photos()).map(|c| c.name.clone()) else { return };
+        let before = self.catalog_before();
         let added = self.catalog.add_to_collection(id, ids);
+        self.record_catalog(before, "add photos to collection");
         self.collections_changed(cx);
         let text = match (added, ids.len() - added) {
             (0, _) => format!("Already in {name}"),
@@ -293,7 +390,9 @@ impl Laika {
 
     /// Put a collection into a set, or back at the top.
     pub fn move_collection(&mut self, id: &str, parent: Option<&str>, cx: &mut Context<Self>) {
+        let before = self.catalog_before();
         if self.catalog.move_collection(id, parent) {
+            self.record_catalog(before, "move collection");
             if let Some(parent) = parent {
                 self.collections_panel.collapsed.remove(parent);
             }
@@ -310,7 +409,7 @@ impl Laika {
 
     /// What a grid cell hands over when it is dragged: the selection it is part of, or itself.
     pub(crate) fn dragged_from(&self, id: PhotoId) -> DraggedPhotos {
-        DraggedPhotos { ids: if self.is_selected(id) { self.selected_photos() } else { vec![id] } }
+        DraggedPhotos { ids: if self.is_selected(id) { self.selected_order() } else { std::rc::Rc::from([id]) } }
     }
 
     // ---------------------------------------------------------------- the panel
@@ -350,7 +449,7 @@ impl Laika {
         let Some(collection) = self.catalog.collection(id).cloned() else { return div().into_any_element() };
         let source = Source::Collection(id.to_string());
         let selected = self.source == source;
-        let count = self.catalog.count(&source);
+        let count = self.source_count(&source);
         let (set, smart, takes) = (collection.set, collection.smart.is_some(), collection.takes_photos());
         let is_target = self.catalog.target.as_deref() == Some(id);
         let open = !self.collections_panel.collapsed.contains(id);
@@ -358,7 +457,7 @@ impl Laika {
         let name = collection.name.clone();
         // A collection you can add to offers that on hover.
         let add_button = takes.then(|| {
-            let n = self.selected_photos().len();
+            let n = self.selected_count();
             let tip = if n == 1 { "Add the selected photo".to_string() } else { format!("Add the {n} selected photos") };
             let (target, key) = (id.clone(), id.clone());
             div().invisible().group_hover("source-row", |s| s.visible()).child(
@@ -398,10 +497,13 @@ impl Laika {
                     this.toggle_set(&toggled, cx);
                 }))
         });
+        let album = self.catalog.albums.get(&id).is_some();
         let glyph = if set {
             Some(Icon::Folder)
         } else if smart {
             Some(Icon::Sliders)
+        } else if album {
+            Some(Icon::Gallery)
         } else {
             None
         };

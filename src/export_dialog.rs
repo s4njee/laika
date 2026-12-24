@@ -10,13 +10,16 @@
 //! using the app, to save where they like. The dialog leaves out what can't apply there: where
 //! the files go and what happens afterwards, TIFF and originals, metadata and watermarks.
 
+mod frame;
+mod preview;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_pre::{
-    AppContext, Context, Entity, FontWeight, IntoElement, PathPromptOptions, Render, Subscription, Task, WeakEntity,
+    AppContext, Context, Div, Entity, FontWeight, IntoElement, PathPromptOptions, Render, Subscription, Task, WeakEntity,
     Window, div, prelude::*, px,
 };
 use mkit::button::{Button, Size as ButtonSize, Variant as ButtonVariant};
@@ -72,7 +75,6 @@ fn text(placeholder: &str, value: &str, cx: &mut Context<ExportPanel>) -> Entity
     })
 }
 
-const FILE_TYPES: [(&str, &str); 4] = [("jpeg", "JPEG"), ("png", "PNG"), ("tiff", "TIFF"), ("original", "Original")];
 const SPACES: [(&str, &str); 4] = [("srgb", "sRGB"), ("p3", "Display P3"), ("adobe-rgb", "Adobe RGB (1998)"), ("prophoto", "ProPhoto RGB")];
 const DEPTHS: [(&str, &str); 2] = [("8", "8 bits/component"), ("16", "16 bits/component")];
 const EXISTING: [(&str, &str); 3] = [("unique", "Choose a new name"), ("overwrite", "Overwrite without warning"), ("skip", "Skip")];
@@ -95,12 +97,13 @@ const CORNERS: [(&str, &str); 5] = [
     ("top-left", "Top left"),
     ("centre", "Centre"),
 ];
-const AFTER: [(&str, &str); 3] = [("nothing", "Do nothing"), ("finder", "Show in Finder"), ("open", "Open in application…")];
+const AFTER: [(&str, &str); 3] = [("nothing", "Do nothing"), ("finder", crate::file_manager::LABEL), ("open", "Open in application…")];
 
 /// The dialog's content.
 pub struct ExportPanel {
     app: WeakEntity<Laika>,
     count: usize,
+    clips: usize,
     presets: Presets,
     tree: Entity<Tree>,
     _tree_subscription: Subscription,
@@ -109,14 +112,20 @@ pub struct ExportPanel {
     watermark_image: Option<PathBuf>,
     open_app: Option<PathBuf>,
     problem: Option<String>,
+    preview_task: Option<Task<()>>,
+    preview_result: Option<(preview::Key, Result<preview::Preview, String>)>,
     folder: Entity<TextField>,
     subfolder: Entity<TextField>,
     existing: Entity<Select>,
     template: Entity<Select>,
+    template_input: Entity<TextField>,
     custom_text: Entity<TextField>,
     start_number: Entity<ScrubbableNumberField>,
     file_type: Entity<Select>,
+    video_preset: Entity<Select>,
+    hdr_gain_map: Entity<Checkbox>,
     quality: Entity<ScrubbableNumberField>,
+    lossless: Entity<Checkbox>,
     limit_on: Entity<Checkbox>,
     limit_kb: Entity<ScrubbableNumberField>,
     color_space: Entity<Select>,
@@ -126,6 +135,7 @@ pub struct ExportPanel {
     resize_a: Entity<ScrubbableNumberField>,
     resize_b: Entity<ScrubbableNumberField>,
     dont_enlarge: Entity<Checkbox>,
+    framing: frame::Controls,
     sharpen_on: Entity<Checkbox>,
     sharpen_for: Entity<Select>,
     sharpen_amount: Entity<Select>,
@@ -145,7 +155,7 @@ pub struct ExportPanel {
 fn tree_nodes(presets: &Presets) -> Vec<TreeNode> {
     let leaf = |p: &export::Preset| TreeNode::leaf(format!("{PRESET}{}", p.name), p.name.clone());
     // A preset for a file type that can't be made here would export another under its name.
-    let offered = |p: &&export::Preset| host::FILES || p.settings.file_type.handed_back();
+    let offered = |p: &&export::Preset| p.settings.file_type.offered();
     vec![
         TreeNode::branch("builtin", "Laika presets", export::builtin_presets().iter().filter(offered).map(leaf).collect()),
         TreeNode::branch("user", "User presets", presets.user.iter().map(leaf).collect()),
@@ -153,20 +163,27 @@ fn tree_nodes(presets: &Presets) -> Vec<TreeNode> {
 }
 
 impl ExportPanel {
-    fn new(app: WeakEntity<Laika>, count: usize, presets: Presets, cx: &mut Context<Self>) -> Self {
-        // Start from the last export, as Lightroom does.
-        let mut first = export::builtin_presets().remove(0);
-        first.settings = first.settings.offered();
-        let chosen = presets.previous.is_none().then(|| first.clone());
-        let s = presets.previous.clone().map_or(first.settings, ExportSettings::offered);
-        let file_types: Vec<(&str, &str)> =
-            FILE_TYPES.into_iter().filter(|(id, _)| host::FILES || FileType::from_id(id).handed_back()).collect();
+    fn new(
+        app: WeakEntity<Laika>,
+        count: usize,
+        clips: usize,
+        presets: Presets,
+        (chosen, s): (Option<export::Preset>, ExportSettings),
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let clips_only = count == clips && clips > 0;
+        let file_types: Vec<_> = if clips_only {
+            vec![("jpeg", "Rendered Clip"), ("original", "Original")]
+        } else {
+            FileType::ALL.into_iter().filter(|kind| kind.offered()).map(|kind| (kind.id(), kind.label())).collect()
+        };
+        let file_type = if clips_only && s.file_type != FileType::Original { FileType::Jpeg } else { s.file_type };
         let (tree, tree_subscription) = Self::make_tree(&presets, cx);
         let resize = s.resize.unwrap_or(Resize::LongEdge(2048));
         let (mode, a, b) = resize_parts(resize);
         let (sharpen_for, amount) = s.sharpen.unwrap_or((SharpenFor::Screen, SharpenAmount::Standard));
         let templates: Vec<(&str, &str)> = TEMPLATES.iter().map(|(label, t)| (*t, *label)).collect();
-        let template = if TEMPLATES.iter().any(|(_, t)| *t == s.template) { s.template.as_str() } else { "{name}" };
+        let template = if TEMPLATES.iter().any(|(_, t)| *t == s.template) { s.template.as_str() } else { "" };
         let watermark_text = match &s.watermark {
             Watermark::Text(t) => t.clone(),
             _ => String::new(),
@@ -174,6 +191,7 @@ impl ExportPanel {
         let panel = ExportPanel {
             app,
             count,
+            clips,
             tree,
             _tree_subscription: tree_subscription,
             chosen,
@@ -183,23 +201,31 @@ impl ExportPanel {
             },
             open_app: s.open_app.clone(),
             problem: None,
+            preview_task: None,
+            preview_result: None,
             folder: text("Folder", &s.folder.to_string_lossy(), cx),
             subfolder: text("No subfolder", &s.subfolder, cx),
             existing: select("Existing files", &EXISTING, s.existing.id(), cx),
             template: select("File naming", &templates, template, cx),
+            template_input: text("Filename template", &s.template, cx),
             custom_text: text("Custom text", &s.custom_text, cx),
             start_number: number("Start number", s.start_number as f64, 1.0, 999_999.0, 1.0, cx),
-            file_type: select("Image format", &file_types, s.file_type.id(), cx),
+            file_type: select(if clips_only { "Output format" } else { "Image format" }, &file_types, file_type.id(), cx),
+            video_preset: select("Video preset", &crate::video::Preset::ALL.map(|preset| (preset.id(), preset.label())),
+                s.video_preset.unwrap_or_default().id(), cx),
+            hdr_gain_map: cx.new(|_| Checkbox::new("Include HDR gain map", s.gain_map())),
             quality: number("Quality", s.quality as f64, 0.0, 100.0, 1.0, cx),
+            lossless: cx.new(|_| Checkbox::new("Lossless compression", s.lossless)),
             limit_on: cx.new(|_| Checkbox::new("Limit file size to", s.size_limit_kb.is_some())),
             limit_kb: number("File size limit in KB", s.size_limit_kb.unwrap_or(500) as f64, 10.0, 100_000.0, 10.0, cx),
-            color_space: select("Colour space", &SPACES, s.color_space.id(), cx),
+            color_space: select(crate::strings::text(cx, "Colour space"), &SPACES, s.color_space.id(), cx),
             depth: select("Bit depth", &DEPTHS, if s.sixteen_bit { "16" } else { "8" }, cx),
             resize_on: cx.new(|_| Checkbox::new("Resize to fit", s.resize.is_some())),
             resize_mode: select("Resize to fit", &RESIZE_MODES, mode, cx),
             resize_a: number("Size", a, 0.1, 30_000.0, 1.0, cx),
             resize_b: number("Height", b, 1.0, 30_000.0, 1.0, cx),
             dont_enlarge: cx.new(|_| Checkbox::new("Don't enlarge", s.dont_enlarge)),
+            framing: frame::Controls::new(s.framing, cx),
             sharpen_on: cx.new(|_| Checkbox::new("Sharpen for", s.sharpen.is_some())),
             sharpen_for: select("Sharpen for", &SHARPEN_FOR, sharpen_for_id(sharpen_for), cx),
             sharpen_amount: select("Amount", &AMOUNTS, amount_id(amount), cx),
@@ -229,12 +255,102 @@ impl ExportPanel {
         panel
     }
 
+    fn preview(&mut self, settings: &ExportSettings, problem: Option<&str>, cx: &mut Context<Self>) -> Div {
+        let p = palette(cx);
+        let t = theme(cx);
+        let active_photo = self.app.upgrade().and_then(|app| {
+            let app = app.read(cx);
+            app.catalog.contains(app.selected).then_some((app.generation, app.selected))
+        });
+        let mut image = None;
+        let status = match (problem, active_photo) {
+            (Some(problem), _) => problem.into(),
+            (None, Some(photo)) => {
+                let key = preview::Key::new(settings.clone(), photo);
+                match self.preview_result.as_ref().filter(|(ready, _)| ready == &key) {
+                    Some((_, Ok(preview))) => {
+                        image = preview.image.clone();
+                        let amount = crate::activity::file_size(preview.bytes);
+                        let amount = if settings.file_type == FileType::Heic {
+                            format!("About {amount}")
+                        } else {
+                            amount
+                        };
+                        let label = if image.is_some() { amount } else { format!("{amount} · Image preview unavailable") };
+                        if preview.video_frame {
+                            "First frame of the edited trim range".into()
+                        } else {
+                            preview.dimensions.map_or(label.clone(), |(w, h)| format!("{w} × {h} · {label}"))
+                        }
+                    }
+                    Some((_, Err(error))) => format!("Preview unavailable. {error}"),
+                    None => {
+                        self.request_preview(cx);
+                        "Updating preview…".into()
+                    }
+                }
+            }
+            (None, None) => "No active photo".into(),
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(t.spacing.xsmall))
+            .child(div().text_size(px(t.typography.caption)).font_weight(FontWeight::SEMIBOLD)
+                .child(if self.count == 1 { "Output Preview" } else if self.clips == 0 { "Active Photo Preview" } else { "Active Item Preview" }))
+            .child(div()
+                .h(px(138.0))
+                .overflow_hidden()
+                .rounded(px(t.radii.medium))
+                .bg(p.elevated)
+                .children(image.map(|image| gpui_pre::img(image).size_full().object_fit(gpui_pre::ObjectFit::Contain))))
+            .child(div().debug_selector(|| "export-preview-size".into())
+                .text_size(px(t.typography.caption)).text_color(p.text_muted).child(status))
+    }
+
+    fn request_preview(&mut self, cx: &mut Context<Self>) {
+        // Keep at most one full-size render in flight. As controls change during a render,
+        // the next request starts from their latest values and the old image stays hidden.
+        if self.preview_task.is_some() {
+            return;
+        }
+        self.preview_task = Some(cx.spawn(async move |panel, cx| {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let Ok(request) = panel.update(cx, |panel, cx| {
+                let app = panel.app.upgrade()?;
+                let app = app.read(cx);
+                let id = app.selected;
+                app.catalog.contains(id).then(|| {
+                    let key = preview::Key::new(panel.collect(cx), (app.generation, id));
+                    (key, Item::from_app(app, id))
+                })
+            }) else { return };
+            let result = match request {
+                Some((key, item)) => Some(cx.background_executor().spawn(async move {
+                    let preview = preview::render(&item, &key.settings);
+                    (key, preview)
+                }).await),
+                None => None,
+            };
+            panel.update(cx, |panel, cx| {
+                panel.preview_result = result;
+                panel.preview_task = None;
+                cx.notify();
+            }).ok();
+        }));
+    }
+
     fn subscribe_all(&mut self, cx: &mut Context<Self>) {
         let mut subs = Vec::new();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.clips > 0 && let Some(owner) = self.app.upgrade() {
+            subs.push(cx.observe(&owner, |_, _, cx| cx.notify()));
+        }
         for s in [
             &self.existing,
-            &self.template,
             &self.file_type,
+            &self.video_preset,
             &self.color_space,
             &self.depth,
             &self.sharpen_for,
@@ -266,6 +382,8 @@ impl ExportPanel {
             }
         }));
         for c in [
+            &self.hdr_gain_map,
+            &self.lossless,
             &self.limit_on,
             &self.resize_on,
             &self.dont_enlarge,
@@ -286,9 +404,17 @@ impl ExportPanel {
         ] {
             subs.push(cx.subscribe(n, |panel, _, _: &number_field::ValueChanged, cx| panel.changed(cx)));
         }
-        for t in [&self.folder, &self.subfolder, &self.custom_text, &self.watermark_text, &self.preset_name] {
+        subs.push(cx.subscribe(&self.template, |panel, select, e: &select::ValueChanged, cx| {
+            select.update(cx, |select, cx| select.set_value(e.0.clone(), cx));
+            if let Some(pattern) = &e.0 {
+                panel.template_input.update(cx, |field, cx| field.set_value(pattern, cx));
+            }
+            panel.changed(cx);
+        }));
+        for t in [&self.folder, &self.subfolder, &self.template_input, &self.custom_text, &self.watermark_text, &self.preset_name] {
             subs.push(cx.subscribe(t, |panel, _, _: &text_field::InputChanged, cx| panel.changed(cx)));
         }
+        self.framing.subscribe(&mut subs, cx);
         self._subscriptions = subs;
     }
 
@@ -343,20 +469,25 @@ impl ExportPanel {
             Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
             None => PathBuf::from(folder),
         };
+        let file_type = FileType::from_id(&sel(&self.file_type));
         ExportSettings {
             folder,
             subfolder: txt(&self.subfolder),
             existing: Existing::from_id(&sel(&self.existing)),
-            template: sel(&self.template),
+            template: txt(&self.template_input),
             custom_text: txt(&self.custom_text),
             start_number: num(&self.start_number).round().max(1.0) as usize,
-            file_type: FileType::from_id(&sel(&self.file_type)),
+            file_type,
+            video_preset: (self.clips > 0).then(|| crate::video::Preset::from_id(&sel(&self.video_preset))).flatten(),
+            hdr_gain_map: ExportSettings::supports_gain_map(file_type) && on(&self.hdr_gain_map),
             quality: num(&self.quality).round().clamp(0.0, 100.0) as u8,
+            lossless: on(&self.lossless),
             size_limit_kb: on(&self.limit_on).then(|| num(&self.limit_kb).round().max(10.0) as u32),
             color_space: ColorSpace::from_id(&sel(&self.color_space)),
             sixteen_bit: sel(&self.depth) == "16",
             resize: on(&self.resize_on).then_some(resize),
             dont_enlarge: on(&self.dont_enlarge),
+            framing: self.framing.read(cx).0,
             sharpen: on(&self.sharpen_on).then(|| (sharpen_for_from(&sel(&self.sharpen_for)), amount_from(&sel(&self.sharpen_amount)))),
             metadata: scope_from(&sel(&self.metadata)),
             strip_location: on(&self.strip_location),
@@ -393,12 +524,23 @@ impl ExportPanel {
         set_txt(&self.folder, &s.folder.to_string_lossy(), cx);
         set_txt(&self.subfolder, &s.subfolder, cx);
         set_sel(&self.existing, s.existing.id(), cx);
-        let template = if TEMPLATES.iter().any(|(_, t)| *t == s.template) { s.template.as_str() } else { "{name}" };
+        let template = if TEMPLATES.iter().any(|(_, t)| *t == s.template) { s.template.as_str() } else { "" };
         set_sel(&self.template, template, cx);
+        set_txt(&self.template_input, &s.template, cx);
         set_txt(&self.custom_text, &s.custom_text, cx);
         set_num(&self.start_number, s.start_number as f64, cx);
-        set_sel(&self.file_type, s.file_type.id(), cx);
+        let file_type = if self.clips == self.count && self.clips > 0 && s.file_type != FileType::Original {
+            FileType::Jpeg
+        } else {
+            s.file_type
+        };
+        set_sel(&self.file_type, file_type.id(), cx);
+        if let Some(preset) = s.video_preset {
+            set_sel(&self.video_preset, preset.id(), cx);
+        }
+        set_on(&self.hdr_gain_map, s.gain_map(), cx);
         set_num(&self.quality, s.quality as f64, cx);
+        set_on(&self.lossless, s.lossless, cx);
         set_on(&self.limit_on, s.size_limit_kb.is_some(), cx);
         if let Some(kb) = s.size_limit_kb {
             set_num(&self.limit_kb, kb as f64, cx);
@@ -413,6 +555,7 @@ impl ExportPanel {
             set_num(&self.resize_b, b, cx);
         }
         set_on(&self.dont_enlarge, s.dont_enlarge, cx);
+        self.framing.load(s.framing, cx);
         set_on(&self.sharpen_on, s.sharpen.is_some(), cx);
         if let Some((target, amount)) = s.sharpen {
             set_sel(&self.sharpen_for, sharpen_for_id(target), cx);
@@ -479,6 +622,10 @@ impl ExportPanel {
     fn save_preset(&mut self, cx: &mut Context<Self>) {
         let name = self.preset_name.read(cx).text().to_string();
         let settings = self.collect(cx);
+        if !self.validate_framing(&settings, cx) {
+            return;
+        }
+        self.presets = Presets::load(&export::presets_path());
         let name = self.presets.put(&name, settings.clone());
         if let Err(e) = self.presets.save(&export::presets_path()) {
             self.problem = Some(format!("Couldn't save the preset: {e}"));
@@ -491,6 +638,7 @@ impl ExportPanel {
 
     fn remove_preset(&mut self, cx: &mut Context<Self>) {
         let Some(chosen) = self.chosen.take().filter(|p| !p.builtin) else { return };
+        self.presets = Presets::load(&export::presets_path());
         self.presets.remove(&chosen.name);
         if let Err(e) = self.presets.save(&export::presets_path()) {
             self.problem = Some(format!("Couldn't save presets: {e}"));
@@ -500,8 +648,11 @@ impl ExportPanel {
         cx.notify();
     }
 
-    fn confirm(&mut self, cx: &mut Context<Self>) {
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = self.collect(cx);
+        if !self.validate_framing(&settings, cx) {
+            return;
+        }
         // Only an export into a folder has one to choose.
         if host::FILES && !settings.folder.is_absolute() {
             self.problem = Some("Choose the folder to export to.".into());
@@ -518,11 +669,23 @@ impl ExportPanel {
             cx.notify();
             return;
         }
-        self.app.update(cx, |app, cx| app.start_export(settings, cx)).ok();
+        self.app.update(cx, |app, cx| {
+            app.start_export(settings, cx);
+            window.focus(&app.focus, cx);
+        }).ok();
     }
 
     fn collect_watermark_kind(&self, cx: &gpui_pre::App) -> String {
         self.watermark.read(cx).value().unwrap_or("none").to_string()
+    }
+
+    fn validate_framing(&mut self, settings: &ExportSettings, cx: &mut Context<Self>) -> bool {
+        if settings.file_type != FileType::Original && let Some(problem) = self.framing.read(cx).1 {
+            self.problem = Some(problem.into());
+            cx.notify();
+            return false;
+        }
+        true
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -572,6 +735,9 @@ impl Render for ExportPanel {
         let t = theme(cx);
         let s = self.collect(cx);
         let original = s.file_type == FileType::Original;
+        let stills = self.clips < self.count;
+        let render_stills = stills && !original;
+        let framing_problem = render_stills.then(|| self.framing.read(cx).1).flatten();
         let user_chosen = self.chosen.as_ref().is_some_and(|c| !c.builtin);
         let preset_line = match &self.chosen {
             Some(c) if c.settings == s => format!("Preset: {}", c.name),
@@ -606,7 +772,9 @@ impl Render for ExportPanel {
             .row(FormRow::new(
                 "Export to",
                 pair().child(control(300.0, self.folder.clone().into_any_element())).child(
-                    small_button("Choose…", "export-choose-folder").on_click(cx.listener(|panel, _, _, cx| panel.choose_folder(cx))),
+                    div().debug_selector(|| "export-choose-folder".into()).child(
+                        small_button("Choose…", "export-choose-folder").on_click(cx.listener(|panel, _, _, cx| panel.choose_folder(cx))),
+                    ),
                 ),
             ))
             .row(FormRow::new("Subfolder", control(220.0, self.subfolder.clone().into_any_element())))
@@ -620,7 +788,10 @@ impl Render for ExportPanel {
             .row(FormRow::new("Existing files", control(220.0, self.existing.clone().into_any_element())));
 
         let template = s.template.clone();
-        let mut naming = form("export-form-naming").row(FormRow::new("Template", control(220.0, self.template.clone().into_any_element())));
+        let mut naming = form("export-form-naming").row(FormRow::new("Template", control(220.0, self.template.clone().into_any_element())
+            .debug_selector(|| "export-filename-template".into())));
+        naming = naming.row(FormRow::new("Edit template",
+            crate::filename::editor(self.template_input.clone(), crate::filename::FILE_TOKENS, cx)));
         if template.contains("{text}") {
             naming = naming.row(FormRow::new("Custom text", control(220.0, self.custom_text.clone().into_any_element())));
         }
@@ -632,22 +803,58 @@ impl Render for ExportPanel {
             .upgrade()
             .map(|app| {
                 let app = app.read(cx);
-                let item = Item::of(app.photo());
-                let ext = match s.file_type {
-                    FileType::Jpeg => "jpg".to_string(),
-                    FileType::Png => "png".into(),
-                    FileType::Tiff => "tif".into(),
-                    FileType::Original => item.name.rsplit_once('.').map_or(String::new(), |(_, e)| e.to_lowercase()),
-                };
+                let item = Item::from_app(app, app.selected);
+                let ext = item.extension(&s);
                 format!("{}.{ext}", export::file_stem(&s.template, &s.custom_text, &item, s.start_number))
             })
             .unwrap_or_default();
-        naming = naming.row(FormRow::new("Example", div().text_color(p.text_muted).child(example)));
+        naming = naming.row(FormRow::new("Example", div().text_color(p.text_muted).child(div().debug_selector({ let example = example.clone(); move || format!("export-example-{example}") }).child(example))));
 
-        let mut file = form("export-form-file").row(FormRow::new("Image format", control(220.0, self.file_type.clone().into_any_element())));
-        if s.file_type == FileType::Jpeg {
+        let format_label = if stills { "Image format" } else { "Output format" };
+        let mut file = form("export-form-file").row(FormRow::new(format_label, control(220.0, self.file_type.clone().into_any_element())));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.clips > 0 && (!original || s.strip_location || self.app.upgrade().is_some_and(|app| {
+            let app = app.read(cx);
+            app.selected_photos().into_iter().any(|id| {
+                let photo = app.catalog.photo(id);
+                photo.exif.video.is_some() && crate::places::private_location(photo, &app.catalog.saved_places)
+            })
+        })) {
+            use crate::video::{Tool, availability};
+            if let Some(status) = availability::notice(self.app.clone(), &[Tool::Ffmpeg], false, cx) {
+                file = file.row(FormRow::new("", status));
+            }
+        }
+
+        if self.clips > 0 && (!original || s.strip_location) {
+            file = file.row(FormRow::new("Video preset", div().debug_selector(|| "export-video-preset".into())
+                .child(control(220.0, self.video_preset.clone().into_any_element()))));
+        }
+        if render_stills && self.app.upgrade().is_some_and(|app| {
+            let app = app.read(cx);
+            app.has_photos() && crate::imaging::cutout::active(&app.photo().settings)
+                && app.photo().settings.cutout_background == crate::imaging::cutout::Background::Transparent
+        }) {
+            file = file.row(FormRow::new("", div().text_color(p.text_muted).child(
+                if s.file_type.allows_alpha() {
+                    "This cutout exports with transparency."
+                } else {
+                    "Choose PNG, TIFF, or JPEG XL to keep transparency. This format uses a white background."
+                },
+            )));
+        }
+        if render_stills && ExportSettings::supports_gain_map(s.file_type) {
+            file = file.row(FormRow::new("", self.hdr_gain_map.clone())
+                .description("Includes an SDR rendition for other displays."));
+        }
+        if render_stills && s.file_type == FileType::Jxl {
+            file = file.row(FormRow::new("", self.lossless.clone()));
+        }
+        if render_stills && s.file_type.has_quality(s.lossless) {
+            file = file.row(FormRow::new("Quality", control(110.0, self.quality.clone().into_any_element())));
+        }
+        if render_stills && s.file_type == FileType::Jpeg {
             file = file
-                .row(FormRow::new("Quality", control(110.0, self.quality.clone().into_any_element())))
                 .row(FormRow::new(
                     "",
                     pair()
@@ -656,16 +863,21 @@ impl Render for ExportPanel {
                         .child(div().text_color(p.text_muted).child("KB")),
                 ));
         }
-        if !original {
-            file = file.row(
-                FormRow::new("Colour space", control(220.0, self.color_space.clone().into_any_element()))
-                    .description("The profile is embedded in every file."),
-            );
-            if matches!(s.file_type, FileType::Png | FileType::Tiff) {
+        if render_stills {
+            file = if s.only_srgb() {
+                file.row(FormRow::new(crate::strings::text(cx, "Colour space"), div().child("sRGB")))
+            } else {
+                file.row(FormRow::new(crate::strings::text(cx, "Colour space"), control(220.0, self.color_space.clone().into_any_element()))
+                    .description("The profile is embedded in every file."))
+            };
+            if s.file_type.allows_16_bit() {
                 file = file.row(FormRow::new("Bit depth", control(220.0, self.depth.clone().into_any_element())));
             }
-        } else {
-            file = file.row(FormRow::new("", div().text_color(p.text_muted).child("The original files are copied as they are; the settings below don't apply.")));
+        } else if original && !s.strip_location {
+            file = file.row(FormRow::new("", div().text_color(p.text_muted).child("Export copies the original files.")));
+        }
+        if !stills && original {
+            file = file.row(FormRow::new("", self.strip_location.clone()));
         }
 
         let mut sizing = form("export-form-size").row(FormRow::new(
@@ -696,6 +908,9 @@ impl Render for ExportPanel {
         }
 
         let mut metadata = form("export-form-metadata").row(FormRow::new("Include", control(220.0, self.metadata.clone().into_any_element())));
+        if s.file_type == FileType::Avif {
+            metadata = metadata.row(FormRow::new("", div().text_color(p.text_muted).child("AVIF keeps filtered EXIF metadata.")));
+        }
         if s.metadata != MetadataScope::CopyrightOnly {
             metadata = metadata.row(FormRow::new("", self.strip_personal.clone())).row(FormRow::new("", self.strip_location.clone()));
         }
@@ -755,8 +970,11 @@ impl Render for ExportPanel {
             .children(host::FILES.then(|| section("Export location", location)))
             .child(section("File naming", naming))
             .child(section("File settings", file));
-        if !original {
-            sections = sections.child(section("Image sizing", sizing)).child(section("Output sharpening", sharpening));
+        if render_stills {
+            sections = sections
+                .child(section("Image sizing", sizing))
+                .child(section("Border and canvas", self.framing.form(s.framing, cx)))
+                .child(section("Output sharpening", sharpening));
             // Without files, the encoder writes no metadata, and there is neither text to
             // draw a watermark with nor a file to read one from.
             if host::FILES {
@@ -772,6 +990,7 @@ impl Render for ExportPanel {
             .flex()
             .flex_col()
             .gap(px(t.spacing.small))
+            .child(self.preview(&s, framing_problem, cx))
             .child(
                 div()
                     .id("export-presets")
@@ -802,6 +1021,11 @@ impl Render for ExportPanel {
             );
 
         let count = self.count;
+        let summary = if stills || original && !s.strip_location {
+            s.summary()
+        } else {
+            s.video_preset.unwrap_or_default().label().into()
+        };
         // As large as it is on the Mac, where the window is never too small for it, and no
         // larger than a narrow window (a page in a side pane) has room for.
         let room = window.viewport_size();
@@ -826,7 +1050,7 @@ impl Render for ExportPanel {
                             .truncate()
                             .text_size(px(t.typography.caption))
                             .text_color(if self.problem.is_some() { t.colors.danger } else { p.text_muted })
-                            .child(self.problem.clone().unwrap_or_else(|| format!("{preset_line} · {}", s.summary()))),
+                            .child(self.problem.clone().unwrap_or_else(|| format!("{preset_line} · {summary}"))),
                     )
                     .child(
                         Button::new("Cancel")
@@ -836,11 +1060,13 @@ impl Render for ExportPanel {
                             .on_click(cx.listener(|panel, _, _, cx| panel.close(cx))),
                     )
                     .child(
-                        Button::new(if count == 1 { "Export".to_string() } else { format!("Export {count} photos") })
-                            .id(ui::id("export-confirm"))
-                            .variant(ButtonVariant::Default)
-                            .size(ButtonSize::Small)
-                            .on_click(cx.listener(|panel, _, _, cx| panel.confirm(cx))),
+                        div().debug_selector(|| "export-confirm".into()).child(
+                            Button::new(if count == 1 { "Export".to_string() } else { format!("Export {count} {}", if self.clips > 0 { "items" } else { "photos" }) })
+                                .id(ui::id("export-confirm"))
+                                .variant(ButtonVariant::Default)
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(|panel, _, window, cx| panel.confirm(window, cx))),
+                        ),
                     ),
             )
     }
@@ -848,21 +1074,53 @@ impl Render for ExportPanel {
 
 impl Laika {
     /// ⌘⇧E: the Export dialog for the selected photos.
+    fn initial_export_settings(&self, presets: &Presets) -> (Option<export::Preset>, ExportSettings) {
+        let first = export::builtin_presets().remove(0);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let configured = export::PresetPurpose::Export.selected(self, presets);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let configured: Option<export::Preset> = None;
+        let chosen = configured.or_else(|| presets.previous.is_none().then(|| first.clone()));
+        let mut settings = chosen.as_ref().map(|preset| preset.settings.clone())
+            .or_else(|| presets.previous.clone()).unwrap_or(first.settings).offered();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.apply_export_defaults(&mut settings);
+            settings.video_preset = Some(chosen.as_ref().and_then(|preset| preset.settings.video_preset)
+                .unwrap_or_else(|| crate::video::default_preset(&self.prefs)));
+        }
+        if let Some(strip) = self.catalog_setting(&crate::settings::EXPORT_STRIP_LOCATION) {
+            settings.strip_location = strip;
+        }
+        (chosen, settings)
+    }
+
     pub fn export(&mut self, cx: &mut Context<Self>) {
         // An export writes files into a folder, or hands them back.
         if !export::OFFERED || self.export_dialog.is_some() || !self.has_photos() {
             return;
         }
-        let count = self.selected_photos().len();
+        let ids = self.selected_photos();
+        let count = ids.len();
+        let clips = if cfg!(any(target_os = "macos", target_os = "linux")) {
+            ids.iter().filter(|&&id| self.catalog.photo(id).exif.video.is_some()).count()
+        } else { 0 };
         let presets = Presets::load(&export::presets_path());
+        let initial = self.initial_export_settings(&presets);
         let app = cx.entity().downgrade();
         let panel = cx.new(|cx| {
-            let mut panel = ExportPanel::new(app, count, presets, cx);
+            let mut panel = ExportPanel::new(app, count, clips, presets, initial, cx);
             panel.subscribe_all(cx);
             panel
         });
         let focus = self.focus.clone();
-        let title = if count == 1 { "Export one photo".to_string() } else { format!("Export {count} photos") };
+        let title = match (count, clips) {
+            (1, 0) => "Export one photo".into(),
+            (1, 1) => "Export one clip".into(),
+            (_, 0) => format!("Export {count} photos"),
+            (_, clips) if count == clips => format!("Export {clips} clips"),
+            _ => format!("Export {count} items"),
+        };
         let dialog = cx.new(|_| Dialog::with_content(title, move || panel.clone()).return_focus_to(&focus));
         let subscription = cx.subscribe(&dialog, |this, _, e: &OpenChanged, cx| {
             if !e.0 {
@@ -885,7 +1143,12 @@ impl Laika {
             return;
         }
         match Presets::load(&export::presets_path()).previous {
-            Some(settings) => self.start_export(settings, cx),
+            Some(mut settings) => {
+                if let Some(strip) = self.catalog_setting(&crate::settings::EXPORT_STRIP_LOCATION) {
+                    settings.strip_location = strip;
+                }
+                self.start_export(settings, cx);
+            }
             None => self.export(cx),
         }
     }
@@ -899,18 +1162,23 @@ impl Laika {
             return;
         }
         // Settings remembered or kept in a preset can name what isn't offered here.
-        let settings = settings.offered();
+        let mut settings = settings.offered();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        settings.video_preset.get_or_insert_with(|| crate::video::default_preset(&self.prefs));
         let path = export::presets_path();
         let mut presets = Presets::load(&path);
         presets.previous = Some(settings.clone());
         if let Err(e) = presets.save(&path) {
             self.show_notice(format!("Couldn't remember the export settings: {e}"), cx);
         }
-        let items: Vec<Item> = self.selected_photos().into_iter().map(|id| Item::of(self.catalog.photo(id))).collect();
+        let items: Vec<Item> = self.selected_photos().into_iter().map(|id| Item::from_app(self, id)).collect();
         let count = items.len();
         let progress = Arc::new(export::Progress::default());
         progress.total.store(count, std::sync::atomic::Ordering::Relaxed);
+        let activity = self.start_activity("Export", crate::activity::Meter::Files(progress.clone()), cx);
         let result: Arc<Mutex<Option<Report>>> = Arc::new(Mutex::new(None));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (action_source, action_generation) = (self.source.clone(), self.generation);
         let job = if host::FILES {
             cx.background_executor().spawn({
                 let (progress, result, settings) = (progress.clone(), result.clone(), settings.clone());
@@ -944,7 +1212,17 @@ impl Laika {
                     Some(report) => {
                         job.await;
                         export::after_export(&settings, &report.written);
-                        this.update(cx, |this, cx| this.finish_export(&settings, report, cx)).ok();
+                        this.update(cx, |this, cx| {
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                            let ids = if !report.cancelled && action_generation == this.generation {
+                                report.written_photos.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            this.finish_export(&settings, report, activity, cx);
+                            #[cfg(any(target_os = "macos", target_os = "linux"))]
+                            this.trigger_action(crate::actions::Trigger::Export, ids, action_source, cx);
+                        }).ok();
                         return;
                     }
                 }
@@ -954,20 +1232,30 @@ impl Laika {
         cx.notify();
     }
 
-    fn finish_export(&mut self, settings: &ExportSettings, report: Report, cx: &mut Context<Self>) {
+    fn finish_export(&mut self, settings: &ExportSettings, report: Report, activity: Option<crate::activity::Id>, cx: &mut Context<Self>) {
         self.export_run = None;
         let n = report.written.len();
         let photos = |n: usize| if n == 1 { "1 photo".to_string() } else { format!("{n} photos") };
+        let written = match (n - report.written_clips, report.written_clips) {
+            (_, 0) => photos(n),
+            (0, 1) => "1 clip".into(),
+            (0, clips) => format!("{clips} clips"),
+            (stills, 1) => format!("{} and 1 clip", photos(stills)),
+            (stills, clips) => format!("{} and {clips} clips", photos(stills)),
+        };
         let mut text = match &report.stopped {
-            _ if report.cancelled => format!("Export cancelled after {}", photos(n)),
+            _ if report.cancelled => format!("Export cancelled after {written}"),
             Some(NotTaken::Declined) => format!("Export stopped: {} saved, the next was declined", photos(n)),
             Some(NotTaken::Refused(why)) => format!("Export stopped after {}: {why}", photos(n)),
             // Handed back, each file went wherever it was saved: there is no folder to name.
-            None if !host::FILES => format!("Exported {}", photos(n)),
-            None => format!("Exported {} to {}", photos(n), settings.destination().display()),
+            None if !host::FILES => format!("Exported {written}"),
+            None => format!("Exported {written} to {}", settings.destination().display()),
         };
         if report.skipped > 0 {
             text.push_str(&format!("; skipped {} already there", report.skipped));
+        }
+        if report.private_locations_stripped > 0 {
+            text.push_str(&format!(" · private location removed from {}", photos(report.private_locations_stripped)));
         }
         if report.from_smart_previews > 0 {
             // Their originals were offline, so they are no larger than a smart preview.
@@ -977,12 +1265,19 @@ impl Laika {
                 crate::smart_preview::EDGE
             ));
         }
-        match report.failed.as_slice() {
-            [] => {}
-            [(name, error)] => text.push_str(&format!("; {name} failed: {error}")),
-            [(name, error), rest @ ..] => text.push_str(&format!("; {name} failed ({error}), and {} more", rest.len())),
+        if activity.is_some() {
+            let output = (host::FILES && n > 0).then(|| settings.destination());
+            self.finish_activity(activity, text, report.failed, output, cx);
+        } else {
+            match report.failed.as_slice() {
+                [] => {}
+                [failure, rest @ ..] => {
+                    text.push_str(&format!(" · {} failed: {}", failure.subject, failure.reason));
+                    if !rest.is_empty() { text.push_str(&format!(" · {} more failed", rest.len())); }
+                }
+            }
+            self.show_notice(text, cx);
         }
-        self.show_notice(text, cx);
         cx.notify();
     }
 
@@ -1022,5 +1317,88 @@ impl Laika {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod defaults_tests {
+    use super::*;
+    use crate::{album::output, export::PresetPurpose, settings::*};
+    use gpui_pre::{AppContext, TestAppContext};
+
+    #[gpui::test]
+    fn settings_export_defaults_reach_the_dialog_copy_recipes_and_new_albums(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Export destination");
+        let watermark = dir.path().join("watermark.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([255, 255, 255, 255])).save(&watermark).unwrap();
+        let mut catalog = crate::catalog::Catalog::sample();
+        let existing = catalog.create_album("Existing album", None, &[0]);
+        cx.update(crate::init);
+        let (app, visual) = cx.add_window_view(|window, cx| {
+            Laika::with_test_catalog(catalog, dir.path().join("studio.sqlite"), window, cx)
+        });
+        app.update(visual, |app, cx| {
+            assert!(app.change_preferences(cx, |prefs| {
+                prefs.set(&EXPORT_PRESET, Some("Email".into()));
+                prefs.set(&EXPORT_COLOR_SPACE, Some(ColorSpace::DisplayP3));
+                prefs.set(&EXPORT_FOLDER, Some(folder.clone()));
+                prefs.set(&EXPORT_AFTER, Some("open".into()));
+                prefs.set(&EXPORT_AFTER_APP, Some(PathBuf::from("/usr/bin/true")));
+                prefs.set(&EXPORT_WATERMARK, Some("image".into()));
+                prefs.set(&EXPORT_WATERMARK_IMAGE, Some(watermark.clone()));
+                prefs.set(&EXPORT_STRIP_LOCATION, Some(false));
+                prefs.set(&SAVE_COPY_PRESET, Some("Print TIFF (16-bit)".into()));
+                prefs.set(&CLIPBOARD_PRESET, Some("Web 2048".into()));
+                prefs.set(&ALBUM_ENCODING_PRESET, Some("Small and fast".into()));
+            }));
+        });
+        let presets = Presets {
+            previous: Some(ExportSettings { file_type: FileType::Png, ..Default::default() }),
+            ..Default::default()
+        };
+        let panel = visual.update(|_, cx| {
+            let initial = app.read(cx).initial_export_settings(&presets);
+            cx.new(|cx| ExportPanel::new(app.downgrade(), 1, 0, presets.clone(), initial, cx))
+        });
+        visual.update(|_, cx| {
+            let panel = panel.read(cx);
+            assert_eq!(panel.chosen.as_ref().unwrap().name, "Email");
+            let settings = panel.collect(cx);
+            assert_eq!(settings.file_type, FileType::Jpeg);
+            assert_eq!(settings.color_space, ColorSpace::DisplayP3);
+            assert_eq!(settings.folder, folder);
+            assert_eq!(settings.after, After::OpenIn);
+            assert_eq!(settings.open_app.as_deref(), Some(std::path::Path::new("/usr/bin/true")));
+            assert_eq!(settings.watermark, Watermark::Image(watermark.clone()));
+            assert!(!settings.strip_location);
+            let app = app.read(cx);
+            let save = app.copy_render_settings(PresetPurpose::SaveCopy, &presets);
+            assert_eq!(save.file_type, FileType::Tiff);
+            assert!(save.sixteen_bit);
+            let clipboard = app.copy_render_settings(PresetPurpose::Clipboard, &presets);
+            assert_eq!(clipboard.resize, Some(Resize::LongEdge(2048)));
+        });
+        let select_preset = |name: &str, visual: &mut gpui_pre::VisualTestContext| {
+            visual.update(|_, cx| {
+                let tree = panel.read(cx).tree.clone();
+                tree.update(cx, |_, cx| cx.emit(tree::ActiveChanged(Some(format!("{PRESET}{name}")))));
+            });
+        };
+        select_preset("Instagram Stories", visual);
+        visual.update(|_, cx| {
+            let settings = panel.read(cx).collect(cx);
+            assert_eq!(settings.resize, Some(Resize::Dimensions(1080, 1920)));
+            assert_eq!(settings.framing.ratio, crate::imaging::annotation::frame::Ratio::Story);
+        });
+        select_preset("Email", visual);
+        visual.update(|_, cx| assert_eq!(panel.read(cx).collect(cx).framing, Default::default()));
+        app.update(visual, |app, cx| {
+            app.new_empty_album(cx);
+            app.finish_collection_name("New album", cx);
+            assert_eq!(app.catalog.albums.get(&existing).unwrap().output, output::Settings::default());
+            let new = app.catalog.collections.iter().find(|collection| collection.name == "New album").unwrap();
+            assert_eq!(app.catalog.albums.get(&new.id).unwrap().output, output::builtin_presets()[1].settings);
+        });
     }
 }

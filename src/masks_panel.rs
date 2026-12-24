@@ -6,6 +6,8 @@
 //! selected component's own settings, the overlay, and the selected mask's local sliders.
 //! The handles and the brush's outline are painted in the viewport's overlay layer.
 
+use crate::shortcuts::Command;
+use crate::develop_help::{ControlHelp, ACTIVATE, CHOOSE, SLIDER};
 use gpui_pre::{Bounds, Context, Div, Entity, Hsla, MouseButton, MouseDownEvent, PathBuilder, Point, Subscription, Window, div, fill, point, prelude::*, px, size};
 use mkit::button::{Button, Size as ButtonSize, Variant as ButtonVariant};
 use mkit::checkbox::{self, Checkbox};
@@ -113,7 +115,7 @@ fn rows(masks: &Masks, folded: &[usize], looking: &dyn Fn(&Shape) -> bool) -> Ve
 }
 
 pub fn new_controls(cx: &mut Context<Laika>) -> (MaskControls, Vec<Subscription>) {
-    let list = cx.new(|_| LayerPanel::controlled("Masks", Vec::new(), None).lockable(false));
+    let list = cx.new(|_| LayerPanel::controlled("Masks", Vec::new(), None).lockable(false).guidance(crate::develop_help::SUPPORTED));
     let into = cx.new(|_| {
         SegmentedControl::controlled("New component goes", Destination::ALL.iter().map(|d| Segment::new(d.id(), d.label())).collect(), Some("new".into()))
     });
@@ -158,7 +160,7 @@ pub fn new_controls(cx: &mut Context<Laika>) -> (MaskControls, Vec<Subscription>
     let overlay = cx.new(|_| Checkbox::controlled("Show overlay", true));
     let overlay_colour =
         cx.new(|_| SegmentedControl::controlled("Overlay colour", OVERLAYS.iter().map(|(id, label, _)| Segment::new(*id, *label)).collect(), Some(OVERLAYS[0].0.into())));
-    let overlay_opacity = cx.new(|_| PrecisionSlider::controlled("Overlay opacity", 50.0, 5.0, 100.0, 1.0));
+    let overlay_opacity = cx.new(|_| PrecisionSlider::controlled("Overlay opacity", 50.0, 0.0, 100.0, 1.0));
 
     let mut subscriptions = vec![
         cx.subscribe(&list, |this, _, e: &layer_panel::ActiveChanged, cx| {
@@ -329,7 +331,7 @@ pub fn paint_marks(marks: &Marks, frame: &OverlayFrame, window: &mut Window, cx:
 impl Laika {
     /// What to draw over the photo for the selection as it stands.
     fn mask_marks(&self, cx: &gpui_pre::App) -> Option<Marks> {
-        if !self.masking.on || self.before {
+        if !self.masking.on || self.loupe.show_before.get() {
             return None;
         }
         let space = self.mask_space(cx)?;
@@ -457,6 +459,9 @@ impl Laika {
         set_check(&controls.overlay, self.masking.overlay, cx);
         set_segment(&controls.overlay_colour, OVERLAYS[self.masking.overlay_colour.min(OVERLAYS.len() - 1)].0, cx);
         set_slider(&controls.overlay_opacity, self.masking.overlay_opacity, cx);
+        if let Some(index) = self.selected_mask() {
+            self.sync_point_colours(crate::point_colour_panel::ColourScope::Mask(index), cx);
+        }
         self.sync_mask_marks(cx);
     }
 
@@ -524,25 +529,54 @@ impl Laika {
     fn mask_slider_row(&self, label: &'static str, slider: Entity<PrecisionSlider>, value: String, quiet: bool, reset: Option<Local>, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let t = theme(cx);
+        let slider = self.develop_slider(slider, cx);
+        let description = match label {
+            "Size" => "Change the brush diameter.",
+            "Feather" => "Soften the boundary of the brush or gradient.",
+            "Flow" => "Change how fast paint builds up as you brush.",
+            "Density" => "Limit the strength that brush strokes can reach.",
+            "From" => "Set the low end of the selected range.",
+            "To" => "Set the high end of the selected range.",
+            "Smooth" => "Soften the falloff at the ends of the selected range.",
+            "Tolerance" => "Select colors farther away from the sampled color.",
+            "Opacity" => "Change how strongly the overlay covers the photo.",
+            "Exposure" => "Brighten or darken the masked area.",
+            "Contrast" => "Change tonal contrast inside the mask.",
+            "Highlights" => "Change the brightest details inside the mask.",
+            "Shadows" => "Change the darkest details inside the mask.",
+            "Whites" => "Set the brightest tones inside the mask.",
+            "Blacks" => "Set the darkest tones inside the mask.",
+            "Temp" => "Warm or cool the masked area.",
+            "Tint" => "Tint the masked area toward green or magenta.",
+            "Texture" => "Change the fine texture inside the mask.",
+            "Clarity" => "Change midtone edge contrast inside the mask.",
+            "Dehaze" => "Change the haze inside the mask.",
+            "Saturation" => "Change the strength of colors inside the mask.",
+            "Sharpness" => "Change fine edge definition inside the mask.",
+            "Noise" => "Change noise reduction inside the mask.",
+            _ => "Adjust this part of the mask.",
+        };
         div()
             .h(px(t.controls.small))
             .flex()
             .items_center()
             .gap(px(t.spacing.small))
             .child(
-                div().w(px(layout::LABEL)).flex_none().whitespace_nowrap().text_color(p.text_muted).child(label).on_mouse_down(
+                div().w(ui::scaled(layout::LABEL, cx)).flex_none().whitespace_nowrap().text_color(p.text_muted).child(label).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        if let (2, Some(local)) = (e.click_count, reset) {
+                        if let (2, Some(local)) = (e.click_count, reset)
+                            && this.prefs.value(&crate::settings::SLIDER_DOUBLE_RESET)
+                        {
                             this.set_mask_local(local, 0.0, cx);
                         }
                     }),
                 ),
             )
-            .child(div().flex_1().min_w(px(0.0)).child(slider))
+            .child(div().flex_1().min_w(px(0.0)).child(slider.help(&format!("mask-slider-{}-help", label.to_lowercase()), label, description, SLIDER)))
             .child(
                 div()
-                    .w(px(layout::VALUE_WIDTH))
+                    .w(ui::scaled(layout::VALUE_WIDTH, cx))
                     .h(px(20.0))
                     .flex_none()
                     .flex()
@@ -574,12 +608,20 @@ impl Laika {
         let shapes = Kind::ALL.map(|kind| {
             let active = pending == Some(kind);
             div().debug_selector(move || format!("mask-new-{}", kind.id())).flex_1().flex().flex_col().child(
-                Button::new(kind.short())
+                {
+                    let description = match kind {
+                        Kind::Brush => "Paint the affected area by hand.",
+                        Kind::Linear => "Fade the adjustment across a straight line.",
+                        Kind::Radial => "Fade the adjustment around an oval.",
+                    };
+                    Button::new(kind.short())
                     .aria_label(kind.label())
                     .id(ui::id(&format!("mask-new-{}", kind.id())))
                     .variant(if active { ButtonVariant::Default } else { ButtonVariant::Secondary })
                     .size(ButtonSize::Small)
-                    .on_click(cx.listener(move |this, _, _, cx| this.start_component(kind, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.start_component(kind, cx)))
+                    .help(&format!("mask-shape-{}-help", kind.id()), kind.label(), description, ACTIVATE)
+                },
             )
         });
         let picking = self.masking.picking;
@@ -597,19 +639,28 @@ impl Laika {
         let small = |label: &'static str, key: String, active: bool| {
             Button::new(label).id(ui::id(&key)).variant(if active { ButtonVariant::Default } else { ButtonVariant::Secondary }).size(ButtonSize::Small)
         };
-        let cell = |key: String, button: Button| div().debug_selector(move || key.clone()).flex_1().flex().flex_col().child(button);
+        let cell = |key: String, button| div().debug_selector(move || key.clone()).flex_1().flex().flex_col().child(button);
         // (Where the system finds nothing in photos, only what Laika finds itself is offered.)
         let finds = [(Detect::Subject, "Subject"), (Detect::Sky, "Sky"), (Detect::Background, "Background")]
             .into_iter()
             .filter(|(what, _)| crate::host::FINDS_IN_PHOTOS || *what == Detect::Sky)
             .map(|(what, label)| {
                 let key = format!("mask-find-{}", what.key());
-                cell(key.clone(), small(label, key, false).on_click(cx.listener(move |this, _, _, cx| this.find_in_photo(what, cx))))
+                let description = match what {
+                    Detect::Subject => "Find the main subject in the photo.",
+                    Detect::Sky => "Find the sky in the photo.",
+                    _ => "Find the area behind the main subject.",
+                };
+                cell(key.clone(), small(label, key.clone(), false)
+                    .on_click(cx.listener(move |this, _, _, cx| this.find_in_photo(what, cx)))
+                    .help(&format!("{key}-help"), label, description, ACTIVATE))
             })
             .collect::<Vec<_>>();
         let object = cell(
             "mask-find-object".into(),
-            small("Object", "mask-find-object".into(), picking == Some(Pick::Object)).on_click(cx.listener(|this, _, _, cx| this.start_object(cx))),
+            small("Object", "mask-find-object".into(), picking == Some(Pick::Object))
+                .on_click(cx.listener(|this, _, _, cx| this.start_object(cx)))
+                .help("mask-object-help", "Object", "Find the object inside a box you draw on the photo.", ACTIVATE),
         );
         let people = self.masking.controls.people.clone();
         let ranges = RangeKind::ALL
@@ -618,7 +669,14 @@ impl Laika {
             .map(|kind| {
                 let key = format!("mask-range-{}", kind.id());
                 let active = kind == RangeKind::Colour && picking == Some(Pick::Colour);
-                cell(key.clone(), small(kind.label(), key, active).on_click(cx.listener(move |this, _, _, cx| this.start_range(kind, cx))))
+                let description = match kind {
+                    RangeKind::Luminance => "Select pixels in a range of brightness values.",
+                    RangeKind::Colour => "Select colors close to a color you sample.",
+                    RangeKind::Depth => "Select pixels in a range of distances.",
+                };
+                cell(key.clone(), small(kind.label(), key.clone(), active)
+                    .on_click(cx.listener(move |this, _, _, cx| this.start_range(kind, cx)))
+                    .help(&format!("{key}-help"), kind.label(), description, ACTIVATE))
             })
             .collect::<Vec<_>>();
         let found_state = shape.as_ref().and_then(|shape| self.found_state(shape));
@@ -674,6 +732,9 @@ impl Laika {
             let value = feather.read(cx).value();
             self.mask_slider_row("Feather", feather, format!("{value:.0}"), false, None, cx)
         });
+        let point_colours = mask.filter(|_| !self.photo().settings.bw)
+            .map(|index| self.render_point_colours(crate::point_colour_panel::ColourScope::Mask(index), cx));
+        let cutout = self.render_cutout_controls(cx);
         let opacity_value = self.masking.overlay_opacity;
         let opacity_row = self.mask_slider_row("Opacity", overlay_opacity, format!("{opacity_value:.0}"), false, None, cx);
         let section = || div().flex().flex_col().gap(px(t.spacing.small));
@@ -686,14 +747,16 @@ impl Laika {
                 .p(px(t.spacing.medium))
                 .border_b_1()
                 .border_color(p.border)
-                .child(section_title("Masks", cx).child(
+                .child(section_title("Masks", cx).child(div().flex().items_center().child(crate::develop_help::panel_help("masking", "Masking", cx)).child(
                     div().debug_selector(|| "mask-done".into()).child(
-                        Button::new("Done").id(ui::id("mask-done")).variant(ButtonVariant::Ghost).size(ButtonSize::Small).on_click(cx.listener(|this, _, _, cx| this.close_masking(cx))),
+                        Button::new("Done").id(ui::id("mask-done")).variant(ButtonVariant::Ghost).size(ButtonSize::Small).on_click(cx.listener(|this, _, _, cx| this.close_masking(cx)))
+                            .help("mask-done-help", "Done masking", "Close the masking tool and keep its adjustments.", "Escape"),
                     ),
-                ))
+                )))
+                .children(cutout)
                 .child(
                     section()
-                        .child(div().debug_selector(|| "mask-into".into()).child(into))
+                        .child(div().debug_selector(|| "mask-into".into()).child(into.help("tip-mask-destination", "Mask destination", "Choose whether to create a new mask or add a component to the current one.", CHOOSE)))
                         .child(div().flex().gap(px(t.spacing.small)).children(shapes))
                         .child(group_label("Select", cx))
                         .child(div().flex().gap(px(t.spacing.small)).children(finds))
@@ -703,7 +766,7 @@ impl Laika {
                                 .gap(px(t.spacing.small))
                                 .child(object)
                                 .when(crate::host::FINDS_IN_PHOTOS, |row| {
-                                    row.child(div().debug_selector(|| "mask-find-people".into()).flex_1().min_w(px(0.0)).child(people))
+                                    row.child(div().debug_selector(|| "mask-find-people".into()).flex_1().min_w(px(0.0)).child(people.help("tip-select-people", "Select People", "Choose a person or part of a person for the mask.", CHOOSE)))
                                 }),
                         )
                         .child(group_label("Range", cx))
@@ -713,7 +776,7 @@ impl Laika {
                 .when(!masks.masks.is_empty(), |e| {
                     e.child(
                         section()
-                            .child(div().debug_selector(|| "mask-list".into()).child(list))
+                            .child(div().debug_selector(|| "mask-list".into()).child(list.help("tip-masks-and-components", "Masks and components", "Choose which mask or component you want to work on.", CHOOSE)))
                             .child(
                                 div()
                                     .flex()
@@ -721,16 +784,17 @@ impl Laika {
                                     .child(div().debug_selector(|| "mask-invert".into()).flex_1().flex().flex_col().child(
                                         button("Invert", "mask-invert").disabled(mask.is_none()).on_click(cx.listener(|this, _, _, cx| {
                                             if this.masking.whole { this.invert_whole_mask(cx) } else { this.invert_selected_mask(cx) }
-                                        })),
+                                        })).help("mask-invert-help", "Invert", "Swap covered and uncovered areas.", ACTIVATE),
                                     ))
                                     .child(div().debug_selector(|| "mask-duplicate".into()).flex_1().flex().flex_col().child(
-                                        button("Duplicate", "mask-duplicate").disabled(mask.is_none()).on_click(cx.listener(|this, _, _, cx| this.duplicate_selected_mask(cx))),
+                                        button("Duplicate", "mask-duplicate").disabled(mask.is_none()).on_click(cx.listener(|this, _, _, cx| this.duplicate_selected_mask(cx)))
+                                            .help("mask-duplicate-help", "Duplicate", "Copy the selected mask.", ACTIVATE),
                                     ))
                                     .child(div().debug_selector(|| "mask-delete".into()).flex_1().flex().flex_col().child(
                                         button("Delete", "mask-delete").disabled(mask.is_none()).on_click(cx.listener(|this, _, _, cx| {
                                             let whole = this.masking.whole;
                                             this.delete_selected_mask(whole, cx)
-                                        })),
+                                        })).help("mask-delete-help", "Delete", "Remove the selected mask or component.", ACTIVATE),
                                     )),
                             ),
                     )
@@ -739,14 +803,14 @@ impl Laika {
                     e.child(
                         section()
                             .child(group_label(shape.label(), cx))
-                            .child(div().debug_selector(|| "mask-blend".into()).child(blend))
+                            .child(div().debug_selector(|| "mask-blend".into()).child(blend.help("tip-component-blend", "Component blend", "Add, subtract, or intersect this component with the mask.", CHOOSE)))
                             .when(matches!(shape, Shape::Brush { .. }), |e| {
                                 e.children(brush_rows).child(
                                     div()
                                         .flex()
                                         .gap(px(t.spacing.large))
-                                        .child(div().debug_selector(|| "mask-auto".into()).child(auto))
-                                        .child(div().debug_selector(|| "mask-erase".into()).child(erase)),
+                                        .child(div().debug_selector(|| "mask-auto".into()).child(auto.help("tip-auto-mask", "Auto Mask", "Keep brush strokes near colors and tones under the brush.", ACTIVATE)))
+                                        .child(div().debug_selector(|| "mask-erase".into()).child(erase.help("tip-erase-brush", "Erase brush", "Remove covered areas from the brush component.", ACTIVATE))),
                                 )
                             })
                             .children(feather_row)
@@ -756,7 +820,7 @@ impl Laika {
                                         .flex()
                                         .items_center()
                                         .gap(px(t.spacing.small))
-                                        .child(div().w(px(layout::LABEL)).flex_none().text_color(p.text_muted).child("Colour"))
+                                        .child(div().w(ui::scaled(layout::LABEL, cx)).flex_none().text_color(p.text_muted).child("Colour"))
                                         .child(div().debug_selector(|| "mask-range-swatch".into()).w(px(28.0)).h(px(16.0)).rounded(px(t.radii.small)).border_1().border_color(p.border).bg(colour)),
                                 )
                             })
@@ -774,7 +838,8 @@ impl Laika {
                                                 .id(ui::id("mask-find-again"))
                                                 .variant(ButtonVariant::Ghost)
                                                 .size(ButtonSize::Small)
-                                                .on_click(cx.listener(|this, _, _, cx| this.find_again(cx))),
+                                                .on_click(cx.listener(|this, _, _, cx| this.find_again(cx)))
+                                                .help("mask-find-again-help", "Find again", "Run the detector again for this component.", ACTIVATE),
                                         )),
                                 )
                             }),
@@ -782,8 +847,8 @@ impl Laika {
                 })
                 .child(
                     section()
-                        .child(div().debug_selector(|| "mask-overlay".into()).child(overlay))
-                        .child(div().debug_selector(|| "mask-overlay-colour".into()).child(overlay_colour))
+                        .child(div().debug_selector(|| "mask-overlay".into()).child(overlay.help("tip-mask-overlay", "Mask overlay", "Show where the mask applies on the photo.", Command::CycleCropGuides.label(cx))))
+                        .child(div().debug_selector(|| "mask-overlay-colour".into()).child(overlay_colour.help("tip-overlay-color", "Overlay color", "Choose the display color for the mask overlay.", CHOOSE)))
                         .child(opacity_row),
                 )
                 .when(mask.is_some(), |e| {
@@ -797,10 +862,12 @@ impl Laika {
                                             .variant(ButtonVariant::Ghost)
                                             .size(ButtonSize::Small)
                                             .disabled(adjust.is_zero())
-                                            .on_click(cx.listener(|this, _, _, cx| this.reset_mask_adjustments(cx))),
+                                            .on_click(cx.listener(|this, _, _, cx| this.reset_mask_adjustments(cx)))
+                                            .help("mask-reset-help", "Reset local adjustments", "Restore the selected mask’s adjustment values.", ACTIVATE),
                                     ),
                                 ),
                             )
+                            .children(point_colours)
                             .children(local_rows),
                     )
                 }),

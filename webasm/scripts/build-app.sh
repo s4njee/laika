@@ -34,32 +34,32 @@ fi
 rm -rf dist/app
 # (Named as the proof of concept's module is, so artifact.html loads either.)
 "$BINDGEN" --target web --no-typescript --remove-name-section --remove-producers-section \
-    --out-name laika_web --out-dir dist/app/pkg target/wasm32-unknown-unknown/"$PROFILE"/laika.wasm
+    --out-name silverprint_web --out-dir dist/app/pkg target/wasm32-unknown-unknown/"$PROFILE"/silverprint.wasm
 # The module is published packed with brotli, which a small module of ours unpacks in the
 # page (webasm/unpack): whoever serves the page packs files on the way too, but with gzip,
 # and brotli leaves two thirds of that. Without the `brotli` command it goes as it is.
 # A published file may be 15 MB at most: what is more than 12 MB goes up in parts, which the
 # page puts back together (parts.json says how it was packed and names the parts in order).
-(cd unpack && cargo build --release "$@" >/dev/null) && cp unpack/target/wasm32-unknown-unknown/release/laika_unpack.wasm dist/app/pkg/unpack.wasm
+(cd unpack && cargo build --release "$@" >/dev/null) && cp unpack/target/wasm32-unknown-unknown/release/silverprint_unpack.wasm dist/app/pkg/unpack.wasm
 (
     cd dist/app/pkg
-    UNPACKED=$(wc -c < laika_web_bg.wasm | tr -d ' ')
+    UNPACKED=$(wc -c < silverprint_web_bg.wasm | tr -d ' ')
     if command -v brotli >/dev/null; then
         PACKING=brotli
-        brotli -q 11 -c laika_web_bg.wasm > packed
+        brotli -q 11 -c silverprint_web_bg.wasm > packed
     else
         PACKING=none
-        cp laika_web_bg.wasm packed
+        cp silverprint_web_bg.wasm packed
     fi
-    rm laika_web_bg.wasm
+    rm silverprint_web_bg.wasm
     BYTES=$(wc -c < packed | tr -d ' ')
     split -b 12m -d -a 1 packed part
     rm packed
     # (Named as modules are, the kind of file a published page may have beside it.)
     for part in part?; do
-        mv "$part" "laika_web_bg.${part#part}.wasm"
+        mv "$part" "silverprint_web_bg.${part#part}.wasm"
     done
-    PARTS=$(ls laika_web_bg.?.wasm | sed 's/.*/"&"/' | paste -sd, -)
+    PARTS=$(ls silverprint_web_bg.?.wasm | sed 's/.*/"&"/' | paste -sd, -)
     printf '{"bytes": %s, "unpacked": %s, "packing": "%s", "parts": [%s]}\n' "$BYTES" "$UNPACKED" "$PACKING" "$PARTS" > parts.json
 )
 {

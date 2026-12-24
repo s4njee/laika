@@ -22,6 +22,7 @@ use mkit::split_pane::{Orientation, RatioChanged, SplitPane};
 use mkit::tooltip::Tooltip;
 use serde_json::{Value, json};
 
+use crate::shortcuts::Command;
 use crate::app::{Module, Laika};
 use crate::assets::Icon;
 use crate::catalog::PhotoId;
@@ -102,11 +103,15 @@ impl Laika {
         if !self.has_photos() {
             return;
         }
+        self.close_retouch(cx);
         if self.module != Module::Develop {
             self.reference.on = true;
             self.set_module(Module::Develop, cx);
         } else {
             self.reference.on = !self.reference.on;
+        }
+        if self.reference.on {
+            self.close_comparison(cx);
         }
         self.reference_changed(cx);
     }
@@ -115,7 +120,9 @@ impl Laika {
     pub fn set_reference(&mut self, id: Option<PhotoId>, cx: &mut Context<Self>) {
         self.reference.photo = id.filter(|id| self.catalog.contains(*id));
         if self.reference.photo.is_some() {
+            self.close_retouch(cx);
             self.reference.on = true;
+            self.close_comparison(cx);
         }
         self.reference_changed(cx);
     }
@@ -181,6 +188,7 @@ impl Laika {
             .flex()
             .items_center()
             .justify_center()
+            .when(pinned, |e| e.bg(ui::PHOTO_SURROUND))
             // A photo dragged from the filmstrip (or the grid) becomes the reference.
             .drag_over::<DraggedPhotos>(move |style, _, _, _| style.bg(p.elevated))
             .on_drop(cx.listener(|this, dragged: &DraggedPhotos, _, cx| {
@@ -210,9 +218,10 @@ impl Laika {
                     .gap(px(t.spacing.small))
                     .rounded(px(t.radii.small))
                     .bg(ui::rgba(0x0a0a0a, 0.7))
+                    .text_color(ui::PHOTO_TEXT)
                     .text_size(px(t.typography.caption))
                     .child("Reference")
-                    .children(name.map(|name| div().font_family(MONO).text_color(p.text_muted).child(name))),
+                    .children(name.map(|name| div().font_family(MONO).text_color(ui::PHOTO_TEXT_MUTED).child(name))),
             )
     }
 
@@ -234,6 +243,7 @@ impl Laika {
                 .items_center()
                 .rounded(px(t.radii.small))
                 .bg(ui::rgba(0x0a0a0a, 0.7))
+                .text_color(ui::PHOTO_TEXT)
                 .text_size(px(t.typography.caption))
                 .child("Active"),
         )
@@ -256,7 +266,7 @@ impl Laika {
             .gap(px(t.spacing.xsmall))
             .child(div().debug_selector(|| "reference-view".into()).child(
                 Tooltip::new(
-                    "Reference view  ⇧R",
+                    crate::develop_help::text("Reference view", "Place a pinned photo next to the photo you are editing.", Command::ToggleReferenceView.label(cx)),
                     toggle("Reference view", Icon::Reference, on)
                         .id(ui::id("reference-view"))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_reference_view(cx))),
@@ -266,7 +276,7 @@ impl Laika {
             .when(on, |e| {
                 e.child(div().debug_selector(|| "reference-stacked".into()).child(
                     Tooltip::new(
-                        if stacked { "Side by side" } else { "One above the other" },
+                        crate::develop_help::text("Reference layout", if stacked { "Move the reference beside the active photo." } else { "Move the reference above the active photo." }, crate::develop_help::ACTIVATE),
                         toggle(
                             if stacked { "Reference beside the photo" } else { "Reference above the photo" },
                             if stacked { Icon::SplitColumns } else { Icon::SplitRows },
@@ -281,7 +291,7 @@ impl Laika {
             .when(crate::host::FILES, |row| {
                 row.child(div().debug_selector(|| "soft-proofing".into()).child(
                     Tooltip::new(
-                        "Soft proofing  S",
+                        crate::develop_help::text("Soft proofing", "Preview how this photo’s colors will look in an output profile.", Command::ToggleSoftProofing.label(cx)),
                         toggle("Soft proofing", Icon::Proof, proofing)
                             .id(ui::id("soft-proofing"))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_soft_proofing(cx))),

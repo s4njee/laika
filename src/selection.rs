@@ -9,6 +9,7 @@
 //! - ⇧-click selects the run from the active photo to the clicked one, in the order shown.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::catalog::PhotoId;
 
@@ -24,11 +25,22 @@ pub enum Click {
 #[derive(Clone, Debug, Default)]
 pub struct Selection {
     ids: HashSet<PhotoId>,
+    revision: u64,
 }
+
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 impl Selection {
     pub fn single(id: PhotoId) -> Self {
-        Selection { ids: HashSet::from([id]) }
+        Self::from_photos([id])
+    }
+
+    pub(crate) fn from_photos(ids: impl IntoIterator<Item = PhotoId>) -> Self {
+        Self { ids: ids.into_iter().collect(), revision: NEXT_REVISION.fetch_add(1, Ordering::Relaxed) }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn contains(&self, id: PhotoId) -> bool {
@@ -41,6 +53,7 @@ impl Selection {
 
     /// Apply a click on `id`. `active` is updated in place; `visible` is the order on screen.
     pub fn click(&mut self, active: &mut PhotoId, id: PhotoId, click: Click, visible: &[PhotoId]) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         match click {
             Click::Plain => {
                 if !(self.ids.len() > 1 && self.ids.contains(&id)) {
@@ -88,12 +101,14 @@ impl Selection {
     }
 
     pub fn select_all(&mut self, visible: &[PhotoId]) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         self.ids.extend(visible.iter().copied());
     }
 
     /// Keep only photos still shown (after the source, filter or search changed). If the active
     /// photo is gone, the nearest remaining one, or the first shown, takes over.
     pub fn retain_visible(&mut self, active: &mut PhotoId, visible: &[PhotoId]) {
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
         let shown: HashSet<PhotoId> = visible.iter().copied().collect();
         self.ids.retain(|id| shown.contains(id));
         if !self.ids.contains(active) {

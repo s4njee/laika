@@ -7,6 +7,7 @@
 //! the Navigator shows the photo as it would become. A click sets them as one history step;
 //! Escape (or W, or Done) puts the tool away without touching the photo.
 
+use crate::develop_help::{ControlHelp, ACTIVATE};
 use std::sync::Arc;
 
 use gpui_pre::{
@@ -65,7 +66,10 @@ pub fn new_picker(cx: &mut Context<Laika>) -> (WhitePicker, Vec<Subscription>) {
     let size_control = cx.new(|_| {
         SegmentedControl::controlled(
             "Sample size",
-            SIZES.iter().map(|n| Segment::new(n.to_string(), format!("{n} × {n}"))).collect(),
+            SIZES.iter().map(|n| {
+                let label = format!("{n} × {n}");
+                crate::develop_help::segment(Segment::new(n.to_string(), label.clone()), &label, "Average this square of pixels when sampling white balance.")
+            }).collect(),
             Some("5".into()),
         )
     });
@@ -89,17 +93,20 @@ pub fn new_picker(cx: &mut Context<Laika>) -> (WhitePicker, Vec<Subscription>) {
 impl Laika {
     /// W: take the picker out, or put it away.
     pub fn toggle_white_picker(&mut self, cx: &mut Context<Self>) {
-        if !self.has_photos() {
+        self.close_annotate(cx);
+        if !self.has_photos() || self.photo().exif.video.is_some() {
             return;
         }
         if self.picker.on {
             return self.close_white_picker(cx);
         }
         self.set_module(Module::Develop, cx);
+        self.close_retouch(cx);
         // One tool on the photo at a time, and the picker reads the photo as it is edited.
         if self.crop_tool.is_some() {
             self.close_crop_tool(true, cx);
         }
+        self.cancel_film_picker(cx);
         self.target = None;
         self.curve.drag = None;
         self.mixer.drag = None;
@@ -110,7 +117,7 @@ impl Laika {
         self.picker.on = true;
         self.picker.pointer = None;
         // Temp and Tint are in Basic: show what a click does.
-        self.basic_open = true;
+        self.show_adjustment(crate::workspace::Section::Basic, cx);
         cx.notify();
     }
 
@@ -140,13 +147,13 @@ impl Laika {
             || self.crop_tool.is_some()
             || self.target.is_some()
             || self.lens_panel.guided
-            || self.before;
+            || self.loupe.show_before.get();
         if self.picker.on && blocked {
             self.picker.on = false;
             self.clear_picker_readout(cx);
         }
         // The masking tool reads the pointer on the photo the same way.
-        let on = self.picker.on || self.masking.on;
+        let on = self.picker.on || self.masking.on || self.retouch.mode().is_some() || self.annotate_panel.is_some();
         if self.loupe.bounds.get().is_some() && self.viewport.read(cx).reports_pointer() != on {
             self.viewport.update(cx, |viewport, cx| viewport.set_pointer_events(on, cx));
         }
@@ -219,7 +226,8 @@ impl Laika {
         let photo = self.photo();
         let settings = self.view_settings(photo.settings);
         // While a new develop is on its way the image on show may be of another shape.
-        if settings.crop.output_size(prepared.width(), prepared.height()) != (w as u32, h as u32) {
+        let (ow, oh) = settings.orientation.size(prepared.width(), prepared.height());
+        if settings.crop.output_size(ow, oh) != (w as u32, h as u32) {
             return None;
         }
         let image = self.loupe.image.borrow().clone()?;
@@ -329,15 +337,16 @@ impl Laika {
             .gap(px(t.spacing.medium))
             .debug_selector(|| "white-picker-bar".into())
             .child(div().text_color(p.text_muted).child("White balance picker"))
-            .child(div().debug_selector(|| "white-picker-size".into()).child(self.picker.size_control.clone()))
-            .child(div().debug_selector(|| "white-picker-dismiss".into()).child(self.picker.dismiss.clone()))
+            .child(div().debug_selector(|| "white-picker-size".into()).child(self.picker.size_control.clone().help("tip-picker-size", "Picker size", "Change the area averaged around the sampled pixel.", "← / → to choose")))
+            .child(div().debug_selector(|| "white-picker-dismiss".into()).child(self.picker.dismiss.clone().help("tip-auto-dismiss", "Auto dismiss", "Close the white balance picker after sampling a color.", ACTIVATE)))
             .child(
                 div().debug_selector(|| "white-picker-done".into()).child(
                     Button::new("Done")
                         .id(ui::id("white-picker-done"))
                         .variant(ButtonVariant::Secondary)
                         .size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| this.close_white_picker(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.close_white_picker(cx)))
+                        .help("white-picker-done-help", "Done picking", "Close the white balance picker and keep the sampled balance.", "Escape"),
                 ),
             )
     }

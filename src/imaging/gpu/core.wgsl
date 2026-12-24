@@ -7,7 +7,7 @@
 // the target's colour space (`imaging::space::Target`), which for sRGB is a clamp.
 
 struct Params {
-    f: array<vec4<f32>, 22>,
+    f: array<vec4<f32>, 23>,
     i: array<vec4<u32>, 4>,
 }
 
@@ -37,6 +37,7 @@ const WARP_PLAIN: u32 = 4096u;
 const WARP_PROJECTIVE: u32 = 8192u;
 const HAS_UNRADIAL: u32 = 16384u;
 const HAS_TARGET: u32 = 32768u;
+const HAS_POINT_COLOUR: u32 = 65536u;
 
 fn luma(v: vec3<f32>) -> f32 {
     return 0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z;
@@ -246,12 +247,113 @@ fn grade(v: vec3<f32>) -> vec3<f32> {
         - vec3<f32>(table(enc, 4096u, below.x), table(enc, 4096u, below.y), table(enc, 4096u, below.z));
 }
 
+// Point Colour uses linear ProPhoto HSV. Its two matrices and swatches are packed
+// into T by the same Rust model that the CPU develop and XMP use.
+fn table_triplet(offset: u32) -> vec3<f32> {
+    return vec3<f32>(T[offset], T[offset + 1u], T[offset + 2u]);
+}
+
+fn point_matrix(offset: u32, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(table_triplet(offset), v),
+        dot(table_triplet(offset + 3u), v),
+        dot(table_triplet(offset + 6u), v),
+    );
+}
+
+fn point_wrap(h: f32) -> f32 {
+    return h - 6.0 * floor(h / 6.0);
+}
+
+fn point_hsv(rgb: vec3<f32>) -> vec3<f32> {
+    let value = max(max(rgb.r, rgb.g), rgb.b);
+    let chroma = value - min(min(rgb.r, rgb.g), rgb.b);
+    if value <= 0.0 || chroma <= 0.0 {
+        return vec3<f32>(0.0, 0.0, value);
+    }
+    var hue = 4.0 + (rgb.r - rgb.g) / chroma;
+    if value == rgb.r {
+        hue = (rgb.g - rgb.b) / chroma;
+    } else if value == rgb.g {
+        hue = 2.0 + (rgb.b - rgb.r) / chroma;
+    }
+    return vec3<f32>(min(point_wrap(hue), 5.9999995), chroma / value, value);
+}
+
+fn point_rgb(hsv: vec3<f32>) -> vec3<f32> {
+    let p = hsv.x + vec3<f32>(5.0, 3.0, 1.0);
+    let k = p - 6.0 * floor(p / 6.0);
+    return hsv.z * (1.0 - hsv.y * clamp(min(k, 4.0 - k), vec3<f32>(0.0), vec3<f32>(1.0)));
+}
+
+fn point_feather(v: f32, offset: u32) -> f32 {
+    let lo = T[offset];
+    let full_lo = T[offset + 1u];
+    let full_hi = T[offset + 2u];
+    let hi = T[offset + 3u];
+    if v < lo || v > hi {
+        return 0.0;
+    }
+    if v < full_lo {
+        return smooth_(lo, full_lo, v);
+    }
+    if v > full_hi {
+        return smooth_(hi, full_hi, v);
+    }
+    return 1.0;
+}
+
+fn point_colour(rgb: vec3<f32>) -> vec3<f32> {
+    let offset = P.i[3].w;
+    let lin = vec3<f32>(srgb_to_linear(abs(rgb.r)), srgb_to_linear(abs(rgb.g)), srgb_to_linear(abs(rgb.b))) * sign(rgb);
+    let original = point_matrix(offset + 1u, lin);
+    let clipped = clamp(original, vec3<f32>(0.0), vec3<f32>(1.0));
+    let before = point_hsv(clipped);
+    var hsv = before;
+    let count = u32(T[offset]);
+    for (var i = 0u; i < count; i++) {
+        if hsv.y <= 0.025 {
+            break;
+        }
+        let start = offset + 19u + i * 20u;
+        let source = table_triplet(start);
+        let hue = point_wrap(hsv.x - source.x + 3.0) - 3.0;
+        let value = linear_to_srgb(hsv.z);
+        let source_value = linear_to_srgb(source.z);
+        let scale = exp2(1.5 * (0.5 - T[start + 6u]));
+        let weight = smooth_(0.025, 0.058, hsv.y)
+            * point_feather(0.5 + hue * scale / 1.375, start + 7u)
+            * point_feather(source.y + (hsv.y - source.y) * scale, start + 11u)
+            * point_feather(source_value + (value - source_value) * scale, start + 15u);
+        if weight == 0.0 {
+            continue;
+        }
+        let shift = table_triplet(start + 3u) * weight;
+        let variance = T[start + 19u] * weight;
+        let gain = 1.0 + 0.9 * abs(shift.y);
+        let sat_gain = select(gain, 1.0 / gain, shift.y < 0.0);
+        let val_gain = exp2((1.39 * abs(shift.z) - 0.24 * shift.z * shift.z) * sign(shift.z));
+        let saturation = (source.y + (hsv.y - source.y) * exp2(0.79 * variance)) * sat_gain;
+        let shifted_value = source_value + (value - source_value) * exp2(0.21 * variance);
+        hsv = vec3<f32>(
+            point_wrap(hsv.x + shift.x * (35.0 / 60.0) + hue * variance),
+            clamp(saturation, 0.0, 1.0),
+            clamp(srgb_to_linear(shifted_value) * val_gain, 0.0, 1.0),
+        );
+    }
+    if all(hsv == before) {
+        return rgb;
+    }
+    let out = point_matrix(offset + 10u, original + (point_rgb(hsv) - clipped));
+    return vec3<f32>(linear_to_srgb(abs(out.r)), linear_to_srgb(abs(out.g)), linear_to_srgb(abs(out.b))) * sign(out);
+}
+
 fn look_cell(r: u32, g: u32, b: u32) -> vec3<f32> {
-    let at = P.i[2].w + ((b * 33u + g) * 33u + r) * 3u;
+    let at = P.i[2].w + 15u + ((b * 33u + g) * 33u + r) * 3u;
     return vec3<f32>(T[at], T[at + 1u], T[at + 2u]);
 }
 
-fn look(v: vec3<f32>, amount: f32) -> vec3<f32> {
+fn built_in_look(v: vec3<f32>, amount: f32) -> vec3<f32> {
     let inside = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
     let at = inside * 32.0;
     let low = min(vec3<u32>(floor(at)), vec3<u32>(31u));
@@ -276,6 +378,94 @@ fn look(v: vec3<f32>, amount: f32) -> vec3<f32> {
         result -= min(v, vec3<f32>(0.0)) * (lost * amount);
     }
     return result;
+}
+
+fn lut_input(v: vec3<f32>, encoding: u32) -> vec3<f32> {
+    if encoding == 1u {
+        return v;
+    }
+    var light = vec3<f32>(srgb_to_linear(abs(v.r)), srgb_to_linear(abs(v.g)), srgb_to_linear(abs(v.b)));
+    if encoding == 3u {
+        light = pow(light, vec3<f32>(1.0 / 2.4));
+    }
+    return light * sign(v);
+}
+
+fn lut_output(v: vec3<f32>, encoding: u32) -> vec3<f32> {
+    if encoding == 1u {
+        return v;
+    }
+    var light = abs(v);
+    if encoding == 3u {
+        light = pow(light, vec3<f32>(2.4));
+    }
+    return vec3<f32>(linear_to_srgb(light.r), linear_to_srgb(light.g), linear_to_srgb(light.b)) * sign(v);
+}
+
+fn lut_position(v: vec3<f32>, domain: u32, size: u32) -> vec3<f32> {
+    let lo = table_triplet(domain);
+    let hi = table_triplet(domain + 3u);
+    return clamp((v - lo) / (hi - lo), vec3<f32>(0.0), vec3<f32>(1.0)) * f32(size - 1u);
+}
+
+fn lut_shaper(v: vec3<f32>, domain: u32, data: u32, size: u32) -> vec3<f32> {
+    let pos = lut_position(v, domain, size);
+    let lo = min(vec3<u32>(pos), vec3<u32>(size - 2u));
+    let f = pos - vec3<f32>(lo);
+    let step = data + lo * 3u + vec3<u32>(0u, 1u, 2u);
+    let a = vec3<f32>(T[step.r], T[step.g], T[step.b]);
+    let b = vec3<f32>(T[step.r + 3u], T[step.g + 3u], T[step.b + 3u]);
+    return a + (b - a) * f;
+}
+
+fn lut_cube(v: vec3<f32>, domain: u32, data: u32, edge: u32) -> vec3<f32> {
+    let pos = lut_position(v, domain, edge);
+    let lo = min(vec3<u32>(pos), vec3<u32>(edge - 2u));
+    let f = pos - vec3<f32>(lo);
+    var x = 0u;
+    var y = 1u;
+    var z = 2u;
+    if f[x] < f[y] {
+        x = 1u;
+        y = 0u;
+    }
+    if f[y] < f[z] {
+        let previous = y;
+        y = z;
+        z = previous;
+    }
+    if f[x] < f[y] {
+        let previous = x;
+        x = y;
+        y = previous;
+    }
+    let stride = vec3<u32>(3u, 3u * edge, 3u * edge * edge);
+    let a = data + lo.x * stride.x + lo.y * stride.y + lo.z * stride.z;
+    let b = a + stride[x];
+    let c = b + stride[y];
+    let d = c + stride[z];
+    return table_triplet(a) * (1.0 - f[x]) + table_triplet(b) * (f[x] - f[y])
+        + table_triplet(c) * (f[y] - f[z]) + table_triplet(d) * f[z];
+}
+
+fn look(v: vec3<f32>, amount: f32) -> vec3<f32> {
+    let start = P.i[2].w;
+    let encoding = u32(T[start]);
+    if encoding == 0u {
+        return built_in_look(v, amount);
+    }
+    let size = u32(T[start + 1u]);
+    let edge = u32(T[start + 2u]);
+    let first_domain = start + select(9u, 3u, size != 0u);
+    let inside = clamp(lut_input(v, encoding), table_triplet(first_domain), table_triplet(first_domain + 3u));
+    var output = inside;
+    if size != 0u {
+        output = lut_shaper(output, start + 3u, start + 15u, size);
+    }
+    if edge != 0u {
+        output = lut_cube(output, start + 9u, start + 15u + size * 3u, edge);
+    }
+    return v + (lut_output(output, encoding) - lut_output(inside, encoding)) * amount;
 }
 
 fn colour_stage(v_in: vec3<f32>, flags: u32) -> vec3<f32> {
@@ -303,9 +493,6 @@ fn colour_stage(v_in: vec3<f32>, flags: u32) -> vec3<f32> {
         let sat = max(max(v.x, v.y), v.z) - min(min(v.x, v.y), v.z);
         let f = 1.0 + saturation + max(dehaze, 0.0) * 0.25 + vibrance * (1.0 - min(sat * 1.6, 1.0));
         v = vec3<f32>(lum) + (v - vec3<f32>(lum)) * max(f, 0.0);
-    }
-    if (flags & HAS_GRADE) != 0u {
-        v = grade(v);
     }
     return v;
 }
@@ -398,8 +585,11 @@ fn frame_at(x: f32, y: f32, flags: u32) -> vec2<f32> {
         }
         p = centre + n * norm;
     }
+    let axes = P.f[22];
     let d = p - centre;
-    let canvas = vec2<f32>(centre.x + d.x * a.y - d.y * a.x, centre.y + d.x * a.x + d.y * a.y);
+    let oriented = vec2<f32>(dot(axes.xy, d), dot(axes.zw, d));
+    let view_centre = vec2<f32>(dot(abs(axes.xy), centre), dot(abs(axes.zw), centre));
+    let canvas = view_centre + vec2<f32>(oriented.x * a.y - oriented.y * a.x, oriented.x * a.x + oriented.y * a.y);
     return vec2<f32>((canvas.x - a.z) / b.x, (canvas.y - a.w) / b.y);
 }
 
@@ -577,6 +767,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     v = colour_stage(v, flags);
+    if (flags & HAS_POINT_COLOUR) != 0u {
+        v = point_colour(v);
+    }
+    if (flags & HAS_GRADE) != 0u {
+        v = grade(v);
+    }
     if (flags & HAS_LOOK) != 0u {
         v = look(v, P.f[5].z);
     }

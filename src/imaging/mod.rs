@@ -2,19 +2,38 @@
 
 pub mod color;
 pub mod curve;
+pub(crate) mod creative_lut;
 pub mod decode;
 pub mod calibration;
-// Where Core Image reads RAW files, only the tests read them this way.
-#[cfg(any(target_family = "wasm", test))]
+// The previous portable decoder remains available for reference tests on desktop.
+#[cfg(all(test, not(target_family = "wasm")))]
 pub mod camera_raw;
 pub mod detail;
 pub mod detect;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod face_index;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod models;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod enhance;
+pub(crate) mod merge;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod image_index;
 pub mod develop;
+pub(crate) mod cutout;
+pub(crate) mod annotation;
+pub(crate) mod lettering;
+pub(crate) mod camera_focus;
 pub mod effects;
 pub mod encode;
+#[cfg(target_os = "windows")]
+mod heif_windows;
 pub mod exif;
 pub mod geometry;
 pub mod gpu;
+pub(crate) mod hdr;
+#[cfg(target_os = "linux")]
+pub(crate) mod heif;
 pub mod lens;
 // A reader for the whole database format: parts of its API only its own tests use so far.
 #[allow(dead_code)]
@@ -24,21 +43,49 @@ pub mod grading;
 pub mod macos;
 pub mod masks;
 pub mod mixer;
+pub(crate) mod point_colour;
 #[cfg(target_os = "macos")]
 pub mod raw;
+// Linux and Windows open files through FlashRaw. The browser gives it bytes.
+#[cfg(not(target_os = "macos"))]
+#[path = "flash_raw.rs"]
+pub mod raw;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod raw_fixtures;
+#[cfg(target_os = "macos")]
+const _: () = assert!(matches!(crate::host::RAW_DECODER, Some(crate::host::RawDecoder::CoreImage)));
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const _: () = assert!(matches!(crate::host::RAW_DECODER, Some(crate::host::RawDecoder::FlashRaw)));
 pub mod noise;
+pub(crate) mod negative;
 pub mod output;
+pub mod orientation;
 pub mod perspective;
 pub mod profile;
 pub mod proof;
 pub mod proxy;
+pub(crate) mod retouch;
 pub mod scene;
 pub mod space;
 pub mod tiles;
 pub mod tiff_xmp;
 pub mod white;
+pub(crate) mod view_aids;
 #[cfg(target_os = "macos")]
 pub mod xmp;
+#[cfg(target_os = "linux")]
+#[path = "portable_xmp.rs"]
+pub mod xmp;
+#[cfg(target_os = "macos")]
+#[path = "portable_xmp.rs"]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod sidecar_xmp;
+#[cfg(target_os = "linux")]
+pub(crate) use xmp as sidecar_xmp;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod xmp_names;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod metadata_file;
 
 use std::sync::Arc;
 
@@ -190,6 +237,15 @@ pub struct Prepared {
     camera_look: std::sync::OnceLock<Option<Arc<profile::Lut3>>>,
     /// What the GPU pipeline keeps for this photo: its pixels and maps as textures.
     pub(crate) gpu: gpu::Cache,
+    retouched: std::sync::Mutex<Option<(retouch::Retouches, Arc<Prepared>)>>,
+    positive: std::sync::Mutex<Option<PositiveCache>>,
+    pub(crate) remove_patches: retouch::PatchCache,
+}
+
+struct PositiveCache {
+    negative: negative::Negative,
+    lens: Option<lens::LensGain>,
+    prepared: Arc<Prepared>,
 }
 
 impl Prepared {
@@ -225,7 +281,41 @@ impl Prepared {
             }
         });
         let luma = brightness;
-        Self { source, luma, fine: Default::default(), coarse: Default::default(), detail: Default::default(), profile: Default::default(), fringe: Default::default(), camera_look: Default::default(), gpu: Default::default() }
+        Self { source, luma, fine: Default::default(), coarse: Default::default(), detail: Default::default(), profile: Default::default(), fringe: Default::default(), camera_look: Default::default(), gpu: Default::default(), retouched: Default::default(), positive: Default::default(), remove_patches: Default::default() }
+    }
+
+    /// Reuse the corrected pixels and detail maps during later color and tone edits.
+    pub(crate) fn retouched(&self, edits: retouch::Retouches) -> Option<Arc<Prepared>> {
+        if edits.is_empty() || edits.get().iter().all(|item| !item.enabled || item.opacity == 0.0) {
+            return None;
+        }
+        let mut cache = self.retouched.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((for_edits, prepared)) = &*cache && *for_edits == edits {
+            return Some(prepared.clone());
+        }
+        let prepared = Arc::new(Self::for_one_develop(Arc::new(retouch::corrected(self, edits))));
+        *cache = Some((edits, prepared.clone()));
+        Some(prepared)
+    }
+
+    /// Convert once per film calibration. Colour, tone and detail work on the same
+    /// positive pixels even when successive edits use the GPU.
+    pub(crate) fn positive(&self, settings: &Settings) -> Option<Arc<Prepared>> {
+        let negative = settings.negative?;
+        let conversion = negative.active()?;
+        let lens = self.capture_gain(settings, (self.width(), self.height()));
+        let mut cache = self.positive.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = &*cache && value.negative == negative && value.lens == lens {
+            return Some(value.prepared.clone());
+        }
+        let image = conversion.source(&self.source, lens.as_ref(), (0, 0));
+        let prepared = Arc::new(Self::for_one_develop(Arc::new(image)));
+        *cache = Some(PositiveCache { negative, lens, prepared: prepared.clone() });
+        Some(prepared)
+    }
+
+    pub(crate) fn capture_gain(&self, settings: &Settings, (w, h): (u32, u32)) -> Option<lens::LensGain> {
+        lens::LensGain::new(settings, self.correction(settings).as_ref(), (w as f32, h as f32))
     }
 
     /// The sharpening and noise reduction maps for `settings`, or `None` when they ask for none.
@@ -303,7 +393,7 @@ impl Prepared {
                 .flatten();
             geometry::Warp::new(settings, correction.as_ref(), fringe, w, h)
         } else {
-            geometry::Warp::plain(w, h)
+            geometry::Warp::new(settings, None, None, w, h)
         }
     }
 
@@ -357,8 +447,22 @@ pub(crate) static ONE_AT_A_TIME: std::sync::atomic::AtomicBool = std::sync::atom
 
 /// How many threads per-pixel work is shared out between. In a browser it is one: this build
 /// has no threads to start there.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static RESERVED_CORES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn set_reserved_cores(cores: u32) {
+    RESERVED_CORES.store(cores, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn cores() -> usize {
-    if cfg!(target_family = "wasm") { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()) }
+    if cfg!(target_family = "wasm") {
+        return 1;
+    }
+    let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let available = available.saturating_sub(RESERVED_CORES.load(std::sync::atomic::Ordering::Relaxed) as usize);
+    available.max(1)
 }
 
 /// `std::thread::scope`, for sharing work out. In a browser, where no thread can be started,

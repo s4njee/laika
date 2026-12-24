@@ -28,7 +28,19 @@ pub fn cache_dir() -> PathBuf {
     home.join("Library/Caches/Laika")
 }
 
-fn user_dir() -> PathBuf {
+#[cfg(not(target_family = "wasm"))]
+pub fn log_dir() -> PathBuf {
+    let home = user_dir();
+    if cfg!(target_os = "windows") {
+        return windows_local(&home).join("Laika/Logs");
+    }
+    if cfg!(target_os = "linux") {
+        return absolute_env_path("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state")).join("laika");
+    }
+    home.join("Library/Logs/Laika")
+}
+
+pub(crate) fn user_dir() -> PathBuf {
     let var = if cfg!(target_os = "windows") { "USERPROFILE" } else { "HOME" };
     absolute_env_path(var).unwrap_or_else(|| PathBuf::from("."))
 }
@@ -54,9 +66,7 @@ fn data_dir_in(support: &Path) -> PathBuf {
 }
 
 pub fn catalog_override() -> Option<PathBuf> {
-    std::env::var_os("LAIKA_CATALOG")
-        .or_else(|| std::env::var_os("SILVERPRINT_CATALOG"))
-        .map(PathBuf::from)
+    crate::runtime_options::catalog_override().map(|(_, path)| path)
 }
 
 #[cfg(test)]
