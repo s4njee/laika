@@ -39,3 +39,9 @@ On macOS and Linux, set your camera utility to save still photos into a dedicate
 Leave **Filename prefix** blank to use the camera filenames. Enter a prefix such as `Studio` to save verified copies such as `Studio-0001.CR3` in the **Captures** subfolder. The camera utility keeps writing its originals into the session folder.
 
 The capture Loupe opens on a second display when supported. With one display, it opens in its own window. Choose **Pause Following** to hold a frame while imports continue, and **Follow Newest** to catch up. **End Session** or closing the capture Loupe stops the session. Laika remembers the setup for the catalog.
+
+## Migrate a Lightroom cloud library
+
+Choose **File → Import from Lightroom Cloud Library…** and select a local `.lrlibrary` package. Laika reviews a temporary catalog snapshot and matches available originals by their recorded SHA-256. If Lightroom keeps the originals in another folder, choose **Locate Originals…** from the review. Download any cloud-only originals using Lightroom before importing them.
+
+Originals stay where they are. The review shows unavailable files and skipped settings. Existing Laika entries keep their edits when you repeat a migration.

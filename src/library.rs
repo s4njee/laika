@@ -926,6 +926,9 @@ impl Laika {
                     "Changed in another app".into()
                 },
                 vec![
+                    button("Review differences", "xmp-review", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.review_xmp_differences(cx)))
+                        .into_any_element(),
                     read.into_any_element(),
                     button("Overwrite file", "xmp-overwrite", false)
                         .on_click(cx.listener(|this, _, _, cx| this.save_selected_metadata(cx)))

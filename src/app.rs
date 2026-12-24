@@ -462,6 +462,7 @@ pub struct Laika {
     pub(crate) diagnostics: crate::diagnostics::Diagnostics,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) lightroom_dialog: Option<crate::lightroom::ImportDialog>,
+    pub(crate) xmp_review_dialog: Option<(Entity<Dialog>, Subscription)>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) folder_watch: crate::folder_watch::State,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1067,6 +1068,7 @@ impl Laika {
             diagnostics: Default::default(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             lightroom_dialog: None,
+            xmp_review_dialog: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             folder_watch: Default::default(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2876,7 +2878,7 @@ impl Render for Laika {
         let safe_mode = None::<gpui_pre::Div>;
         #[cfg(target_os = "macos")]
         self.sync_edr(window, cx,
-            preview.is_some() || lightroom_dialog.is_some() || catalog_transfer_dialog.is_some()
+            preview.is_some() || lightroom_dialog.is_some() || catalog_transfer_dialog.is_some() || self.xmp_review_dialog.is_some()
                 || folder_watch_dialog.is_some() || diagnostics_dialog.is_some() || update_dialog.is_some() || actions_dialog.is_some());
         let root = div()
             .id("laika")
@@ -3205,7 +3207,8 @@ impl Render for Laika {
                 let root = root
                     .on_action(cx.listener(|this, _: &ExportAlbum, window, cx| this.request_album_export(false, window, cx)))
                     .on_action(cx.listener(|this, _: &OpenFiles, _, cx| this.pick_open_paths(cx)))
-                    .on_action(cx.listener(|this, _: &ImportLightroomCatalog, _, cx| this.pick_lightroom_catalog(cx)))
+                    .on_action(cx.listener(|this, _: &ImportLightroomCatalog, _, cx| this.pick_lightroom_catalog(false, cx)))
+                    .on_action(cx.listener(|this, _: &ImportLightroomLibrary, _, cx| this.pick_lightroom_catalog(true, cx)))
                     .on_action(cx.listener(|this, _: &ImportCatalogPackage, _, cx| this.pick_catalog_transfer(cx)))
                     .on_action(cx.listener(|this, _: &ExportCatalogPackage, _, cx| this.open_catalog_export(cx)))
                     .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.request_update_check(cx)))
@@ -3313,6 +3316,7 @@ impl Render for Laika {
             .when(has_photos, |root| {
                 root.on_action(cx.listener(|this, _: &SaveMetadata, _, cx| this.save_selected_metadata(cx)))
                     .on_action(cx.listener(|this, _: &ReadMetadata, _, cx| this.read_selected_metadata(cx)))
+                    .on_action(cx.listener(|this, _: &ReviewXmp, _, cx| this.review_xmp_differences(cx)))
             })
             .on_action(cx.listener(|this, _: &Quit, _, cx| this.quit_app(cx)))
             .on_action(cx.listener(|this, _: &StartImport, _, cx| {
@@ -3385,6 +3389,7 @@ impl Render for Laika {
             .when_some(self.smart_editor.as_ref().map(|(d, ..)| d.clone()), |e, dialog| e.child(dialog))
             .when_some(self.preset_dialog.as_ref().map(|(d, ..)| d.clone()), |e, dialog| e.child(dialog))
             .children(lightroom_dialog)
+            .children(self.xmp_review_dialog.as_ref().map(|(dialog, _)| dialog.clone()))
             .children({
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 { self.publish_dialog.as_ref().map(|(dialog, _)| dialog.clone()) }

@@ -33,6 +33,7 @@ fn staged_export(root: &Path) {
         ExportOptions {
             originals: true,
             previews: true,
+            ..Default::default()
         },
         &Proxies::portable(&base),
     )
@@ -46,6 +47,7 @@ fn staged_export(root: &Path) {
         ExportOptions {
             originals: false,
             previews: false,
+            ..Default::default()
         },
         &Proxies::portable(&base),
     );
@@ -246,6 +248,7 @@ fn catalog_transfer_conflicts_allow_skip_replace_and_keep_both() {
         ExportOptions {
             originals: false,
             previews: false,
+            ..Default::default()
         },
         &proxy,
     )
@@ -353,6 +356,7 @@ fn catalog_transfer_preview_only_works_with_original_offline() {
         ExportOptions {
             originals: false,
             previews: true,
+            ..Default::default()
         },
         &Proxies::portable(&main),
     )
@@ -369,4 +373,54 @@ fn catalog_transfer_preview_only_works_with_original_offline() {
             .unwrap()
             .1
     );
+}
+
+#[test]
+fn portable_package_has_verified_sidecars_csv_and_rendered_jpegs() {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("Original.jpg");
+    image::RgbImage::from_pixel(64, 40, image::Rgb([20, 80, 160])).save(&source).unwrap();
+    let before = fs::read(&source).unwrap();
+    let db_path = temp.path().join("Main.laika");
+    let (mut db, _) = Db::create(&db_path, "Main").unwrap();
+    let sample = Catalog::sample();
+    let mut catalog = Catalog::new("Main", vec![sample.photos()[0].clone()], vec![], 1);
+    let id = catalog.photos()[0].id;
+    move_origin(catalog.photo_mut(id), source.clone());
+    catalog.photo_mut(id).title = "Wind, \"rain\"".into();
+    catalog.photo_mut(id).rating = 4;
+    let copy = catalog.virtual_copy(id);
+    catalog.photo_mut(copy).rating = 2;
+    db.save_all(&catalog).unwrap();
+    let bundle = temp.path().join("Exit Bundle");
+    export(
+        &db_path, &bundle, HashSet::from([id, copy]), None,
+        ExportOptions { originals: true, portable: true, rendered_jpegs: true, ..Default::default() },
+        &Proxies::portable(&db_path),
+    ).unwrap();
+    let bytes = fs::read(bundle.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let files = manifest["files"].as_object().unwrap();
+    assert!(files.contains_key(PACKAGE_CATALOG) && files.contains_key("metadata.csv"));
+    for (name, entry) in files {
+        let bytes = fs::read(bundle.join(name)).unwrap();
+        assert_eq!(entry["bytes"], bytes.len());
+        assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(bytes)));
+    }
+    assert_eq!(
+        fs::read_to_string(bundle.join("VERIFY.txt")).unwrap(),
+        format!("{:x}  manifest.json\n", Sha256::digest(bytes)),
+    );
+    for row in manifest["photos"].as_array().unwrap() {
+        let sidecar = fs::read(bundle.join(row["sidecar"].as_str().unwrap())).unwrap();
+        let xmp = crate::imaging::xmp::Xmp::parse(&sidecar).unwrap();
+        let rating = if row["id"] == id { "4" } else { "2" };
+        assert_eq!(xmp.get("xmp:Rating").as_deref(), Some(rating));
+        assert!(image::open(bundle.join(row["rendered_jpeg"].as_str().unwrap())).is_ok());
+    }
+    let csv = fs::read_to_string(bundle.join("metadata.csv")).unwrap();
+    assert!(csv.contains("\"Wind, \"\"rain\"\"\""));
+    assert_eq!(fs::read(source).unwrap(), before);
 }

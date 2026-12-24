@@ -137,3 +137,89 @@ fn refuses_an_open_or_uncheckpointed_source_without_touching_it() {
     assert!(read().is_err());
     assert_eq!(fs::read(wal).unwrap(), before);
 }
+
+#[test]
+fn reviews_cloud_library_against_locally_available_originals() {
+    use rusqlite::params;
+    use serde_json::{Value, json};
+
+    fn pack(value: &Value, out: &mut Vec<u8>) {
+        match value {
+            Value::String(text) => {
+                out.push(0xd9);
+                out.push(u8::try_from(text.len()).unwrap());
+                out.extend(text.as_bytes());
+            }
+            Value::Number(number) => {
+                out.push(0xcf);
+                out.extend(number.as_u64().unwrap().to_be_bytes());
+            }
+            Value::Object(fields) => {
+                out.push(0x80 | u8::try_from(fields.len()).unwrap());
+                for (key, value) in fields {
+                    pack(&json!(key), out);
+                    pack(value, out);
+                }
+            }
+            _ => panic!("unexpected fixture value"),
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let package = temp.path().join("Cloud.lrlibrary");
+    let library = package.join("user-catalog");
+    let originals = temp.path().join("Exported Lightroom Originals");
+    fs::create_dir_all(library.join("settings")).unwrap();
+    fs::create_dir(&originals).unwrap();
+    let original = originals.join("Renamed photo.png");
+    image::RgbImage::from_pixel(48, 32, image::Rgb([30, 90, 120])).save(&original).unwrap();
+    let bytes = fs::read(&original).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let settings = include_bytes!("../../tests/fixtures/catalogs/lightroom-sidecar.xmp");
+    let settings_sha = format!("{:x}", Sha256::digest(settings));
+    fs::write(library.join("settings").join(&settings_sha), settings).unwrap();
+    let catalog_file = library.join("Managed Catalog.mcat");
+    let connection = Connection::open(&catalog_file).unwrap();
+    connection.execute_batch(
+        "CREATE TABLE docs(fullDocId TEXT, type TEXT, subtype TEXT, winningRevSequence INT, deleted INT);
+         CREATE TABLE revs(sequence INTEGER PRIMARY KEY, content BLOB, deleted INT);",
+    ).unwrap();
+    let asset = |rating| json!({
+        "importSource": {"fileName": "Before rename.png", "fileSize": bytes.len(), "sha256": sha},
+        "ratings": {"user": {"rating": rating}},
+        "reviews": {"user": {"flag": "pick"}},
+        "captureDate": "2025-03-02T11:12:13Z",
+        "xmp": {"dc": {"title": {"x-default": "Coast"}, "subject": "shore"}},
+        "develop": {"xmpCameraRaw": {"sha256": settings_sha}},
+        "copy": {"copy_id": "photo-group"},
+    });
+    for (index, (id, kind, subtype, doc)) in [
+        ("library", "catalog", "", json!({})),
+        ("first", "asset", "image", asset(4)),
+        ("second", "asset", "image", asset(2)),
+        ("missing", "asset", "image", json!({"importSource": {"sha256": "f".repeat(64), "fileSize": 1}})),
+        ("album", "album", "collection", json!({"name": "Favorites"})),
+        ("membership", "album_asset", "", json!({"album": {"id": "album"}, "asset": {"id": "first"}})),
+    ].into_iter().enumerate() {
+        let mut encoded = Vec::new();
+        pack(&doc, &mut encoded);
+        connection.execute("INSERT INTO docs VALUES (?1, ?2, ?3, ?4, 0)", params![id, kind, subtype, index as i64]).unwrap();
+        connection.execute("INSERT INTO revs VALUES (?1, ?2, 0)", params![index as i64, encoded]).unwrap();
+    }
+    drop(connection);
+    let before = fs::read(&catalog_file).unwrap();
+    assert_eq!(read(&package).summary.unavailable_cloud, 3);
+    let migration = cloud::read(&package, Some(&originals), &AtomicBool::new(false)).unwrap();
+    assert_eq!(migration.summary.unavailable_cloud, 1);
+    assert_eq!(migration.summary.unread_develop, 0);
+    let catalog = Catalog::new("Destination", vec![], vec![], 1);
+    let plan = migration.plan(&catalog, Links::new());
+    assert_eq!((plan.originals, plan.copies, plan.existing), (1, 1, 0));
+    let master = plan.batch.photos.iter().find(|photo| photo.copy_of.is_none()).unwrap();
+    assert_eq!((master.name.as_str(), master.rating, master.title.as_str()), ("Renamed photo.png", 4, "Coast"));
+    assert_eq!(master.flag, Flag::Picked);
+    assert_eq!(master.keywords, ["shore"]);
+    assert!(plan.batch.meta.unwrap().collections.iter().any(|album| album.name == "Favorites" && album.members.contains(&master.id)));
+    assert_eq!(fs::read(catalog_file).unwrap(), before);
+    assert_eq!(fs::read(original).unwrap(), bytes);
+}

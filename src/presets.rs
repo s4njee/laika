@@ -943,6 +943,10 @@ fn is_set(name: &str, field: &Field) -> bool {
 }
 
 /// Read a Lightroom (Camera Raw) `.xmp` preset. `fallback_name` names it if the file doesn't.
+mod legacy;
+
+pub(crate) use legacy::{LegacyPreset, read as from_legacy_lightroom};
+
 pub fn from_lightroom(xml: &str, fallback_name: &str) -> Result<Imported, String> {
     let fields = crs_fields(xml).filter(|f| !f.is_empty()).ok_or("it isn't a Lightroom preset")?;
     let imported = from_lightroom_fields(&fields, fallback_name)?;

@@ -6,6 +6,7 @@ commands! {
         OpenTether => File, "Tethered Capture…", OutsideDialogs [];
         ImportCatalogPackage => File, "Import from Catalog…", OutsideDialogs [];
         ImportLightroomCatalog => File, "Import from Lightroom Catalog…", OutsideDialogs ["secondary-alt-i"];
+        ImportLightroomLibrary => File, "Import from Lightroom Cloud Library…", OutsideDialogs [];
         ImportApplePhotos => File, "Import from Apple Photos…", OutsideDialogs [];
         SyncApplePhotos => File, "Sync with Apple Photos", OutsideDialogs [];
         StartImport => File, "Start Import", Window ["secondary-enter"];
@@ -46,6 +47,7 @@ commands! {
         LocateOriginal => Photo, "Locate Original…", OutsideDialogs [];
         SaveMetadata => Photo, "Save Metadata to Files", Window ["secondary-s"];
         ReadMetadata => Photo, "Read Metadata from Files", Window ["secondary-alt-r"];
+        ReviewXmp => Photo, "Review XMP Differences…", OutsideDialogs [];
         EditCaptureTime => Photo, "Edit Capture Time…", OutsideDialogs [];
         TogglePick => Photo, "Toggle Pick Flag", Plain ["p"];
         Unpick => Photo, "Clear Flag", Plain ["u"];

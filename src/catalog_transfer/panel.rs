@@ -38,6 +38,8 @@ struct ExportPanel {
     scope: Entity<Select>,
     originals: Entity<Checkbox>,
     previews: Entity<Checkbox>,
+    portable: Entity<Checkbox>,
+    rendered_jpegs: Entity<Checkbox>,
 }
 
 struct ImportPanel {
@@ -145,10 +147,15 @@ impl Laika {
                 });
             }
         }
-        if scopes.is_empty() {
-            self.show_notice("Choose photos to export as a catalog.", cx);
+        if self.catalog.photos().is_empty() {
+            self.show_notice("Add photos before exporting a catalog.", cx);
             return;
         }
+        scopes.push(Scope {
+            label: format!("Entire catalog ({} photos)", self.catalog.photos().len()),
+            collection: None,
+            ids: self.catalog.photos().iter().map(|photo| photo.id).collect(),
+        });
         let items = scopes
             .iter()
             .enumerate()
@@ -157,6 +164,8 @@ impl Laika {
         let scope = cx.new(|_| Select::new("Photos to export", items, Some("0".into())));
         let originals = cx.new(|_| Checkbox::new("Include originals", false));
         let previews = cx.new(|_| Checkbox::new("Include smart previews", true));
+        let portable = cx.new(|_| Checkbox::new("Include portable XMP, CSV and checksums", false));
+        let rendered_jpegs = cx.new(|_| Checkbox::new("Include rendered JPEGs in the portable bundle", false));
         self.show_transfer_dialog(
             "Export as Catalog",
             State::Export(ExportPanel {
@@ -164,6 +173,8 @@ impl Laika {
                 scope,
                 originals,
                 previews,
+                portable,
+                rendered_jpegs,
             }),
             cx,
         );
@@ -515,6 +526,8 @@ impl Panel {
         let options = ExportOptions {
             originals: export_panel.originals.read(cx).is_checked(),
             previews: export_panel.previews.read(cx).is_checked(),
+            portable: export_panel.portable.read(cx).is_checked(),
+            rendered_jpegs: export_panel.rendered_jpegs.read(cx).is_checked(),
         };
         let result = self.app.update(cx, |app, _| {
             app.flush_blocking()?;
@@ -676,6 +689,7 @@ impl Render for Panel {
         let content = match &self.state {
             State::Export(export) => div().flex().flex_col().gap(px(spacing))
                 .child(export.scope.clone()).child(export.originals.clone()).child(export.previews.clone())
+                .child(export.portable.clone()).child(export.rendered_jpegs.clone())
                 .child(div().text_color(muted).child("Move the whole exported folder to another computer and open Catalog.laika inside it.")),
             State::Reading => div().child("Reading catalog…"),
             State::Import(import) => div().child(import.render(window, cx)),

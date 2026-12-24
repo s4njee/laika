@@ -10327,7 +10327,9 @@ fn settings_metadata_reads_external_changes_and_keeps_conflicts(cx: &mut TestApp
         app.dirty.insert(id);
         app.save_now(cx);
     });
-    external_rating(3);
+    metadata::write(&file, &Managed {
+        rating: 3, caption: "Caption from the file".into(), ..Default::default()
+    }, None).unwrap();
     app.update(main, |app, cx| app.check_files(Some(id), cx));
     settle(main);
     app.read_with(main, |app, _| {
@@ -10335,6 +10337,27 @@ fn settings_metadata_reads_external_changes_and_keeps_conflicts(cx: &mut TestApp
         assert_eq!(app.metadata_status(app.photo()), Status::Conflict);
         assert_eq!(metadata::read(&file, None).unwrap().0.rating, 3);
     });
+
+    app.update(main, |app, cx| app.review_xmp_differences(cx));
+    settle(main);
+    let click = |selector, main: &mut VisualTestContext| {
+        let target = main.debug_bounds(selector).unwrap_or_else(|| panic!("missing {selector}"));
+        main.simulate_click(target.center(), Modifiers::default());
+        settle(main);
+    };
+    click("xmp-keep-all", main);
+    click("xmp-choice-Caption", main);
+    click("mkit-select-option-1", main);
+    click("apply-xmp-review", main);
+
+    app.read_with(main, |app, _| {
+        assert!(app.xmp_review_dialog.is_none());
+        assert_eq!(app.photo().rating, 5);
+        assert_eq!(app.photo().caption, "Caption from the file");
+    });
+    let (saved, _) = metadata::read(&file, None).unwrap();
+    assert_eq!(saved.rating, 5);
+    assert_eq!(saved.caption, "Caption from the file");
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

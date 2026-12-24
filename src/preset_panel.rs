@@ -7,7 +7,7 @@
 //! - Right-click a preset for favourites, rename, update with the current settings, move to
 //!   another group, export as a Lightroom `.xmp` preset, or delete. Right-click one of your
 //!   groups to rename or delete it.
-//! - The import button reads Lightroom `.xmp` presets, as does dropping them on the window or
+//! - The import button reads Lightroom `.xmp` and `.lrtemplate` presets, as does dropping them on the window or
 //!   opening them with Laika. What a preset uses that Laika doesn't have yet is
 //!   reported and left out.
 
@@ -35,7 +35,7 @@ use crate::history::{HoverSource, MenuTarget};
 use crate::host;
 use crate::imaging::Settings;
 use crate::presets::{
-    self, DevelopPreset, FAVOURITES, Imported, PRESET_GROUPS, USER_FOLDER, amount_label, amount_of_label, history_key,
+    self, DevelopPreset, FAVOURITES, Imported, LegacyPreset, PRESET_GROUPS, USER_FOLDER, amount_label, amount_of_label, history_key,
     preset_of_key, presets_path,
 };
 use crate::sync_settings::Group;
@@ -201,8 +201,11 @@ impl Render for PresetPanel {
 
 /// Whether a dropped or opened file is a Lightroom preset (a RAW's sidecar isn't).
 pub fn is_preset_file(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
-        && std::fs::read_to_string(path).is_ok_and(|text| text.contains("crs:PresetType"))
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("lrtemplate")
+            || extension.eq_ignore_ascii_case("xmp")
+                && std::fs::read_to_string(path).is_ok_and(|text| text.contains("crs:PresetType"))
+    })
 }
 
 impl Laika {
@@ -490,9 +493,10 @@ impl Laika {
         rest
     }
 
-    /// Import Lightroom `.xmp` presets, and say what came in and what was left out.
+    /// Import Lightroom presets, and say what came in and what was left out.
     pub fn import_preset_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let mut imported: Vec<DevelopPreset> = Vec::new();
+        let mut metadata = Vec::new();
         let mut ignored: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         for path in paths {
@@ -500,9 +504,15 @@ impl Laika {
             let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let read = std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
-                .and_then(|xml| presets::from_lightroom(&xml, &stem));
+                .and_then(|text| {
+                    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("lrtemplate")) {
+                        presets::from_legacy_lightroom(&text, &stem)
+                    } else {
+                        presets::from_lightroom(&text, &stem).map(LegacyPreset::Develop)
+                    }
+                });
             match read {
-                Ok(Imported { preset, ignored: features }) => {
+                Ok(LegacyPreset::Develop(Imported { preset, ignored: features })) => {
                     let id = self.presets.add(preset);
                     if let Some(preset) = self.presets.get(&id) {
                         self.presets.collapsed.remove(&preset.folder);
@@ -514,6 +524,12 @@ impl Laika {
                         }
                     }
                 }
+                Ok(LegacyPreset::Metadata { name, values, ignored: features }) => {
+                    metadata.push((name, values));
+                    for feature in features {
+                        if !ignored.contains(&feature) { ignored.push(feature); }
+                    }
+                }
                 Err(reason) => failed.push(format!("{file}: {reason}")),
             }
         }
@@ -522,6 +538,25 @@ impl Laika {
             [one] => format!("Imported preset “{}” into {}.", one.name, one.folder),
             many => format!("Imported {} presets.", many.len()),
         };
+        if !metadata.is_empty() {
+            let count = metadata.len();
+            if self.change_preferences(cx, |prefs| {
+                let target = prefs.edit(&crate::settings::METADATA_PRESETS);
+                for (name, values) in metadata {
+                    let mut key = name.clone();
+                    let mut suffix = 2;
+                    while target.keys().any(|existing| existing.eq_ignore_ascii_case(&key)) {
+                        key = format!("{name} ({suffix})");
+                        suffix += 1;
+                    }
+                    target.insert(key, values);
+                }
+            }) {
+                text.push_str(&format!(" Imported {count} metadata preset{}.", if count == 1 { "" } else { "s" }));
+            } else {
+                text.push_str(" Couldn't save the metadata presets.");
+            }
+        }
         if !ignored.is_empty() {
             text.push_str(&format!(" Not available in Laika yet, so left out: {}.", ignored.join(", ")));
         }

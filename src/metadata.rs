@@ -900,6 +900,31 @@ mod io {
         Ok(doc)
     }
 
+    /// Write a portable packet without changing the original or its sidecar.
+    pub(crate) fn portable_packet(photo: &Photo) -> (Vec<u8>, Option<String>) {
+        let (current, warning) = match photo.origin.path().filter(|path| path.is_file()) {
+            Some(path) => match read_packet(path) {
+                Ok(packet) => (packet, None),
+                Err(error) => (Xmp::new(), Some(error)),
+            },
+            None => (Xmp::new(), None),
+        };
+        let mut output = current.clone();
+        apply_with(&current, &mut output, &Managed::of(photo), photo.as_shot, WritePolicy::default());
+        if let Some(date) = photo.capture_time {
+            output.set(CAPTURE_DATE, &date.xmp_date());
+        }
+        let location = photo.location_edit.or_else(|| photo.gps().map(|gps| Location {
+            gps: Some(gps),
+            source: crate::geo::Provenance::File,
+        }));
+        if let Some(location) = location {
+            for field in GPS_FIELDS { output.clear_value(field); }
+            for (field, value) in gps_properties(location) { output.set(field, &value); }
+        }
+        (output.serialize(), warning)
+    }
+
     fn read_document(path: &Path, placement: Placement) -> Result<(Xmp, bool), String> {
         let sidecar = sidecar_path(path);
         if let Some(doc) = read_sidecar(&sidecar)?

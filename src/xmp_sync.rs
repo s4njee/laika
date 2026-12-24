@@ -8,6 +8,8 @@
 //!
 //! File work runs in the background. Apple Photos originals and samples are never written.
 
+mod review;
+
 use crate::settings::AUTO_WRITE_XMP;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -642,6 +644,7 @@ impl Laika {
 
     /// Forget sync work from the previous catalog.
     pub fn reset_metadata_sync(&mut self) {
+        self.xmp_review_dialog = None;
         self.xmp_writing = HashSet::new();
         self.xmp_rewrite.clear();
         self.xmp_checking = false;
