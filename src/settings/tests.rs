@@ -30,6 +30,7 @@ fn sample(definition: &Definition) -> Value {
         Kind::Choice(choices) => json!(choices.iter().find(|id| default != json!(id)).unwrap()),
         Kind::Path => json!("/examples/folder"),
         Kind::Paths => json!(["/examples/catalog.laika", "/examples/recent.laika"]),
+        Kind::Text if definition.id == "develop.annotation_colour" => json!("#376BA4"),
         Kind::Text => json!("v9.0.0"),
         Kind::TileUrl => json!("https://maps.example/{z}/{x}/{y}.png"),
         Kind::Object { fields, .. } if fields.contains(&"notes") => {
@@ -62,6 +63,26 @@ fn sample(definition: &Definition) -> Value {
         Kind::Object { fields, .. } if fields.contains(&"follow") => json!({
             "folder": "/examples/session", "prefix": "Studio", "develop": null, "follow": true
         }),
+        Kind::Object { .. } if definition.id == "library.actions" => json!({
+            "entries": [{
+                "id": "3ed2ddfa-59a8-4875-9626-7ca0f1e75349",
+                "name": "Review",
+                "steps": [{"command": "keyword", "keyword": "Review"}]
+            }]
+        }),
+        Kind::Object { .. } if definition.id == "library.action_hooks" => json!({
+            "after_import": "3ed2ddfa-59a8-4875-9626-7ca0f1e75349", "after_export": null
+        }),
+        Kind::Object { .. } if definition.id == "privacy.plugin_approvals" => json!({
+            "entries": [{
+                "manifest": {"api": 1, "id": "example.review", "name": "Review", "permission": {"kind": "catalog"}},
+                "sha256": "a".repeat(64),
+                "enabled": false
+            }]
+        }),
+        Kind::Object { .. } if definition.id == "privacy.plugin_last_use" => {
+            json!({"at": 123, "host": "example.org"})
+        }
         Kind::Object { .. } => json!({"what": "copy", "sixteen_bit": false, "space": "p3"}),
         Kind::EditorPresets => json!([{
             "id": 1, "name": "Studio", "application": "/example/editor", "format": "tiff",
@@ -169,7 +190,7 @@ fn catalog_settings_override_and_reset_every_catalog_setting() {
     let mut settings = initial
         .edited(&defaults, |prefs| {
             for def in REGISTRY.iter().filter(|def| def.scope == Scope::Catalog) {
-                assert!((def.decode)(prefs, &values[def.id]));
+                assert!((def.decode)(prefs, &values[def.id]), "sample for {}", def.id);
                 prefs.edited.insert(def.id);
             }
         })

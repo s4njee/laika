@@ -2656,7 +2656,7 @@ mod story_export_tests {
 
         let independent = parent.join("single.html");
         let output = run(&request, &Destination::SingleFile(independent.clone()), &Progress::default()).unwrap().unwrap();
-        assert_eq!(output.folder, independent);
+        assert_eq!(output.folder, independent.canonicalize().unwrap());
         assert_eq!(output.files_written, 1);
         let html = fs::read_to_string(&independent).unwrap();
         assert_eq!(html.matches("src=\"data:image/webp;base64,").count(), 4);
