@@ -397,6 +397,7 @@ pub struct LayerPanel {
     active: Option<String>,
     controlled: bool,
     lockable: bool,
+    guidance: bool,
     focus: Option<FocusHandle>,
 }
 
@@ -441,14 +442,30 @@ impl Render for LayerDragPreview {
 impl LayerPanel {
     pub fn new(label: impl Into<String>, layers: Vec<LayerNode>) -> Self {
         let active = layers.first().map(|n| n.id.clone());
-        Self { label: label.into(), layers, active, controlled: false, lockable: true, focus: None }
+        Self {
+            label: label.into(),
+            layers,
+            active,
+            controlled: false,
+            lockable: true,
+            guidance: false,
+            focus: None,
+        }
     }
     pub fn controlled(
         label: impl Into<String>,
         layers: Vec<LayerNode>,
         active: Option<String>,
     ) -> Self {
-        Self { label: label.into(), layers, active, controlled: true, lockable: true, focus: None }
+        Self {
+            label: label.into(),
+            layers,
+            active,
+            controlled: true,
+            lockable: true,
+            guidance: false,
+            focus: None,
+        }
     }
     /// Whether layers can be locked; `true` by default. A panel that is not lockable renders no
     /// lock control and leaves the `ToggleLock` action unhandled.
@@ -456,6 +473,11 @@ impl LayerPanel {
         self.lockable = lockable;
         self
     }
+    pub fn guidance(mut self, enabled: bool) -> Self {
+        self.guidance = enabled;
+        self
+    }
+
     pub fn layers(&self) -> &[LayerNode] {
         &self.layers
     }
@@ -508,7 +530,9 @@ impl LayerPanel {
         self.select_index((idx as isize + step).clamp(0, rows.len() as isize - 1) as usize, cx);
     }
     fn toggle_visibility_for(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(node) = find_mut(&mut self.layers, &id) else { return };
+        let Some(node) = find_mut(&mut self.layers, &id) else {
+            return;
+        };
         // A layer always has visibility; a group only when it was given one.
         let state = match &mut node.kind {
             LayerKind::Layer { visible, .. } => Some(visible),
@@ -524,7 +548,9 @@ impl LayerPanel {
         }
     }
     fn toggle_lock_for(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(node) = find_mut(&mut self.layers, &id) else { return };
+        let Some(node) = find_mut(&mut self.layers, &id) else {
+            return;
+        };
         if let LayerKind::Layer { locked, .. } = &mut node.kind {
             let next = !*locked;
             if !self.controlled {
@@ -535,7 +561,9 @@ impl LayerPanel {
         }
     }
     fn group_for(&mut self, id: String, expand: bool, cx: &mut Context<Self>) {
-        let Some(node) = find_mut(&mut self.layers, &id) else { return };
+        let Some(node) = find_mut(&mut self.layers, &id) else {
+            return;
+        };
         if let LayerKind::Group { expanded, .. } = &mut node.kind
             && *expanded != expand
         {
@@ -547,11 +575,15 @@ impl LayerPanel {
         }
     }
     fn reorder(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(id) = self.active.clone() else { return };
+        let Some(id) = self.active.clone() else {
+            return;
+        };
         self.reorder_id(id, delta, cx);
     }
     fn reorder_id(&mut self, id: String, delta: isize, cx: &mut Context<Self>) {
-        let Some((parent, index, len)) = locate(&self.layers, &id, None) else { return };
+        let Some((parent, index, len)) = locate(&self.layers, &id, None) else {
+            return;
+        };
         let target = index as isize + delta;
         if target < 0 || target >= len as isize {
             return;
@@ -566,7 +598,9 @@ impl LayerPanel {
         cx.notify();
     }
     fn drop_before(&mut self, dragged: &LayerDrag, target_id: &str, cx: &mut Context<Self>) {
-        let Some(event) = reorder_before(&self.layers, &dragged.id, target_id) else { return };
+        let Some(event) = reorder_before(&self.layers, &dragged.id, target_id) else {
+            return;
+        };
         if !self.controlled
             && let Some(siblings) = siblings_mut(&mut self.layers, event.parent_id.as_deref())
         {
@@ -676,8 +710,9 @@ impl Render for LayerPanel {
             let drop_parent = drag.parent_id.clone();
             let row_fill = if active { look.active_bg } else { look.card };
             // High contrast draws glyphs on the solid active fill in `accent_text`, as Tree does.
-            let on_row =
-                |color: Rgba| if active && look.high_contrast { look.active_text } else { color };
+            let on_row = |color: Rgba| {
+                if active && look.high_contrast { look.active_text } else { color }
+            };
             let (hover_bg, hover_border) = (look.hover_bg, look.hover_border);
             let drop_border =
                 if active && look.high_contrast { look.active_text } else { look.drop };
@@ -804,6 +839,15 @@ impl Render for LayerPanel {
                         Some(visible),
                     )
                     .aria_label(visibility_label(group, visible))
+                    .when(self.guidance, |el| {
+                        #[cfg(feature = "tooltip")]
+                        return crate::tooltip::Tooltip::attach(
+                            el,
+                            visibility_label(group, visible),
+                        );
+                        #[cfg(not(feature = "tooltip"))]
+                        return el;
+                    })
                     .debug_selector({
                         let s = format!("layer-visible-{id}");
                         move || s.clone()

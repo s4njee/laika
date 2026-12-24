@@ -155,6 +155,15 @@ pub fn default_key_bindings() -> [KeyBinding; 12] {
     ]
 }
 
+#[derive(Clone, PartialEq)]
+pub struct InlineStyle {
+    pub font: gpui_pre::Font,
+    pub size: Pixels,
+    pub line_height: Pixels,
+    pub width: Pixels,
+    pub color: Rgba,
+}
+
 // ANCHOR: text_field_handler
 /// Minimal state for a multi-line field. Selection and marked ranges are UTF-8 byte offsets
 /// internally; the platform-facing handler converts UTF-16 code-unit ranges at its boundary.
@@ -177,6 +186,7 @@ pub struct TextArea {
     scroll: ScrollHandle,
     /// Font size set from `typography.body` during render and reused by the input handler.
     text_size: Option<Pixels>,
+    inline_style: Option<InlineStyle>,
     drag_anchor: Option<usize>,
 }
 
@@ -200,6 +210,7 @@ impl TextArea {
             last_bounds: None,
             scroll: ScrollHandle::new(),
             text_size: None,
+            inline_style: None,
             drag_anchor: None,
         }
     }
@@ -224,6 +235,7 @@ impl TextArea {
             last_bounds: None,
             scroll: ScrollHandle::new(),
             text_size: None,
+            inline_style: None,
             drag_anchor: None,
         }
     }
@@ -268,6 +280,17 @@ impl TextArea {
         self.coalesce_typing = false;
         cx.notify();
     }
+    pub fn set_inline_style(&mut self, style: InlineStyle, cx: &mut Context<Self>) {
+        if self.inline_style.as_ref() != Some(&style) {
+            self.inline_style = Some(style);
+            cx.notify();
+        }
+    }
+
+    fn text_inset(&self) -> Pixels {
+        if self.inline_style.is_some() { px(0.0) } else { px(FIELD_TEXT_INSET) }
+    }
+
     pub fn is_controlled(&self) -> bool {
         self.controlled
     }
@@ -332,7 +355,16 @@ impl TextArea {
     /// caret scrolling, and IME bounds match the rendered rows wherever a callback runs.
     fn text_style(&self, window: &Window) -> TextStyle {
         let mut style = window.text_style();
-        if let Some(size) = self.text_size {
+        if let Some(inline) = &self.inline_style {
+            style.font_family = inline.font.family.clone();
+            style.font_features = inline.font.features.clone();
+            style.font_fallbacks = inline.font.fallbacks.clone();
+            style.font_weight = inline.font.weight;
+            style.font_style = inline.font.style;
+            style.font_size = inline.size.into();
+            style.line_height = inline.line_height.into();
+            style.color = inline.color.into();
+        } else if let Some(size) = self.text_size {
             style.font_size = size.into();
         }
         style
@@ -398,7 +430,7 @@ impl TextArea {
         let inset = px(theme.spacing.small);
         let line_height = self.line_height(window);
         let lines =
-            self.shaped_lines(window, (bounds.size.width - px(FIELD_TEXT_INSET * 2.)).max(px(1.)));
+            self.shaped_lines(window, (bounds.size.width - self.text_inset() * 2.0).max(px(1.)));
         let cursor = if self.reversed { self.selection.start } else { self.selection.end };
         let caret_top = Self::position_for_byte(&lines, cursor, line_height).y + inset;
         let caret_bottom = caret_top + line_height;
@@ -529,12 +561,12 @@ impl EntityInputHandler for TextArea {
         let line_height = self.line_height(window);
         let lines = self.shaped_lines(
             window,
-            (element_bounds.size.width - px(FIELD_TEXT_INSET * 2.)).max(px(1.)),
+            (element_bounds.size.width - self.text_inset() * 2.0).max(px(1.)),
         );
         let start = Self::position_for_byte(&lines, bytes.start, line_height);
         let end = Self::position_for_byte(&lines, bytes.end, line_height);
         let origin = point(
-            element_bounds.left() + px(FIELD_TEXT_INSET) + start.x.min(end.x),
+            element_bounds.left() + self.text_inset() + start.x.min(end.x),
             element_bounds.top() + start.y.min(end.y),
         );
         Some(Bounds::new(
@@ -605,6 +637,7 @@ impl Render for TextArea {
         let input = cx.entity();
         let theme = *cx.global::<Theme>();
         self.text_size = Some(px(theme.typography.body));
+        let inline = self.inline_style.clone();
         let colors = &theme.colors;
         let look = look(&theme, self.disabled);
         let focused = self.marked.is_some() || focus.is_focused(window);
@@ -626,7 +659,12 @@ impl Render for TextArea {
                 .child(text.to_owned())
         } else {
             let bounds = self.last_bounds.unwrap_or_else(|| window.bounds());
-            let text_width = (bounds.size.width - px(FIELD_TEXT_INSET * 2.)).max(px(1.));
+            let text_width = self
+                .inline_style
+                .as_ref()
+                .map(|style| style.width)
+                .unwrap_or(bounds.size.width - self.text_inset() * 2.0)
+                .max(px(1.));
             let shaped_lines = self.shaped_lines(window, text_width);
             let line_height = self.line_height(window);
             let marker = self
@@ -766,6 +804,21 @@ impl Render for TextArea {
                     })
                     .key_context(KEY_CONTEXT)
                     .bg(look.fill)
+                    .when_some(inline, |field, style| {
+                        field
+                            .w(style.width)
+                            .h_auto()
+                            .min_h(style.line_height)
+                            .p_0()
+                            .border_0()
+                            .rounded_none()
+                            .shadow(Vec::new())
+                            .bg(gpui_pre::transparent_black())
+                            .font(style.font)
+                            .text_size(style.size)
+                            .line_height(style.line_height)
+                            .text_color(style.color)
+                    })
                     .when(!self.disabled, |e| e.track_focus(&focus))
                     .on_action(cx.listener(Self::select_all_action))
                     .on_action(cx.listener(Self::undo_action))
@@ -846,7 +899,9 @@ impl TextArea {
     }
 
     fn cut_action(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.selected_text().map(str::to_owned) else { return };
+        let Some(text) = self.selected_text().map(str::to_owned) else {
+            return;
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         let range = self.selection.clone();
         self.replace_bytes(range, "");
@@ -859,7 +914,9 @@ impl TextArea {
         if self.disabled {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
         let range = self.selection.clone();
         self.replace_bytes(range, &text);
         cx.emit(InputChanged(self.text.clone()));
@@ -875,11 +932,11 @@ impl TextArea {
         let bounds = self.last_bounds?;
         let line_height = self.line_height(window);
         let lines =
-            self.shaped_lines(window, (bounds.size.width - px(FIELD_TEXT_INSET * 2.)).max(px(1.)));
+            self.shaped_lines(window, (bounds.size.width - self.text_inset() * 2.0).max(px(1.)));
         let offset = self.scroll.offset();
         let relative = point(
-            (position.x - bounds.left() - px(FIELD_TEXT_INSET)).max(px(0.)),
-            (position.y - bounds.top() - px(FIELD_TEXT_INSET) - offset.y).max(px(0.)),
+            (position.x - bounds.left() - self.text_inset()).max(px(0.)),
+            (position.y - bounds.top() - self.text_inset() - offset.y).max(px(0.)),
         );
         let mut byte = self.text.len();
         let mut y = relative.y;
@@ -910,7 +967,9 @@ impl TextArea {
         if self.disabled || event.button != MouseButton::Left {
             return;
         }
-        let Some(byte) = self.byte_index_for_point(event.position, window) else { return };
+        let Some(byte) = self.byte_index_for_point(event.position, window) else {
+            return;
+        };
         self.drag_anchor = Some(byte);
         self.selection = byte..byte;
         self.reversed = false;
@@ -929,8 +988,12 @@ impl TextArea {
         if self.disabled || !event.dragging() {
             return;
         }
-        let Some(anchor) = self.drag_anchor else { return };
-        let Some(pointer) = self.byte_index_for_point(event.position, window) else { return };
+        let Some(anchor) = self.drag_anchor else {
+            return;
+        };
+        let Some(pointer) = self.byte_index_for_point(event.position, window) else {
+            return;
+        };
         self.selection = anchor.min(pointer)..anchor.max(pointer);
         self.reversed = pointer < anchor;
         self.marked = None;
@@ -962,7 +1025,9 @@ impl TextArea {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(previous) = self.undo.pop() else { return false };
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
         self.redo.push(self.text.clone());
         self.text = previous;
         self.selection = self.text.len()..self.text.len();
@@ -972,7 +1037,9 @@ impl TextArea {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else { return false };
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
         self.undo.push(self.text.clone());
         self.text = next;
         self.selection = self.text.len()..self.text.len();

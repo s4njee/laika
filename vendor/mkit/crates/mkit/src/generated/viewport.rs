@@ -168,6 +168,8 @@ impl OverlayFrame {
 }
 
 type Painter = Rc<dyn Fn(Bounds<Pixels>, ViewTransform, &mut Window)>;
+type ZoomAnchor = Rc<dyn Fn(Point<f32>, gpui_pre::Size<Pixels>) -> Point<f32>>;
+
 type OverlayPainter = Rc<dyn Fn(&OverlayFrame, &mut Window, &mut App)>;
 
 /// Colours derived from theme tokens; see the spec's "Theme tokens used" table.
@@ -259,7 +261,9 @@ fn toolbar_button(
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .hover(
-            move |s| if look.high_contrast { s.border_color(c.accent) } else { s.bg(look.muted) },
+            move |s| {
+                if look.high_contrast { s.border_color(c.accent) } else { s.bg(look.muted) }
+            },
         )
         .focus_visible(move |s| {
             s.border_color(c.focus).bg(c.background).shadow(vec![focus_ring(look.ring)])
@@ -283,6 +287,7 @@ pub struct Viewport {
     pointer_down: bool,
     last_pointer: Option<Point<f32>>,
     overlay: Option<OverlayPainter>,
+    zoom_anchor: Option<ZoomAnchor>,
     pointer_events: bool,
     /// A `Pressed` was emitted and its `Released` is still owed.
     tool_press: bool,
@@ -317,6 +322,7 @@ impl Viewport {
             pointer_down: false,
             last_pointer: None,
             overlay: None,
+            zoom_anchor: None,
             pointer_events: false,
             tool_press: false,
             hover: None,
@@ -370,6 +376,15 @@ impl Viewport {
         painter: impl Fn(&OverlayFrame, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.overlay = Some(Rc::new(painter));
+        self
+    }
+
+    /// Map a canvas point to the corresponding anchor in the host's view.
+    pub fn map_zoom_anchor(
+        mut self,
+        map: impl Fn(Point<f32>, gpui_pre::Size<Pixels>) -> Point<f32> + 'static,
+    ) -> Self {
+        self.zoom_anchor = Some(Rc::new(map));
         self
     }
 
@@ -458,7 +473,11 @@ impl Viewport {
     }
 
     fn zoom(&mut self, factor: f32, point: Point<f32>, cx: &mut Context<Self>) {
-        self.request(self.transform.zoomed_at(point, factor), cx);
+        let anchor = match (&self.zoom_anchor, self.bounds.get()) {
+            (Some(map), Some(bounds)) => map(point, bounds.size),
+            _ => point,
+        };
+        self.request(self.transform.zoomed_at(anchor, factor), cx);
     }
 
     fn fit(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -520,8 +539,12 @@ impl Viewport {
         }
         self.tool_press = false;
         self.left_during_press = false;
-        let Some(bounds) = self.bounds.get() else { return };
-        let Some(local) = self.pointer_local(event.position) else { return };
+        let Some(bounds) = self.bounds.get() else {
+            return;
+        };
+        let Some(local) = self.pointer_local(event.position) else {
+            return;
+        };
         self.report(PointerPhase::Released, local, event.modifiers, event.click_count, cx);
         if bounds.contains(&event.position) {
             self.track(Some(local), cx);

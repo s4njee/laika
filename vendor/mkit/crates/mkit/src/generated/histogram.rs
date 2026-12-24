@@ -350,11 +350,14 @@ pub struct Region {
     pub end: f32,
     /// The value it stands for, as text, for the readout and assistive technology.
     pub value_text: String,
+    tooltip: Option<String>,
 }
 
 impl Region {
     pub fn new(id: impl Into<String>, label: impl Into<String>, start: f32, end: f32) -> Self {
-        let clamp = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let clamp = |v: f32| {
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+        };
         let (start, end) = (clamp(start), clamp(end));
         Self {
             id: id.into(),
@@ -362,7 +365,13 @@ impl Region {
             start: start.min(end),
             end: start.max(end),
             value_text: String::new(),
+            tooltip: None,
         }
+    }
+
+    pub fn tooltip(mut self, text: impl Into<String>) -> Self {
+        self.tooltip = Some(text.into());
+        self
     }
 
     pub fn value_text(mut self, text: impl Into<String>) -> Self {
@@ -427,6 +436,7 @@ pub struct InteractiveHistogram {
     series: Vec<Series>,
     channel_colors: Option<[Rgba; 3]>,
     clip_colors: Option<[Rgba; 2]>,
+    clip_tooltips: Option<[String; 2]>,
     height: f32,
     regions: Vec<Region>,
     clipped: (bool, bool),
@@ -448,6 +458,7 @@ impl InteractiveHistogram {
             series: Vec::new(),
             channel_colors: None,
             clip_colors: None,
+            clip_tooltips: None,
             height: 78.0,
             regions: Vec::new(),
             clipped: (false, false),
@@ -479,6 +490,26 @@ impl InteractiveHistogram {
     pub fn clip_colors(mut self, shadows: Rgba, highlights: Rgba) -> Self {
         self.clip_colors = Some([shadows, highlights]);
         self
+    }
+
+    pub fn clip_tooltips(mut self, shadows: String, highlights: String) -> Self {
+        self.clip_tooltips = Some([shadows, highlights]);
+        self
+    }
+
+    pub fn set_clip_tooltips(&mut self, tooltips: [String; 2], cx: &mut Context<Self>) {
+        if self.clip_tooltips.as_ref() != Some(&tooltips) {
+            self.clip_tooltips = Some(tooltips);
+            cx.notify();
+        }
+    }
+
+    pub fn set_clip_colors(&mut self, shadows: Rgba, highlights: Rgba, cx: &mut Context<Self>) {
+        let colors = [shadows, highlights];
+        if self.clip_colors != Some(colors) {
+            self.clip_colors = Some(colors);
+            cx.notify();
+        }
     }
 
     pub fn set_summary(&mut self, summary: impl Into<String>, cx: &mut Context<Self>) {
@@ -592,7 +623,9 @@ impl InteractiveHistogram {
     }
 
     fn region_down(&mut self, index: usize, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let Some(region) = self.regions.get(index) else { return };
+        let Some(region) = self.regions.get(index) else {
+            return;
+        };
         let id = region.id.clone();
         self.active = index;
         if event.click_count >= 2 {
@@ -719,6 +752,12 @@ impl Render for InteractiveHistogram {
                 .role(gpui::accesskit::Role::Slider)
                 .aria_label(region.label.clone())
                 .aria_value(region.value_text.clone())
+                .when_some(region.tooltip.clone(), |el, tip| {
+                    #[cfg(feature = "tooltip")]
+                    return crate::tooltip::Tooltip::attach(el, tip);
+                    #[cfg(not(feature = "tooltip"))]
+                    return el.aria_description(tip);
+                })
                 .when(hovered, |el| el.bg(Rgba { a: 0.06, ..theme.colors.text }))
                 .when(highlighted, |el| el.bg(Rgba { a: 0.12, ..theme.colors.text }))
                 .when(focused && self.active == index, |el| {
@@ -771,6 +810,17 @@ impl Render for InteractiveHistogram {
                 } else {
                     gpui::accesskit::Toggled::False
                 })
+                .when_some(
+                    self.clip_tooltips
+                        .as_ref()
+                        .map(|tips| tips[usize::from(clip == Clip::Highlights)].clone()),
+                    |el, tip| {
+                        #[cfg(feature = "tooltip")]
+                        return crate::tooltip::Tooltip::attach(el, tip);
+                        #[cfg(not(feature = "tooltip"))]
+                        return el.aria_description(tip);
+                    },
+                )
                 // A press here mustn't start a drag on the region underneath.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(ClippingToggled(clip))))

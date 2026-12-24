@@ -345,6 +345,13 @@ impl TagInput {
         self.suggestions = values;
         self
     }
+    /// Update suggestions for the current query and clear any stale keyboard selection.
+    pub fn set_query_suggestions(&mut self, values: Vec<Suggestion>, cx: &mut Context<Self>) {
+        self.suggestions = values;
+        self.active_suggestion = None;
+        cx.notify();
+    }
+
     pub fn validator(mut self, validator: impl Fn(&str) -> Option<String> + 'static) -> Self {
         self.validator = Some(Rc::new(validator));
         self
@@ -455,7 +462,9 @@ impl TagInput {
         if self.disabled {
             return;
         }
-        let Some(index) = self.selected_tag.filter(|i| *i < self.tags.len()) else { return };
+        let Some(index) = self.selected_tag.filter(|i| *i < self.tags.len()) else {
+            return;
+        };
         let mut tags = self.tags.clone();
         tags.remove(index);
         self.selected_tag = None;

@@ -210,6 +210,13 @@ impl Select {
         self.disabled = v;
         self
     }
+    pub fn set_option_label(&mut self, id: &str, label: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(option) = self.options.iter_mut().find(|option| option.id == id) {
+            option.label = label.into();
+            cx.notify();
+        }
+    }
+
     pub fn value(&self) -> Option<&str> {
         self.value.as_deref()
     }

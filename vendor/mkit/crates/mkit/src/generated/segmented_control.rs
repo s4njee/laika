@@ -157,6 +157,25 @@ impl SegmentedControl {
         self.orientation = v;
         self
     }
+    pub fn set_item_label(
+        &mut self,
+        value: &str,
+        label: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.value == value) {
+            item.label = label.into();
+            cx.notify();
+        }
+    }
+
+    pub fn set_tooltip(&mut self, value: &str, tooltip: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.value == value) {
+            item.tooltip = Some(tooltip.into());
+            cx.notify();
+        }
+    }
+
     pub fn value(&self) -> Option<&str> {
         self.value.as_deref()
     }

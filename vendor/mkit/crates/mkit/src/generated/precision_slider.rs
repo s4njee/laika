@@ -107,6 +107,35 @@ pub fn default_key_bindings() -> [KeyBinding; 7] {
 pub struct ChangeRequested(pub f64);
 impl EventEmitter<ChangeRequested> for PrecisionSlider {}
 
+#[derive(Clone, Copy)]
+pub enum FineModifier {
+    Shift,
+    Alt,
+    Control,
+    Primary,
+    Disabled,
+}
+
+impl FineModifier {
+    fn matches(self, modifiers: gpui_pre::Modifiers) -> bool {
+        match self {
+            Self::Shift => modifiers.shift,
+            Self::Alt => modifiers.alt,
+            Self::Control => modifiers.control,
+            Self::Primary if cfg!(target_os = "macos") => modifiers.platform,
+            Self::Primary => modifiers.control,
+            Self::Disabled => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct PointerSettings {
+    pub wheel: bool,
+    pub fine: FineModifier,
+    pub double_click_reset: bool,
+}
+
 pub struct PrecisionSlider {
     label: String,
     value: f64,
@@ -119,6 +148,7 @@ pub struct PrecisionSlider {
     disabled: bool,
     dragging: bool,
     fine_drag: bool,
+    pointer: PointerSettings,
     drag_origin_x: f32,
     drag_origin_value: f64,
     bounds: Option<Bounds<Pixels>>,
@@ -142,6 +172,11 @@ impl PrecisionSlider {
             disabled: false,
             dragging: false,
             fine_drag: false,
+            pointer: PointerSettings {
+                wheel: false,
+                fine: FineModifier::Shift,
+                double_click_reset: true,
+            },
             drag_origin_x: 0.0,
             drag_origin_value: 0.0,
             bounds: None,
@@ -182,6 +217,11 @@ impl PrecisionSlider {
         self.track_gradient = Some((from.into(), to.into()));
         self
     }
+    pub fn set_pointer_settings(&mut self, settings: PointerSettings, cx: &mut Context<Self>) {
+        self.pointer = settings;
+        cx.notify();
+    }
+
     pub fn value(&self) -> f64 {
         self.value
     }
@@ -253,13 +293,13 @@ impl PrecisionSlider {
             return;
         }
         let Some(bounds) = self.bounds else { return };
-        if event.click_count >= 2 {
+        if self.pointer.double_click_reset && event.click_count >= 2 {
             self.request(self.reset_value, cx);
             self.dragging = false;
             return;
         }
         self.dragging = true;
-        self.fine_drag = event.modifiers.shift;
+        self.fine_drag = self.pointer.fine.matches(event.modifiers);
         self.drag_origin_x = f32::from(event.position.x);
         self.drag_origin_value = self.value;
         if let Some(focus) = self.focus.as_ref() {
@@ -270,6 +310,25 @@ impl PrecisionSlider {
         }
         self.bounds = Some(bounds);
     }
+    fn wheel(
+        &mut self,
+        event: &gpui_pre::ScrollWheelEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = match event.delta {
+            gpui_pre::ScrollDelta::Lines(delta) => delta.y,
+            gpui_pre::ScrollDelta::Pixels(delta) => delta.y.as_f32() / 40.0,
+        };
+        if delta == 0.0 {
+            return;
+        }
+        let step =
+            if self.pointer.fine.matches(event.modifiers) { self.step / 10.0 } else { self.step };
+        self.request(self.value + f64::from(delta.signum()) * step, cx);
+        cx.stop_propagation();
+    }
+
     fn pointer_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.dragging || !event.dragging() {
             return;
@@ -310,8 +369,9 @@ impl Render for PrecisionSlider {
         let fill_width = if self.bipolar { (pos - zero).abs() } else { pos };
         let disabled = self.disabled;
         let look = look(&theme);
-        let paint =
-            |color: Rgba| if disabled { dim(color, theme.colors.background) } else { color };
+        let paint = |color: Rgba| {
+            if disabled { dim(color, theme.colors.background) } else { color }
+        };
         let mut shadow = theme.shadows.small;
         if disabled {
             shadow.color = shadow.color.opacity(0.5);
@@ -377,6 +437,9 @@ impl Render for PrecisionSlider {
             .when(self.disabled, |el| {
                 el.aria_description("Unavailable")
                     .a11y_synthetic_children(|b| b.parent_node().set_disabled())
+            })
+            .when(self.pointer.wheel && !self.disabled, |el| {
+                el.on_scroll_wheel(cx.listener(Self::wheel))
             })
             .on_action(cx.listener(Self::inc))
             .on_action(cx.listener(Self::dec))

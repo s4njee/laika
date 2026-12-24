@@ -329,6 +329,7 @@ pub struct MenuBar {
     active_item: usize,
     submenu_path: Vec<usize>,
     disabled: bool,
+    overlay: bool,
     focus: FocusHandle,
 }
 
@@ -364,6 +365,7 @@ impl MenuBar {
             active_item: 0,
             submenu_path: Vec::new(),
             disabled: false,
+            overlay: false,
             focus,
         }
     }
@@ -371,6 +373,36 @@ impl MenuBar {
         self.disabled = value;
         self
     }
+    /// Display the open menu over the content below the bar.
+    pub fn overlay(mut self) -> Self {
+        self.overlay = true;
+        self
+    }
+
+    pub fn set_model(&mut self, model: MenuBarModel, cx: &mut Context<Self>) {
+        let focused = self.model.menus.get(self.focused_menu).map(|menu| menu.id.clone());
+        let open = self.open_menu_id().map(str::to_owned);
+        self.model = model;
+        self.focused_menu = self
+            .model
+            .menus
+            .iter()
+            .position(|menu| !menu.disabled && Some(&menu.id) == focused.as_ref())
+            .or_else(|| self.model.menus.iter().position(|menu| !menu.disabled))
+            .unwrap_or(0);
+        self.set_open_menu(open.as_deref(), cx);
+    }
+
+    pub fn open_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.disabled
+            && let Some(index) = self.model.menus.iter().position(|menu| !menu.disabled)
+        {
+            self.focused_menu = index;
+            window.focus(&self.focus, cx);
+            self.request_open(Some(index), cx);
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         self.open_menu.is_some()
     }
@@ -602,6 +634,7 @@ impl Render for MenuBar {
         let icon_size = theme.spacing.large;
         let mut root = div()
             .id("menu-bar")
+            .relative()
             .debug_selector(|| "menu-bar".to_owned())
             .role(gpui_pre::accesskit::Role::MenuBar)
             .track_focus(&focus)
@@ -894,23 +927,26 @@ impl Render for MenuBar {
                     }
                 })
                 .collect::<Vec<_>>();
-            root = root.child(
-                div()
-                    .id("menu-popup")
-                    .debug_selector(|| "menu-popup".to_owned())
-                    .role(gpui_pre::accesskit::Role::Menu)
-                    .p(px(theme.spacing.xsmall))
-                    .mt(px(theme.spacing.xsmall))
-                    .min_w(px(theme.controls.large * 5.0))
-                    .rounded(px(theme.radii.medium))
-                    .border(px(theme.borders.regular))
-                    .border_color(look.pane_border)
-                    .bg(look.pane)
-                    .shadow(vec![box_shadow(theme.shadows.medium)])
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            );
+            let pane = div()
+                .id("menu-popup")
+                .debug_selector(|| "menu-popup".to_owned())
+                .role(gpui_pre::accesskit::Role::Menu)
+                .p(px(theme.spacing.xsmall))
+                .mt(px(theme.spacing.xsmall))
+                .min_w(px(theme.controls.large * 5.0))
+                .rounded(px(theme.radii.medium))
+                .border(px(theme.borders.regular))
+                .border_color(look.pane_border)
+                .bg(look.pane)
+                .shadow(vec![box_shadow(theme.shadows.medium)])
+                .flex()
+                .flex_col()
+                .children(rows);
+            root = if self.overlay {
+                root.child(gpui_pre::deferred(pane.absolute().top_full().left_0()))
+            } else {
+                root.child(pane)
+            };
         }
         root
     }

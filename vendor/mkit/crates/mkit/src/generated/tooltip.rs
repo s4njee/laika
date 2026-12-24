@@ -19,6 +19,15 @@ pub struct Tooltip {
 }
 
 impl Tooltip {
+    /// Attach help to the element itself, preserving its layout and identity.
+    pub fn attach<E: StatefulInteractiveElement>(control: E, label: impl Into<String>) -> E {
+        let label = label.into();
+        control
+            .aria_description(label.clone())
+            .tooltip_show_delay(SHOW_DELAY)
+            .tooltip(move |_, cx| cx.new(|_| TooltipLabel(label.clone())).into())
+    }
+
     pub fn new(label: impl Into<String>, child: impl IntoElement) -> Self {
         Self {
             label: label.into(),
