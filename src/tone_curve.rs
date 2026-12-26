@@ -13,6 +13,7 @@
 //! One drag is one history step. The graph is mkit's `CurveEditor`; it only reports what the
 //! pointer asks for, and the photo's settings stay the single source of what the curve is.
 
+use crate::develop_help::{ControlHelp, ACTIVATE, CHOOSE};
 use gpui_pre::{AppContext, Context, Entity, IntoElement, Pixels, Point, Subscription, div, prelude::*, px};
 use mkit::button::{Button, Size as ButtonSize, Variant as ButtonVariant};
 use mkit::curve_editor::{
@@ -26,9 +27,11 @@ use mkit::select::{self, OptionItem, Select};
 use mkit::switch::{self, Switch};
 use mkit::tooltip::Tooltip;
 
+use crate::shortcuts::Command;
 use crate::app::Laika;
 use crate::assets::Icon;
-use crate::develop::{labelled_row, panel_trigger, toggler};
+use crate::workspace::Section;
+use crate::develop::{adjustment_header, labelled_row, panel_trigger, toggler};
 use crate::imaging::curve::{
     Channel, DEFAULT_SPLITS, POINT_PRESETS, PointCurve, REGIONS, parametric_samples, region_reach, stage_input,
 };
@@ -80,11 +83,11 @@ impl CurveView {
 
     fn segment(self) -> Segment {
         match self {
-            CurveView::Parametric => Segment::new(self.id(), "Regions").tooltip("Parametric curve"),
-            CurveView::Point(Channel::Rgb) => Segment::new(self.id(), "RGB").tooltip("Point curve"),
-            CurveView::Point(Channel::Red) => Segment::new(self.id(), "R").tooltip("Red point curve"),
-            CurveView::Point(Channel::Green) => Segment::new(self.id(), "G").tooltip("Green point curve"),
-            CurveView::Point(Channel::Blue) => Segment::new(self.id(), "B").tooltip("Blue point curve"),
+            CurveView::Parametric => crate::develop_help::segment(Segment::new(self.id(), "Regions"), "Regions", "Adjust tonal ranges with a parametric curve."),
+            CurveView::Point(Channel::Rgb) => crate::develop_help::segment(Segment::new(self.id(), "RGB"), "RGB point curve", "Adjust the combined red, green, and blue channels."),
+            CurveView::Point(Channel::Red) => crate::develop_help::segment(Segment::new(self.id(), "R"), "Red point curve", "Change the red channel independently."),
+            CurveView::Point(Channel::Green) => crate::develop_help::segment(Segment::new(self.id(), "G"), "Green point curve", "Change the green channel independently."),
+            CurveView::Point(Channel::Blue) => crate::develop_help::segment(Segment::new(self.id(), "B"), "Blue point curve", "Change the blue channel independently."),
         }
     }
 
@@ -546,15 +549,9 @@ impl Laika {
         let view = self.curve.view;
         let target = self.target == Some(TargetTool::Curve);
         let trigger = panel_trigger(PANEL, "Tone curve", open, cx)
-            .trailing(div().debug_selector(|| "tone-curve-switch".into()).child(self.curve.switch.clone()))
-            .on_toggle(toggler(cx, |this, cx| {
-                if let Some(i) = this.open_panels.iter().position(|p| *p == PANEL) {
-                    this.open_panels.remove(i);
-                } else {
-                    this.open_panels.push(PANEL);
-                }
-                cx.notify();
-            }));
+            .trailing(div().debug_selector(|| "tone-curve-switch".into()).child(self.curve.switch.clone().help("tip-tone-curve", "Tone curve", "Enable the saved tone curve for this photo.", ACTIVATE)))
+            .on_toggle(toggler(cx, |app, cx| app.toggle_adjustment(Section::ToneCurve, cx)));
+        let trigger = adjustment_header(Section::ToneCurve, trigger, cx);
         if !open {
             return div().border_b_1().border_color(p.border).child(trigger);
         }
@@ -578,7 +575,7 @@ impl Laika {
                 .gap(px(t.spacing.xsmall))
                 .children(Param::CURVE.iter().map(|&param| self.slider_row(param, cx)).collect::<Vec<_>>()),
             CurveView::Point(_) => labelled_row("Point curve", cx)
-                .child(div().flex_1().min_w(px(0.0)).child(self.curve.preset.clone())),
+                .child(div().flex_1().min_w(px(0.0)).child(self.curve.preset.clone().help("tip-curve-preset", "Curve preset", "Start with a preset curve shape.", CHOOSE))),
         };
         let body = div()
             .flex()
@@ -590,13 +587,13 @@ impl Laika {
                     .flex()
                     .items_center()
                     .gap(px(t.spacing.small))
-                    .child(div().flex_1().min_w(px(0.0)).child(self.curve.mode.clone()))
+                    .child(div().flex_1().min_w(px(0.0)).child(self.curve.mode.clone().help("tip-curve-mode", "Curve mode", "Choose broad regions or a curve for the composite and individual channels.", CHOOSE)))
                     .child(
                         div().debug_selector(|| "curve-target-button".into()).child(
                             // The tooltip needs its own stable id: with a fresh one each frame the
                             // button inside is a new element each frame and drops real clicks.
                             Tooltip::new(
-                                "Targeted adjustment: drag up or down on the photo  ⌥⇧⌘T",
+                                crate::develop_help::text("Targeted adjustment", "Drag directly on a tone in the photo to adjust its curve.", Command::ToggleCurveTarget.label(cx)),
                                 IconButton::new("Targeted adjustment", icon(Icon::Target, layout::ICON, p.text))
                                     .id(ui::id("curve-target"))
                                     .variant(if target { IconVariant::Secondary } else { IconVariant::Ghost })
@@ -607,7 +604,7 @@ impl Laika {
                         ),
                     ),
             )
-            .child(div().rounded(px(t.radii.small)).overflow_hidden().child(self.curve.editor.clone()))
+            .child(div().rounded(px(t.radii.small)).overflow_hidden().child(self.curve.editor.clone().help("tip-tone-curve-graph", "Tone curve graph", "Drag a region or a point to reshape tonal contrast.", "Arrow keys nudge a selected point · Delete removes it")))
             .child(
                 div()
                     .h(px(t.controls.small))
@@ -630,7 +627,8 @@ impl Laika {
                             .id(ui::id("curve-reset"))
                             .variant(ButtonVariant::Ghost)
                             .size(ButtonSize::Small)
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_curve_view(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.reset_curve_view(cx)))
+                            .help("curve-reset-help", "Reset Tone curve", "Restore the default curve in the current mode.", ACTIVATE),
                     ),
             )
             .child(controls);

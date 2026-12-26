@@ -189,17 +189,20 @@ impl Local {
 
 /// One mask's local adjustments; all zero does nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub struct Adjust([f32; 14]);
+pub struct Adjust {
+    values: [f32; 14],
+    pub(crate) point_colours: super::point_colour::PointColours,
+}
 
 impl Adjust {
     pub fn get(&self, l: Local) -> f32 {
-        self.0[l.index()]
+        self.values[l.index()]
     }
 
     /// Set one adjustment, held to its slider's range.
     pub fn set(&mut self, l: Local, v: f32) {
         let (min, max, _) = l.range();
-        self.0[l.index()] = tidy(v).clamp(min, max);
+        self.values[l.index()] = tidy(v).clamp(min, max);
     }
 
     /// The same adjustments with these set.
@@ -211,8 +214,12 @@ impl Adjust {
         self
     }
 
+    pub fn sliders_are_zero(&self) -> bool {
+        self.values.iter().all(|&v| v == 0.0)
+    }
+
     pub fn is_zero(&self) -> bool {
-        self.0.iter().all(|&v| v == 0.0)
+        self.sliders_are_zero() && self.point_colours.is_empty()
     }
 }
 
@@ -551,8 +558,19 @@ impl Masks {
             hash.word(mask.name.len() as u64);
             hash.bytes(mask.name.as_bytes());
             hash.bytes(&[mask.on as u8, mask.invert as u8]);
-            for v in mask.adjust.0 {
+            for v in mask.adjust.values {
                 hash.real(v);
+            }
+            if !mask.adjust.point_colours.is_empty() {
+                // Discriminator before the component count. Existing mask IDs stay stable.
+                hash.word(u64::MAX);
+                let swatches = mask.adjust.point_colours.get();
+                hash.word(swatches.len() as u64);
+                for swatch in swatches.iter() {
+                    for value in swatch.numbers().into_iter().chain([swatch.variance]) {
+                        hash.real(value + 0.0);
+                    }
+                }
             }
             hash.word(mask.components.len() as u64);
             for component in &mask.components {
@@ -734,6 +752,9 @@ fn mask_to_json(mask: &Mask, stroke: &mut dyn FnMut(&Arc<Stroke>) -> Value) -> V
     if !adjust.is_empty() {
         map.insert("adjust".into(), Value::Object(adjust));
     }
+    if !mask.adjust.point_colours.is_empty() {
+        map.insert("point_colours".into(), mask.adjust.point_colours.to_json());
+    }
     let components = mask.components.iter().map(|component| {
         let mut map = Fields::new();
         map.insert("kind".into(), json!(component.shape.kind()));
@@ -839,6 +860,7 @@ fn masks_from_json(v: &Value, stroke: &dyn Fn(&Value) -> Option<Arc<Stroke>>) ->
                 adjust.set(local, value);
             }
         }
+        adjust.point_colours = super::point_colour::PointColours::from_json(&v["point_colours"]);
         Some(Mask {
             name: map.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
             on: !map.get("off").and_then(Value::as_bool).unwrap_or(false),

@@ -40,4 +40,5 @@ register_launcher() (
 if [ -n "${APPIMAGE:-}" ] && ! register_launcher; then
     printf '%s\n' 'Laika could not register its desktop launcher.' >&2
 fi
+export LD_LIBRARY_PATH="$appdir/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$appdir/usr/bin/laika" "$@"

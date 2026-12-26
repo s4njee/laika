@@ -229,6 +229,10 @@ impl Grain {
 
     /// [`Self::apply`] for a 16-bit RGB photo (export).
     pub fn apply16(&self, developed: &mut Developed16, scale: f32) {
+        self.apply16_at_range(developed, scale, false);
+    }
+
+    pub(crate) fn apply16_at_range(&self, developed: &mut Developed16, scale: f32, hdr: bool) {
         let (w, grain) = (developed.width as usize, *self);
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let threads = super::cores();
@@ -239,10 +243,21 @@ impl Grain {
                     for (r, row) in rows.chunks_mut(w * 3).enumerate() {
                         let v = ((i * band + r) as f32 + 0.5) / scale;
                         for (x, p) in row.chunks_exact_mut(3).enumerate() {
-                            let l = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
-                            let add = grain.at((x as f32 + 0.5) / scale, v, 1.0 / scale) * Grain::shows(l) * 65535.0;
-                            for c in p {
-                                *c = (*c as f32 + add + 0.5).clamp(0.0, 65535.0) as u16;
+                            let noise = grain.at((x as f32 + 0.5) / scale, v, 1.0 / scale);
+                            if hdr {
+                                let code = [p[0], p[1], p[2]].map(|c| super::develop::encode_srgb(super::hdr::unpack(c)));
+                                let l = (0.2126 * code[0] + 0.7152 * code[1] + 0.0722 * code[2]).min(1.0);
+                                let add = noise * Grain::shows(l);
+                                for (c, before) in p.iter_mut().zip(code) {
+                                    let light = super::develop::srgb_to_linear((before + add).max(0.0));
+                                    *c = (super::hdr::pack(light) * 65535.0).round() as u16;
+                                }
+                            } else {
+                                let l = (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 65535.0;
+                                let add = noise * Grain::shows(l) * 65535.0;
+                                for c in p {
+                                    *c = (*c as f32 + add + 0.5).clamp(0.0, 65535.0) as u16;
+                                }
                             }
                         }
                     }

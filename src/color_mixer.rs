@@ -8,6 +8,7 @@
 //!   much as they share the colour.
 //! - The switch in the panel's header turns the mix off without losing it.
 
+use crate::develop_help::{ControlHelp, ACTIVATE, CHOOSE};
 use std::sync::Arc;
 
 use gpui_pre::{AppContext, Context, Div, Entity, Hsla, IntoElement, Pixels, Point, Subscription, div, hsla, prelude::*, px};
@@ -20,7 +21,8 @@ use mkit::tooltip::Tooltip;
 
 use crate::app::{Preview, Laika};
 use crate::assets::Icon;
-use crate::develop::{panel_trigger, toggler};
+use crate::workspace::Section;
+use crate::develop::{adjustment_header, panel_trigger, toggler};
 use crate::imaging::mixer::{Band, Mix, auto_grey_mix, bands_of};
 use crate::imaging::{Param, Prepared, Settings};
 use crate::target::TargetTool;
@@ -64,11 +66,11 @@ impl MixerView {
 
     fn segment(self) -> Segment {
         match self {
-            MixerView::One(Mix::Hue) => Segment::new(self.id(), "Hue"),
-            MixerView::One(Mix::Saturation) => Segment::new(self.id(), "Sat").tooltip("Saturation"),
-            MixerView::One(_) => Segment::new(self.id(), "Lum").tooltip("Luminance"),
-            MixerView::All => Segment::new(self.id(), "All").tooltip("Hue, saturation and luminance"),
-            MixerView::Color => Segment::new(self.id(), "Color").tooltip("One colour at a time"),
+            MixerView::One(Mix::Hue) => crate::develop_help::segment(Segment::new(self.id(), "Hue"), "Hue", "Shift the colors toward their neighbors."),
+            MixerView::One(Mix::Saturation) => crate::develop_help::segment(Segment::new(self.id(), "Sat"), "Saturation", "Change the strength of each color."),
+            MixerView::One(_) => crate::develop_help::segment(Segment::new(self.id(), "Lum"), "Luminance", "Brighten or darken each color."),
+            MixerView::All => crate::develop_help::segment(Segment::new(self.id(), "All"), "All mixer sliders", "Show hue, saturation, and luminance together."),
+            MixerView::Color => crate::develop_help::segment(Segment::new(self.id(), "Color"), "Color bands", "Choose one band to adjust at a time."),
         }
     }
 }
@@ -130,12 +132,14 @@ pub struct MixerPanel {
 
 pub fn new_panel(cx: &mut Context<Laika>) -> (MixerPanel, Vec<Subscription>) {
     let view = MixerView::One(Mix::Hue);
-    let tabs = cx.new(|_| {
-        SegmentedControl::controlled(
+    let tabs = cx.new(|cx| {
+        let mut control = SegmentedControl::controlled(
             "Color mixer",
             MixerView::ALL.into_iter().map(MixerView::segment).collect(),
             Some(view.id().into()),
-        )
+        );
+        control.set_item_label("color", crate::strings::text(cx, "Color"), cx);
+        control
     });
     let switch = cx.new(|_| Switch::controlled("Color mixer on", true).label_hidden(true));
     let subscriptions = vec![
@@ -197,7 +201,7 @@ impl Laika {
         let label = match (self.photo().settings.bw, self.mixer.view) {
             (true, _) => "B&W mix".to_string(),
             (false, MixerView::One(mix)) => mix.label().to_string(),
-            (false, MixerView::All) => "Color mixer".to_string(),
+            (false, MixerView::All) => crate::strings::text(cx, "Color mixer").to_string(),
             (false, MixerView::Color) => self.mixer.band.label().to_string(),
         };
         self.edit(cx, |photo| {
@@ -270,7 +274,7 @@ impl Laika {
         let mix = self.mixer_target_mix(mix);
         let Some(colour) = self.mixer_colour_at(position, cx) else { return };
         let Some(mut parts) = bands_of(colour) else {
-            self.show_notice("That part of the photo is grey: there's no colour to adjust", cx);
+            self.show_notice(crate::strings::text(cx, "That part of the photo is grey: there's no colour to adjust"), cx);
             return;
         };
         parts.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -334,7 +338,7 @@ impl Laika {
             .child(
                 div().debug_selector(move || selector.clone()).child(
                     Tooltip::new(
-                        "Targeted adjustment: drag up or down on a colour in the photo",
+                        crate::strings::text(cx, "Targeted adjustment: drag up or down on a colour in the photo"),
                         IconButton::new(
                             format!("Targeted adjustment for {}", mix.label()),
                             icon(Icon::Target, layout::ICON, p.text),
@@ -365,7 +369,7 @@ impl Laika {
         let swatches = Band::ALL.map(|band| {
             let ring = if band == chosen { p.text.into() } else { gpui_pre::transparent_black() };
             Tooltip::new(
-                band.label(),
+                crate::develop_help::text(band.label(), "Show the controls for this band.", "Click to choose"),
                 div()
                     .id(("mixer-swatch", band as usize))
                     .debug_selector(move || format!("mixer-swatch-{}", band.label()))
@@ -394,7 +398,7 @@ impl Laika {
             .flex_col()
             .gap(px(t.spacing.xsmall))
             .child(div().h(px(t.controls.medium)).flex().items_center().justify_between().children(swatches))
-            .child(group_label(chosen.label(), cx).h(px(layout::SECTION_TITLE)).flex().items_center())
+            .child(group_label(chosen.label(), cx).h(ui::scaled(layout::SECTION_TITLE, cx)).flex().items_center())
             .children(rows)
     }
 
@@ -403,17 +407,12 @@ impl Laika {
         let t = theme(cx);
         let open = self.open_panels.contains(&PANEL);
         let bw = self.photo().settings.bw;
-        let title = if bw { "B&W mix" } else { "Color mixer" };
+        let title = if bw { "B&W mix" } else { crate::strings::text(cx, "Color mixer") };
         let trigger = panel_trigger(PANEL, title, open, cx)
-            .trailing(div().debug_selector(|| "color-mixer-switch".into()).child(self.mixer.switch.clone()))
-            .on_toggle(toggler(cx, |this, cx| {
-                if let Some(i) = this.open_panels.iter().position(|p| *p == PANEL) {
-                    this.open_panels.remove(i);
-                } else {
-                    this.open_panels.push(PANEL);
-                }
-                cx.notify();
-            }));
+            .trailing(div().debug_selector(|| "color-mixer-switch".into()).child(self.mixer.switch.clone().help("tip-color-mixer", crate::strings::text(cx, "Color mixer"), crate::strings::text(cx, "Enable the saved individual color adjustments."), ACTIVATE)))
+            .on_toggle(toggler(cx, |app, cx| app.toggle_adjustment(Section::ColorMixer, cx)));
+        let trigger = adjustment_header(Section::ColorMixer, trigger, cx)
+            .debug_selector(move || format!("mixer-heading-{title}"));
         if !open {
             return div().border_b_1().border_color(p.border).child(trigger);
         }
@@ -421,7 +420,8 @@ impl Laika {
             .id(ui::id("mixer-reset"))
             .variant(ButtonVariant::Ghost)
             .size(ButtonSize::Small)
-            .on_click(cx.listener(|this, _, _, cx| this.reset_mixer_view(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.reset_mixer_view(cx)))
+            .help("mixer-reset-help", crate::strings::text(cx, "Reset Color Mixer"), "Restore the defaults for the current mixer view.", ACTIVATE);
         let sets = match (bw, self.mixer.view) {
             (true, _) => vec![self.mixer_set(Mix::Grey, cx)],
             (false, MixerView::One(mix)) => vec![self.mixer_set(mix, cx)],
@@ -432,7 +432,7 @@ impl Laika {
             div().flex().items_center().justify_end().gap(px(t.spacing.small)).child(
                 div().debug_selector(|| "mixer-auto".into()).child(
                     Tooltip::new(
-                        "Set the mix from the photo's colours",
+                        crate::develop_help::text("Auto black-and-white mix", "Set the grayscale mix from the photo’s original colors.", ACTIVATE),
                         Button::new("Auto")
                             .id(ui::id("mixer-auto"))
                             .variant(ButtonVariant::Outline)
@@ -443,7 +443,7 @@ impl Laika {
                 ),
             )
         } else {
-            div().flex().items_center().gap(px(t.spacing.small)).child(div().flex_1().min_w(px(0.0)).child(self.mixer.tabs.clone()))
+            div().flex().items_center().gap(px(t.spacing.small)).child(div().flex_1().min_w(px(0.0)).child(self.mixer.tabs.clone().help("tip-mixer-view", "Mixer view", crate::strings::text(cx, "Choose a color dimension, all sliders, or one band at a time."), CHOOSE)))
         };
         let body = div()
             .flex()
@@ -451,6 +451,7 @@ impl Laika {
             .gap(px(t.spacing.xsmall))
             .pb(px(t.spacing.small))
             .child(top.child(reset))
+            .when(!bw, |body| body.child(self.render_point_colours(crate::point_colour_panel::ColourScope::Photo, cx)))
             .children(sets);
         div()
             .border_b_1()

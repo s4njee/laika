@@ -6,6 +6,7 @@ use std::io::Cursor;
 use exif::{In, Tag, Value};
 
 use super::lens::ShotInfo;
+use crate::capture_time::{self, CaptureTime};
 
 /// The camera and lens, how the shot was exposed, and when and where it was taken. Whatever
 /// the file doesn't say is `None`.
@@ -25,14 +26,28 @@ pub struct Shot {
     pub camera_model: Option<String>,
     /// The camera's own clock, as EXIF writes it: `2026:09:28 19:00:00`.
     pub date_time_original: Option<String>,
+    pub capture_time: Option<CaptureTime>,
     /// Latitude and longitude in degrees, north and east positive.
     pub gps: Option<(f64, f64)>,
+    pub gps_altitude: Option<f64>,
+    pub gps_direction: Option<f64>,
 }
 
 /// Read the EXIF in a JPEG, PNG or TIFF file's bytes. `None` when it has none that can be
 /// read.
 pub fn read(bytes: &[u8]) -> Option<Shot> {
     let exif = exif::Reader::new().read_from_container(&mut Cursor::new(bytes)).ok()?;
+    shot(&exif)
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_file(path: &std::path::Path) -> Option<Shot> {
+    let file = std::fs::File::open(path).ok()?;
+    let exif = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()?;
+    shot(&exif)
+}
+
+fn shot(exif: &exif::Exif) -> Option<Shot> {
     let value = |tag: Tag| exif.get_field(tag, In::PRIMARY).map(|field| &field.value);
     let number = |tag: Tag| match value(tag)? {
         Value::Rational(v) => v.first().map(|r| r.to_f64()),
@@ -53,6 +68,16 @@ pub fn read(bytes: &[u8]) -> Option<Shot> {
         let at = parts.first()?.to_f64() + parts.get(1).map_or(0.0, |m| m.to_f64() / 60.0) + parts.get(2).map_or(0.0, |s| s.to_f64() / 3600.0);
         at.is_finite().then(|| if text(side).as_deref() == Some(negative) { -at } else { at })
     };
+    let original = text(Tag::DateTimeOriginal);
+    let gps_utc = (|| {
+        let Value::Rational(parts) = value(Tag::GPSTimeStamp)? else { return None };
+        let [hours, minutes, seconds] = parts.as_slice() else { return None };
+        let clock = format!("{:02}:{:02}:{:02}", hours.to_f64() as u32, minutes.to_f64() as u32, seconds.to_f64() as u32);
+        capture_time::gps_utc(&text(Tag::GPSDateStamp)?, &clock)
+    })();
+    let capture_time = original.as_deref().and_then(|date| {
+        CaptureTime::from_exif(date, text(Tag::OffsetTimeOriginal).as_deref(), gps_utc)
+    });
     Some(Shot {
         iso: number(Tag::PhotographicSensitivity),
         f_number: number(Tag::FNumber),
@@ -63,7 +88,10 @@ pub fn read(bytes: &[u8]) -> Option<Shot> {
         lens_model: text(Tag::LensModel),
         camera_make: text(Tag::Make),
         camera_model: text(Tag::Model),
-        date_time_original: text(Tag::DateTimeOriginal).or_else(|| text(Tag::DateTime)),
+        date_time_original: original.or_else(|| text(Tag::DateTime)),
+        capture_time,
+        gps_altitude: number(Tag::GPSAltitude).map(|v| if number(Tag::GPSAltitudeRef) == Some(1.0) { -v } else { v }),
+        gps_direction: number(Tag::GPSImgDirection),
         gps: degrees(Tag::GPSLatitude, Tag::GPSLatitudeRef, "S").zip(degrees(Tag::GPSLongitude, Tag::GPSLongitudeRef, "W")),
     })
 }
@@ -119,8 +147,27 @@ pub(crate) mod tests {
         .into_iter()
         .map(|(tag, value)| Field { tag, ifd_num: In::PRIMARY, value })
         .collect();
+        jpeg_with_exif(&fields)
+    }
+
+    pub(crate) fn capture_jpeg(offset: Option<&str>) -> Vec<u8> {
+        let ascii = |text: &str| Value::Ascii(vec![text.as_bytes().to_vec()]);
+        let stamp = Value::Rational([10, 40, 10].map(|num| Rational {num, denom: 1}).to_vec());
+        let mut fields = vec![
+            (Tag::DateTimeOriginal, ascii("2026:10:04 00:10:12")),
+            (Tag::GPSDateStamp, ascii("2026:10:03")),
+            (Tag::GPSTimeStamp, stamp),
+        ];
+        if let Some(offset) = offset {
+            fields.push((Tag::OffsetTimeOriginal, ascii(offset)));
+        }
+        let fields: Vec<_> = fields.into_iter().map(|(tag, value)| Field { tag, ifd_num: In::PRIMARY, value }).collect();
+        jpeg_with_exif(&fields)
+    }
+
+    fn jpeg_with_exif(fields: &[Field]) -> Vec<u8> {
         let mut writer = Writer::new();
-        for field in &fields {
+        for field in fields {
             writer.push_field(field);
         }
         let mut tiff = Cursor::new(Vec::new());

@@ -1,6 +1,6 @@
 # Laika
 
-**A local-first photo library and RAW editor for macOS.**
+**A local-first photo library and non-destructive editor.**
 
 [![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-7357b5?style=flat-square)](Cargo.toml)
 [![macOS, Linux, and Windows downloads](https://img.shields.io/badge/desktop-macOS%20%7C%20Linux%20%7C%20Windows-333b46?style=flat-square)](#download)
@@ -11,27 +11,39 @@ Laika brings culling, non-destructive editing, and export into one desktop works
 
 ## Download
 
+<!-- BEGIN GENERATED DOWNLOADS -->
 **[Download Laika 0.2.0](https://github.com/s4njee/laika/releases/tag/v0.2.0)**
 
-The published 0.2.0 release uses a `.zip` on macOS and Windows and a `.tar.gz` on Linux.
-For the macOS ZIP, choose the Apple Silicon or Intel build for your Mac. Releases built with the
-new packaging workflow offer one universal `.dmg` for both kinds of Mac and an `.AppImage` on Linux.
-See the [release notes](docs/release-notes.md) for package instructions or browse [all releases](https://github.com/s4njee/laika/releases).
+### Which download?
 
-- **macOS.** Open the DMG and drag Laika into Applications. For the 0.2.0 ZIP, extract it and move
-  `Laika.app` into Applications. If macOS blocks an unnotarized preview, choose **Done**, open
+| Platform | Download | System requirements | Camera RAW | Other capabilities |
+| --- | --- | --- | --- | --- |
+| Mac with Apple Silicon | [`Laika-0.2.0-macos-arm64.zip`](https://github.com/s4njee/laika/releases/download/v0.2.0/Laika-0.2.0-macos-arm64.zip) | macOS 15 build baseline | Core Image. Check your camera in Apple’s lists for [macOS 15](https://support.apple.com/en-us/120534), [26](https://support.apple.com/en-us/122870) or [27](https://support.apple.com/en-us/127493). | JPEG, PNG, TIFF, HEIC, Apple Photos import, XMP read/write, Trash, Subject and People masks where Vision is available, display profiles, text watermarks, camera cards |
+| Mac with Intel | [`Laika-0.2.0-macos-x64.zip`](https://github.com/s4njee/laika/releases/download/v0.2.0/Laika-0.2.0-macos-x64.zip) | macOS 15 build baseline | Core Image. Check your camera in Apple’s lists for [macOS 15](https://support.apple.com/en-us/120534), [26](https://support.apple.com/en-us/122870) or [27](https://support.apple.com/en-us/127493). | JPEG, PNG, TIFF, HEIC, Apple Photos import, XMP read/write, Trash, Subject and People masks where Vision is available, display profiles, text watermarks, camera cards |
+| Linux x86-64 | [`Laika-0.2.0-linux-x64.tar.gz`](https://github.com/s4njee/laika/releases/download/v0.2.0/Laika-0.2.0-linux-x64.tar.gz) | Ubuntu 24.04-class desktop with Vulkan | Unavailable in this release | JPEG, PNG, TIFF |
+| Windows x86-64 | [`Laika-0.2.0-windows-x64.zip`](https://github.com/s4njee/laika/releases/download/v0.2.0/Laika-0.2.0-windows-x64.zip) | Direct3D 11. Built on Windows Server 2025 | Unavailable in this release | JPEG, PNG, TIFF |
+
+Minimum macOS and Windows versions are unverified.
+
+Sky and Object masks are available on all three platforms.
+<!-- END GENERATED DOWNLOADS -->
+
+- **macOS.** Extract the ZIP and move `Laika.app` into Applications. If macOS blocks the
+  unnotarized app, choose **Done**, open
   **System Settings → Privacy & Security**, scroll to **Security**, then click **Open Anyway**.
   Confirm **Open Anyway** and authenticate if prompted. On macOS 14 and earlier, Control-click
   Laika in Finder, choose **Open**, then click **Open** in the confirmation. Approve only the app
   you downloaded from the Laika release page. [Apple’s first-launch instructions and screenshot](https://support.apple.com/en-us/102445#openanyway)
-- **Linux.** Keep the AppImage where you want it to live. In its file properties, enable
-  executable permission, then double-click it. The first launch adds **Laika** to your apps menu.
-  The `.tar.gz` and [Flatpak build instructions](packaging/README.md#linux-flatpak) are available
-  for packagers.
+- **Linux.** Extract the tarball, then run `./laika` from the extracted `Laika` directory.
+  Keep the included `lensfun` directory beside the executable.
+- **Windows.** Extract the ZIP, then run `Laika.exe` from the extracted folder with `lensfun`
+  alongside it. The executable is unsigned.
 
 ![Apple’s screenshot of the Open Anyway button in Privacy & Security](https://cdsassets.apple.com/live/7WUAS350/images/macos/sequoia/macos-sequoia-system-settings-privacy-and-security-open-app-anyway.png)
 
-Core Image RAW decoding and Apple Photos integration are available on macOS.
+The [release notes for builds from this branch](docs/release-notes.md) describe the universal
+macOS DMG and Linux AppImage. See [camera RAW support](docs/raw-support.md) for Linux and browser builds.
+Browse [all releases](https://github.com/s4njee/laika/releases).
 
 ## Screenshots
 
@@ -64,7 +76,7 @@ On macOS, install the Xcode command-line tools and Rust 1.92 or newer. The mkit 
 cargo run --locked
 ```
 
-Choose **Try with sample photos** to explore the workspace without importing a library. To build a local app bundle:
+On the welcome screen, choose **Look around** to explore a temporary catalog of real sample photos. To build a local app bundle:
 
 ```sh
 cargo build

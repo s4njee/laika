@@ -1,10 +1,9 @@
 //! Culling: the pick/reject flag, colour labels, Caps Lock auto-advance, and Delete Rejected
 //! Photos.
 //!
-//! Lightroom's keys: P picks, X rejects, U unflags, 6–9 set the red, yellow, green and blue
-//! labels (again to clear), and with Caps Lock on each of those, and a rating, moves to the next
-//! photo. ⌘⌫ removes the rejected photos in the current source after a confirmation that offers
-//! removing them from the catalog or also moving their files to the Trash.
+//! Lightroom's flag, rating and label commands share the configured auto-advance behavior.
+//! Delete Rejected Photos operates on the current source. Moving originals to the Trash is
+//! available only from its confirmation dialog.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,10 +12,11 @@ use gpui_pre::{AppContext, Context, IntoElement, Render, WeakEntity, Window, div
 use mkit::button::{Button, Size as ButtonSize, Variant as ButtonVariant};
 use mkit::dialog::{Dialog, OpenChanged};
 
-use crate::app::Laika;
+use crate::app::{Laika, LibraryView};
+use crate::settings::{AUTO_ADVANCE, DELETE_CONFIRMATION, DELETE_THRESHOLD, RATE_FLAG_STACK};
 use crate::catalog::{Flag, Origin, PhotoId};
 use crate::host;
-use crate::metadata::{self, Store};
+use crate::metadata;
 use crate::ui::{self, palette, theme};
 
 /// What Delete Rejected Photos would remove.
@@ -66,6 +66,9 @@ pub fn confirmation(rejected: &Rejected) -> String {
         f if f == n => text.push_str(" Move to Trash also puts their files, and any XMP sidecars, in the Trash."),
         f => text.push_str(&format!(" Move to Trash also puts {f} files, and any XMP sidecars, in the Trash.")),
     }
+    if !rejected.files.is_empty() {
+        text.push_str(" Laika can't undo Move to Trash.");
+    }
     match rejected.apple_photos {
         0 => {}
         1 => text.push_str(" 1 is an Apple Photos original, which stays in your Photos library either way."),
@@ -89,22 +92,36 @@ fn trash(path: &Path) -> Result<(), String> {
         .map_err(|e| e.localizedDescription().to_string())
 }
 
-#[cfg(not(target_os = "macos"))]
-fn trash(_: &Path) -> Result<(), String> {
-    Err("moving files to the Trash needs macOS".into())
+#[cfg(target_os = "linux")]
+fn trash(path: &Path) -> Result<(), String> {
+    // GIO implements FreeDesktop Trash, including trash directories on removable volumes.
+    let outcome = std::process::Command::new("gio").args(["trash", "--"]).arg(path).output()
+        .map_err(|e| format!("Couldn't start the desktop Trash service. {e}"))?;
+    if outcome.status.success() {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&outcome.stderr);
+    Err(if error.trim().is_empty() { format!("The Trash service returned {}", outcome.status) } else { error.trim().to_string() })
 }
 
-/// Trash a photo's file and its sidecar. A file that's already gone counts as done.
-fn trash_photo(path: &Path) -> Result<(), String> {
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn trash(_: &Path) -> Result<(), String> {
+    Err("Move to Trash is unavailable on this platform".into())
+}
+
+/// Trash a photo's file and its sidecar. Separate a sidecar failure from a failed original.
+fn trash_photo(path: &Path) -> Result<Option<String>, String> {
     if path.exists() {
         trash(path)?;
     }
-    if let Store::Sidecar(sidecar) = metadata::store_for(path)
-        && sidecar.exists()
-    {
-        trash(&sidecar)?;
+    let sidecar = metadata::sidecar_path(path);
+    if sidecar.exists() {
+        if let Err(error) = trash(&sidecar) {
+            let name = sidecar.file_name().unwrap_or(sidecar.as_os_str()).to_string_lossy();
+            return Ok(Some(format!("The sidecar “{name}” stayed in its folder ({error})")));
+        }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The confirmation dialog's content.
@@ -119,9 +136,14 @@ impl Render for RejectPanel {
         let p = palette(cx);
         let can_trash = host::FILES && !self.rejected.files.is_empty();
         let act = |to_trash: bool| {
-            cx.listener(move |panel: &mut Self, _, _, cx| {
+            cx.listener(move |panel: &mut Self, _, window, cx| {
                 let rejected = panel.rejected.clone();
-                panel.app.update(cx, |app, cx| app.remove_rejected(rejected, to_trash, cx)).ok();
+                panel.app.update(cx, |app, cx| {
+                    app.remove_rejected(rejected, to_trash, cx);
+                    if app.reject_dialog.is_none() {
+                        window.focus(&app.focus, cx);
+                    }
+                }).ok();
             })
         };
         div()
@@ -141,8 +163,11 @@ impl Render for RejectPanel {
                             .id(ui::id("reject-cancel"))
                             .variant(ButtonVariant::Ghost)
                             .size(ButtonSize::Small)
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.app.update(cx, |app, cx| app.close_reject_dialog(cx)).ok();
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.app.update(cx, |app, cx| {
+                                    app.close_reject_dialog(cx);
+                                    window.focus(&app.focus, cx);
+                                }).ok();
                             })),
                     )
                     .when(can_trash, |e| {
@@ -172,13 +197,15 @@ impl Laika {
         let t = theme(cx);
         let current = self.catalog.label_index(&self.photo().label);
         let names = self.catalog.label_names.clone();
+        use crate::shortcuts::Command;
+        let commands = [Command::LabelRed, Command::LabelYellow, Command::LabelGreen, Command::LabelBlue, Command::LabelPurple];
         div().flex().items_center().gap(px(t.spacing.small)).children(names.into_iter().enumerate().map(|(index, name)| {
-            let tip = match index {
-                0..=3 => format!("{name}  {}", index + 6),
-                _ => name,
-            };
+            let key = commands[index].label(cx);
+            let tip = if key.is_empty() { "Click to assign or clear".into() } else { key };
             mkit::tooltip::Tooltip::new(
-                tip,
+                if self.module == crate::app::Module::Develop && crate::develop_help::SUPPORTED {
+                    crate::develop_help::text(&format!("{name} label"), "Assign or clear this color label.", tip)
+                } else { format!("{name}  {tip}") },
                 div()
                     .id(("label-swatch", index))
                     .size(px(16.0))
@@ -190,7 +217,7 @@ impl Laika {
                     .border_1()
                     .border_color(if current == Some(index) { p.text } else { gpui_pre::transparent_black().into() })
                     .child(ui::label_dot(index, 10.0))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_label(index, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.cull(window, cx, |app, cx| app.set_label(index, cx)))),
             )
             .id(ui::id(&format!("label-swatch-{index}-tip")))
         }))
@@ -198,20 +225,23 @@ impl Laika {
 
     /// Rename one of the five label colours for this catalog.
     pub fn rename_label(&mut self, index: usize, name: &str, cx: &mut Context<Self>) {
-        let before = self.catalog.label_names[index].clone();
-        let changed = self.catalog.rename_label(index, name);
-        if self.catalog.label_names[index] == before {
+        let mut names = self.catalog.label_names.clone();
+        let name = name.trim();
+        if name.is_empty() || names[index] == name
+            || names.iter().enumerate().any(|(slot, value)| slot != index && value.eq_ignore_ascii_case(name))
+        {
             return;
         }
-        self.dirty.extend(changed);
-        self.catalog_dirty = true;
-        self.save_now(cx);
-        cx.notify();
+        names[index] = name.to_owned();
+        self.change_catalog_preferences_grouped(Some(crate::undo::Group::LabelName(index)), cx, |prefs| {
+            prefs.set(&crate::settings::LABEL_NAMES, names)
+        });
     }
 
     /// Set the flag of every targeted photo.
     pub fn set_flag(&mut self, flag: Flag, cx: &mut Context<Self>) {
-        let count = self.mark_all(cx, |photo| photo.flag = flag);
+        let ids = self.rating_and_flag_targets();
+        let count = self.mark_photos(&ids, "flag", None, cx, |photo| photo.flag = flag);
         let what = match flag {
             Flag::Picked => "Picked",
             Flag::Rejected => "Rejected",
@@ -228,7 +258,7 @@ impl Laika {
     pub fn set_label(&mut self, index: usize, cx: &mut Context<Self>) {
         let name = self.catalog.label_names[index].clone();
         let label = if self.photo().label.eq_ignore_ascii_case(&name) { String::new() } else { name.clone() };
-        let count = self.mark_all(cx, |photo| photo.label = label.clone());
+        let count = self.mark_all("color label", cx, |photo| photo.label = label.clone());
         self.notice_batch(
             count,
             |n| if label.is_empty() { format!("Removed the {name} label from {n} photos") } else { format!("Labelled {n} photos {name}") },
@@ -236,30 +266,64 @@ impl Laika {
         );
     }
 
-    /// Caps Lock auto-advance: after flagging, rating or labelling one photo from the keyboard,
-    /// move to the next.
-    pub fn auto_advance(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if window.capslock().on && self.selection.len() < 2 {
+    /// Flags and ratings can apply to a whole stack even when only the cover is visible.
+    pub(crate) fn rating_and_flag_targets(&self) -> Vec<PhotoId> {
+        let targets = self.targets();
+        if !self.catalog_setting(&RATE_FLAG_STACK) || self.catalog.stacks.is_empty() {
+            return targets;
+        }
+        let mut seen = HashSet::new();
+        targets.iter().flat_map(|id| {
+            self.catalog.stacks.containing(*id).map_or(std::slice::from_ref(id), |stack| stack.members.as_slice())
+        }).copied().filter(|id| seen.insert(*id)).collect()
+    }
+
+    /// Keep the next photo from the order before the cull, since a flag, rating, or label
+    /// can change sorting or remove the current photo from a filter.
+    pub(crate) fn cull(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let advance = self.prefs.value(&AUTO_ADVANCE).enabled(window.capslock().on) && self.targets().len() == 1;
+        let review_navigation = self.module == crate::app::Module::Library && self.review.preview.is_none()
+            && matches!(self.library_view, LibraryView::Compare | LibraryView::Survey);
+        let before = (advance && !review_navigation).then(|| (self.selected, self.navigation_order()));
+        action(self, cx);
+        if let Some((active, order)) = before {
+            let remaining = self.navigation_order();
+            if let Some(next) = next_after_culling(active, &order, &remaining) {
+                self.select(next, cx);
+            }
+        } else if advance {
             self.step_selection(1, cx);
         }
     }
 
-    /// The rejected photos in the current source (whatever the filter or search shows).
-    pub fn rejected_in_source(&self) -> Rejected {
+    pub(crate) fn rejected_ids_in_source(&self) -> impl Iterator<Item = PhotoId> + '_ {
         let in_source = self.catalog.matcher(&self.source);
-        let ids = self.catalog.photos().iter().filter(|p| p.rejected() && in_source(p)).map(|p| p.id).collect();
-        removal(&self.catalog, ids)
+        self.catalog.photos().iter().filter(move |p| p.rejected() && in_source(p)).map(|p| p.id)
     }
 
-    /// ⌘⌫: ask before removing the rejected photos.
+    /// The rejected photos in the current source (whatever the filter or search shows).
+    pub fn rejected_in_source(&self) -> Rejected {
+        removal(&self.catalog, self.rejected_ids_in_source().collect())
+    }
+
+    /// Remove rejected photos from the current source under the chosen confirmation policy.
     pub fn delete_rejected(&mut self, cx: &mut Context<Self>) {
         if self.reject_dialog.is_some() {
             return;
         }
         let rejected = self.rejected_in_source();
         if rejected.ids.is_empty() {
-            let place = self.catalog.source_name(&self.source);
+            let place = self.source_title(&self.source);
             self.show_notice(format!("No rejected photos in {place}"), cx);
+            return;
+        }
+        if !self.prefs.value(&DELETE_CONFIRMATION).requires_confirmation(rejected.ids.len(), self.prefs.value(&DELETE_THRESHOLD)) {
+            self.remove_rejected(rejected, false, cx);
             return;
         }
         let app = cx.entity().downgrade();
@@ -285,15 +349,23 @@ impl Laika {
     /// Carry out the confirmation's choice. Files go to the Trash first, in the background; a
     /// photo whose file couldn't be trashed stays in the catalog.
     pub fn remove_rejected(&mut self, rejected: Rejected, to_trash: bool, cx: &mut Context<Self>) {
+        if to_trash && rejected.ids.iter().any(|id| self.xmp_writing.contains(id) || self.undo_log.trash_pending.contains(id)) {
+            self.show_notice("Wait for the current file operation before moving these photos to Trash.", cx);
+            return;
+        }
         self.close_reject_dialog(cx);
         if !to_trash {
             self.finish_remove(rejected.ids, 0, Vec::new(), cx);
             return;
         }
+        self.undo_log.trash_pending.extend(rejected.ids.iter().copied());
         let generation = self.generation;
         let files = rejected.files.clone();
         let task = cx.background_executor().spawn(async move {
-            files.into_iter().map(|(id, path)| (id, trash_photo(&path).map_err(|e| (path, e)))).collect::<Vec<_>>()
+            files.into_iter().map(|(_, path)| {
+                let result = trash_photo(&path);
+                (path, result)
+            }).collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
             let results = task.await;
@@ -302,19 +374,28 @@ impl Laika {
                     return;
                 }
                 let mut failed = Vec::new();
-                let mut keep = HashSet::new();
-                let mut trashed = 0;
-                for (id, result) in results {
+                let mut trashed = HashSet::new();
+                let mut sidecars = Vec::new();
+                for (path, result) in results {
                     match result {
-                        Ok(()) => trashed += 1,
-                        Err((path, error)) => {
-                            keep.insert(id);
-                            failed.push((path, error));
+                        Ok(note) => {
+                            trashed.insert(path);
+                            sidecars.extend(note);
                         }
+                        Err(error) => failed.push((path, error)),
                     }
                 }
-                let ids = rejected.ids.into_iter().filter(|id| !keep.contains(id)).collect();
-                this.finish_remove(ids, trashed, failed, cx);
+                for id in &rejected.ids {
+                    this.undo_log.trash_pending.remove(id);
+                }
+                let ids = rejected.ids.into_iter().filter(|&id| {
+                    this.catalog.contains(id) && !matches!(&this.catalog.photo(id).origin,
+                        Origin::File { path } if failed.iter().any(|(kept, _)| kept == path))
+                }).collect();
+                this.finish_remove_inner(ids, trashed.len(), failed, Some(trashed), cx);
+                if let Some(note) = sidecars.first() {
+                    this.show_notice(note.clone(), cx);
+                }
             })
             .ok();
         })
@@ -328,18 +409,36 @@ impl Laika {
         failed: Vec<(PathBuf, String)>,
         cx: &mut Context<Self>,
     ) {
-        let ids: Vec<PhotoId> = ids.into_iter().filter(|id| self.catalog.contains(*id)).collect();
-        let deleted = self.db.as_ref().map(|store| crate::save::lock(store).delete_photos(&ids));
-        if let Some(Err(e)) = deleted {
-            let text = if trashed > 0 {
-                format!("Moved {trashed} files to the Trash, but couldn't update the catalog: {e}")
-            } else {
-                format!("Couldn't remove the photos: {e}")
-            };
-            self.show_notice(text, cx);
-            return;
+        self.finish_remove_inner(ids, trashed, failed, None, cx);
+    }
+
+    pub(crate) fn queue_removed_rows(&mut self, gone: &HashSet<PhotoId>, cx: &mut Context<Self>) {
+        for &id in gone {
+            self.deleted.insert(id);
+            self.dirty.remove(&id);
+            self.thumb_seen.remove(&id);
+            self.forget_thumb(id, cx);
         }
-        let gone: HashSet<PhotoId> = ids.iter().copied().collect();
+        self.gallery = None;
+        self.timeline = None;
+        if self.previous_selection.is_some_and(|id| gone.contains(&id)) {
+            self.previous_selection = None;
+        }
+    }
+
+    fn finish_remove_inner(
+        &mut self, ids: Vec<PhotoId>, trashed: usize, failed: Vec<(PathBuf, String)>,
+        permanently_trashed: Option<HashSet<PathBuf>>, cx: &mut Context<Self>,
+    ) {
+        let ids: Vec<_> = ids.into_iter().filter(|id| self.catalog.contains(*id)
+            && !self.undo_log.trash_pending.contains(id)).collect();
+        let gone: HashSet<_> = ids.iter().copied().collect();
+        let before = if let Some(paths) = permanently_trashed {
+            self.undo_log.forget_trashed(&gone, &paths);
+            None
+        } else {
+            self.capture_removal(&gone)
+        };
         let origins: Vec<_> = ids.iter().map(|id| self.catalog.photo(*id).origin.clone()).collect();
         // A virtual copy left without its master becomes the master.
         let promoted = self.catalog.remove_photos(&gone);
@@ -355,19 +454,8 @@ impl Laika {
             }
         }
         self.dirty.extend(promoted);
-        for id in &ids {
-            self.dirty.remove(id);
-            self.thumb_failed.remove(id);
-            self.thumb_seen.remove(id);
-            if let Some(thumb) = self.thumbs.remove(id) {
-                cx.drop_image(thumb.image, None);
-            }
-        }
-        self.gallery = None;
-        self.timeline = None;
-        if self.previous_selection.is_some_and(|id| gone.contains(&id)) {
-            self.previous_selection = None;
-        }
+        self.queue_removed_rows(&gone, cx);
+        self.record_removal(before);
         // Collections lost members.
         self.catalog_dirty = true;
         self.save_now(cx);
@@ -398,9 +486,36 @@ impl Laika {
     }
 }
 
+fn next_after_culling(active: PhotoId, before: &[PhotoId], remaining: &[PhotoId]) -> Option<PhotoId> {
+    let Some(index) = before.iter().position(|&id| id == active) else {
+        return remaining.first().copied().filter(|&id| id != active);
+    };
+    if let Some(&next) = before.get(index + 1) && remaining.contains(&next) {
+        return Some(next);
+    }
+    let still_visible: HashSet<_> = remaining.iter().copied().collect();
+    if let Some(next) = before[index + 1..].iter().copied().find(|id| still_visible.contains(id)) {
+        return Some(next);
+    }
+    if still_visible.contains(&active) {
+        return None;
+    }
+    before[..index].iter().rev().copied().find(|id| still_visible.contains(id))
+        .or_else(|| remaining.first().copied())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_culling_advances_from_the_old_position_after_a_filter_or_sort_change() {
+        assert_eq!(next_after_culling(2, &[1, 2, 3, 4], &[1, 3, 4]), Some(3));
+        assert_eq!(next_after_culling(2, &[1, 2, 3, 4], &[2, 4, 3, 1]), Some(3));
+        assert_eq!(next_after_culling(2, &[1, 2, 3, 4], &[1, 4]), Some(4));
+        assert_eq!(next_after_culling(4, &[1, 2, 3, 4], &[1, 3]), Some(3));
+        assert_eq!(next_after_culling(4, &[1, 2, 3, 4], &[1, 3, 4]), None);
+    }
 
     #[test]
     fn the_confirmation_names_how_many_and_what_happens_to_files() {
@@ -415,6 +530,7 @@ mod tests {
         assert!(text.contains("puts 10 files") && text.contains("2 are Apple Photos originals"), "{text}");
         let one = Rejected { ids: vec![3], ..Default::default() };
         assert_eq!(confirmation(&one), "Remove 1 rejected photo from the catalog?");
+        assert!(text.contains("can't undo Move to Trash"));
     }
 
     /// The backlog's check for virtual copies: deleting a copy never touches the original

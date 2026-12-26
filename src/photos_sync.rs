@@ -230,9 +230,20 @@ impl Laika {
         // (The stamp is taken before the reading: a change during it is then seen as one
         // after it.)
         #[cfg(not(target_family = "wasm"))]
+        let treatment = crate::develop_defaults::ImportDevelop::new(self);
+        #[cfg(not(target_family = "wasm"))]
+        let credit = crate::metadata_policy::ImportCredit::for_app(self);
+        #[cfg(not(target_family = "wasm"))]
         let job = cx.background_executor().spawn(async move {
             let stamp = crate::apple_photos::stamp(&library);
-            let read = crate::apple_photos::read_library(&library).map(|contents| compare(&library, contents, &known, &left_out, first_id, batch));
+            let read = crate::apple_photos::read_library(&library).map(|contents| {
+                let mut changes = compare(&library, contents, &known, &left_out, first_id, batch);
+                for photo in &mut changes.added {
+                    treatment.initialize_photo(photo);
+                    credit.apply(photo);
+                }
+                changes
+            });
             (stamp, read)
         });
         // A page has the browser read it, here on its one thread.
@@ -363,6 +374,7 @@ impl Laika {
     /// followed, a collection whose album the library no longer has goes. Whether anything
     /// changed is returned.
     pub(crate) fn take_albums(&mut self, albums: Vec<Collection>, library: Option<&Path>) -> bool {
+        self.catalog.invalidate_queries();
         let mut changed = false;
         if let Some(library) = library {
             let there: HashSet<&str> = albums.iter().map(|album| album.id.as_str()).collect();
@@ -412,7 +424,7 @@ impl Laika {
                 return None;
             }
             let (label, tip) = match (following, self.photos_sync.asks) {
-                (false, _) => ("Photos library…", "Follow the Photos library on this Mac. Choose Photos Library in Pictures, or the Pictures folder. It is only ever read."),
+                (false, _) => ("Photos library…", "Follow a Photos library. Choose the library bundle or the Pictures folder that contains it. Laika reads the library without changing it."),
                 (true, true) => ("Reconnect Photos…", "Let this page read the Photos library again"),
                 (true, false) => ("Sync Photos", "Bring the catalog up to the Photos library"),
             };

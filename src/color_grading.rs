@@ -12,6 +12,7 @@
 //! One drag is one history step. The wheels are mkit's `ColourWheel`; they only report what the
 //! pointer asks for, and the photo's settings stay the single source of what the grade is.
 
+use crate::develop_help::{ControlHelp, ACTIVATE, CHOOSE};
 use gpui_pre::{AppContext, Context, Div, Entity, IntoElement, Subscription, div, prelude::*, px};
 use mkit::button::{Button, Size as ButtonSize, Variant as ButtonVariant};
 use mkit::colour_tools::{ColourWheel, WheelChanged, WheelDragPhase, WheelDragged, WheelReset};
@@ -20,7 +21,8 @@ use mkit::segmented_control::{self, Item as Segment, SegmentedControl};
 use mkit::switch::{self, Switch};
 
 use crate::app::Laika;
-use crate::develop::{panel_trigger, toggler};
+use crate::workspace::Section;
+use crate::develop::{adjustment_header, panel_trigger, toggler};
 use crate::imaging::Param;
 use crate::imaging::grading::{Part, Zone};
 use crate::ui::{self, MONO, group_label, palette, theme};
@@ -64,11 +66,11 @@ impl GradingView {
 
     fn segment(self) -> Segment {
         match self {
-            GradingView::All => Segment::new(self.id(), "All").tooltip("Shadows, midtones and highlights"),
-            GradingView::One(Zone::Shadows) => Segment::new(self.id(), "Shadows"),
-            GradingView::One(Zone::Midtones) => Segment::new(self.id(), "Mid").tooltip("Midtones"),
-            GradingView::One(Zone::Highlights) => Segment::new(self.id(), "High").tooltip("Highlights"),
-            GradingView::One(Zone::Global) => Segment::new(self.id(), "Global").tooltip("The whole photo"),
+            GradingView::All => crate::develop_help::segment(Segment::new(self.id(), "All"), "All wheels", "Show the shadows, midtones, and highlights together."),
+            GradingView::One(Zone::Shadows) => crate::develop_help::segment(Segment::new(self.id(), "Shadows"), "Shadows", "Tint the darkest parts of the photo."),
+            GradingView::One(Zone::Midtones) => crate::develop_help::segment(Segment::new(self.id(), "Mid"), "Midtones", "Tint the midtones of the photo."),
+            GradingView::One(Zone::Highlights) => crate::develop_help::segment(Segment::new(self.id(), "High"), "Highlights", "Tint the bright parts of the photo."),
+            GradingView::One(Zone::Global) => crate::develop_help::segment(Segment::new(self.id(), "Global"), "Global", "Tint the whole photo."),
         }
     }
 }
@@ -266,7 +268,7 @@ impl Laika {
             .child(
                 div()
                     .debug_selector(move || format!("grade-wheel-{}", zone.label()))
-                    .child(self.grading.small[index].clone()),
+                    .child(self.grading.small[index].clone().help(&format!("tip-wheel-small-{index}"), "Color wheel", "Drag around the wheel for hue and outward for saturation.", "Drag the wheel")),
             )
             .child(div().font_family(MONO).text_size(px(t.typography.caption)).text_color(p.text_muted).child(readout))
     }
@@ -275,16 +277,10 @@ impl Laika {
         let p = palette(cx);
         let t = theme(cx);
         let open = self.open_panels.contains(&PANEL);
-        let trigger = panel_trigger(PANEL, "Color grading", open, cx)
-            .trailing(div().debug_selector(|| "color-grading-switch".into()).child(self.grading.switch.clone()))
-            .on_toggle(toggler(cx, |this, cx| {
-                if let Some(i) = this.open_panels.iter().position(|p| *p == PANEL) {
-                    this.open_panels.remove(i);
-                } else {
-                    this.open_panels.push(PANEL);
-                }
-                cx.notify();
-            }));
+        let trigger = panel_trigger(PANEL, crate::strings::text(cx, crate::strings::text(cx, "Color grading")), open, cx)
+            .trailing(div().debug_selector(|| "color-grading-switch".into()).child(self.grading.switch.clone().help("tip-color-grading", crate::strings::text(cx, crate::strings::text(cx, "Color grading")), crate::strings::text(cx, crate::strings::text(cx, "Enable the saved color tints for each tonal range.")), ACTIVATE)))
+            .on_toggle(toggler(cx, |app, cx| app.toggle_adjustment(Section::ColorGrading, cx)));
+        let trigger = adjustment_header(Section::ColorGrading, trigger, cx);
         if !open {
             return div().border_b_1().border_color(p.border).child(trigger);
         }
@@ -304,7 +300,7 @@ impl Laika {
                         div().flex().justify_center().py(px(t.spacing.small)).child(
                             div()
                                 .debug_selector(|| "grade-wheel-large".into())
-                                .child(self.grading.large[zone as usize].clone()),
+                                .child(self.grading.large[zone as usize].clone().help("tip-wheel-large", crate::strings::text(cx, crate::strings::text(cx, "Color wheel")), "Drag around the wheel for hue and outward for saturation.", "Drag the wheel")),
                         ),
                     )
                     .children(rows)
@@ -315,7 +311,7 @@ impl Laika {
             .flex_col()
             .gap(px(t.spacing.small))
             .pb(px(t.spacing.small))
-            .child(self.grading.tabs.clone())
+            .child(self.grading.tabs.clone().help("tip-grading-view", "Grading view", "Choose one tonal range or see three wheels together.", CHOOSE))
             .child(wheels)
             .child(
                 div()
@@ -334,14 +330,15 @@ impl Laika {
                         .id(ui::id("grading-reset"))
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_grading_view(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_grading_view(cx)))
+                        .help("grading-reset-help", crate::strings::text(cx, crate::strings::text(cx, "Reset Color grading")), "Restore the default grade for the current view.", ACTIVATE),
                 ),
             );
         div()
             .border_b_1()
             .border_color(p.border)
             .child(trigger)
-            .child(DisclosurePanel::new("color-grading-panel", "Color grading").px(px(t.spacing.medium)).child(body))
+            .child(DisclosurePanel::new("color-grading-panel", crate::strings::text(cx, crate::strings::text(cx, "Color grading"))).px(px(t.spacing.medium)).child(body))
     }
 }
 

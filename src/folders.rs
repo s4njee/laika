@@ -25,7 +25,7 @@ pub fn dir_of(photo: &Photo) -> Option<&Path> {
     }
 }
 
-fn file_of(photo: &Photo) -> Option<&Path> {
+pub(crate) fn file_of(photo: &Photo) -> Option<&Path> {
     match &photo.origin {
         Origin::File { path } => Some(path),
         _ => None,
@@ -145,6 +145,7 @@ pub fn mount_of(path: &Path) -> PathBuf {
 pub fn volumes(roots: &[FolderNode]) -> Vec<Volume> {
     let mounts: BTreeSet<PathBuf> = roots.iter().map(|r| mount_of(&r.path)).collect();
     // The startup disk is listed in /Volumes under its name, as a link to "/".
+    #[cfg(target_os = "macos")]
     let startup = std::fs::read_dir("/Volumes")
         .ok()
         .into_iter()
@@ -152,11 +153,13 @@ pub fn volumes(roots: &[FolderNode]) -> Vec<Volume> {
         .flatten()
         .find(|entry| std::fs::read_link(entry.path()).is_ok_and(|to| to == Path::new("/")))
         .map(|entry| entry.file_name().to_string_lossy().into_owned());
+    #[cfg(not(target_os = "macos"))]
+    let startup = None;
     mounts
         .into_iter()
         .map(|mount| {
             let online = mount.is_dir();
-            let name = if mount == Path::new("/") { startup.clone().unwrap_or_else(|| "This Mac".into()) } else { name_of(&mount) };
+            let name = if mount == Path::new("/") { startup.clone().unwrap_or_else(|| crate::file_manager::SYSTEM_DISK.into()) } else { name_of(&mount) };
             Volume { free: online.then(|| free_space(&mount)).flatten(), mount, name, online }
         })
         .collect()
@@ -267,10 +270,10 @@ pub fn move_on_disk(dir: &Path, into: &Path) -> Result<PathBuf, String> {
     }
     std::fs::rename(dir, &to).map_err(|e| {
         // Another disk: a rename can't cross it, and copying a shoot is not a move to do quietly.
-        if e.raw_os_error() == Some(18) {
-            format!("{} is on another disk. Move the folder in Finder, then use Locate.", name_of(into))
+        if e.kind() == std::io::ErrorKind::CrossesDevices {
+            format!("Couldn't move “{}” to “{}” because it is on another disk. Move the folder in your file manager, then use Locate missing folder in Laika.", name_of(dir), name_of(into))
         } else {
-            format!("Couldn't move {}: {e}", name_of(dir))
+            format!("Couldn't move “{}” to “{}” ({e}). Check that both folders are accessible, then try again.", name_of(dir), name_of(into))
         }
     })?;
     Ok(to)
@@ -288,6 +291,27 @@ pub fn create_on_disk(parent: &Path, name: &str) -> Result<PathBuf, String> {
     }
     std::fs::create_dir(&path).map_err(|e| format!("Couldn't create {name}: {e}"))?;
     Ok(path)
+}
+
+/// Watched folders and their import rules for a catalog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WatchSettings {
+    pub paused: bool,
+    pub folders: Vec<WatchFolder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WatchFolder {
+    pub path: PathBuf,
+    pub recursive: bool,
+    pub develop: Option<String>,
+    pub metadata: Option<String>,
+}
+
+impl WatchFolder {
+    pub fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.path) && (self.recursive || path.parent() == Some(&self.path))
+    }
 }
 
 /// What Synchronize found in a folder.
@@ -354,6 +378,10 @@ impl Catalog {
     /// Point one photo at `file`, and with it any other missing photo from the same folder
     /// whose file is beside the new one under its own name. The photos changed are returned.
     pub fn relocate_photo(&mut self, id: PhotoId, file: &Path) -> Vec<PhotoId> {
+        self.relocate_photo_with_neighbours(id, file, true)
+    }
+
+    pub(crate) fn relocate_photo_with_neighbours(&mut self, id: PhotoId, file: &Path, neighbours: bool) -> Vec<PhotoId> {
         let Some(old_dir) = dir_of(self.photo(id)).map(Path::to_path_buf) else { return Vec::new() };
         let Some(new_dir) = file.parent().map(Path::to_path_buf) else { return Vec::new() };
         let master = self.photo(id).master_id();
@@ -366,7 +394,7 @@ impl Catalog {
             // its missing neighbours go along if they are there too.
             let target = if photo.master_id() == master {
                 file.to_path_buf()
-            } else if path.parent() == Some(old_dir.as_path()) && !path.exists() {
+            } else if neighbours && path.parent() == Some(old_dir.as_path()) && !path.exists() {
                 match path.file_name().map(|name| new_dir.join(name)) {
                     Some(beside) if beside.exists() => beside,
                     _ => continue,
@@ -390,8 +418,16 @@ impl Catalog {
     /// The folder tree, with the folders the catalog was asked to show and the ones last
     /// found missing.
     pub fn folder_tree(&self, missing: &HashSet<PathBuf>) -> Vec<FolderNode> {
-        let shown: BTreeSet<PathBuf> = self.shown_folders.iter().map(PathBuf::from).collect();
-        tree(self, &shown, missing)
+        tree(self, &self.visible_folder_paths(), missing)
+    }
+
+    pub(crate) fn visible_folder_paths(&self) -> BTreeSet<PathBuf> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let watched = self.settings.override_value(&crate::settings::WATCHED_FOLDERS)
+            .into_iter().flat_map(|config| config.folders.into_iter().map(|folder| folder.path));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let watched = std::iter::empty();
+        self.shown_folders.iter().map(PathBuf::from).chain(watched).collect()
     }
 }
 

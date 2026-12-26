@@ -120,21 +120,34 @@ impl Db {
             meta.collections.clone(),
             meta.next_batch,
         );
+        catalog.next_collection_id = catalog.next_collection_id.max(meta.next_collection_id);
         catalog.label_names = meta.label_names.clone();
+        catalog.settings = meta.settings.clone();
         catalog.target = meta.target.clone();
         catalog.shown_folders = meta.shown_folders.iter().cloned().collect();
         catalog.subfolders = meta.subfolders;
         catalog.follows = meta.follows.clone();
+        catalog.stacks = meta.stacks.clone();
+        catalog.timeline_events = meta.timeline_events.clone();
+        catalog.saved_places = meta.saved_places.clone();
+        catalog.keyword_book = meta.keyword_book.clone();
+        catalog.albums = meta.albums.clone();
+        catalog.stacks.keep(|id| self.photos.contains_key(&id));
+        catalog.timeline_events.keep(|id| self.photos.contains_key(&id));
+        catalog.reconcile_albums();
         Ok(Some(catalog))
     }
 
     /// Write the whole catalog. Used when a catalog is created.
     pub fn save_all(&mut self, catalog: &Catalog) -> Result<(), String> {
-        self.write(&WriteBatch { photos: catalog.photos().to_vec(), meta: Some(CatalogMeta::of(catalog)), ui: None })
+        self.write(&WriteBatch { photos: catalog.photos().to_vec(), meta: Some(CatalogMeta::of(catalog)), ..Default::default() })
     }
 
     /// Apply one batch.
     pub fn write(&mut self, batch: &WriteBatch) -> Result<(), String> {
+        if !batch.deleted.is_empty() {
+            self.delete_photos(&batch.deleted)?;
+        }
         self.insert_photos(&batch.photos)?;
         if let Some(meta) = &batch.meta {
             self.catalog = Some(meta.clone());
@@ -163,6 +176,10 @@ impl Db {
 
     pub fn restore_from(&mut self, _source: &Path) -> Result<(), String> {
         Err("Backups aren't available here yet: this catalog isn't kept in a file.".into())
+    }
+
+    pub fn recover_to(_source: &Path, _destination: &Path) -> Result<(Self, Catalog), String> {
+        Err("Catalog files can only be recovered in the desktop app.".into())
     }
 
     /// Delete photos and their collection memberships.
@@ -219,11 +236,18 @@ impl Db {
         if let Some(meta) = &self.catalog {
             document["catalog"] = json!({
                 "name": meta.name,
+                "next_collection_id": meta.next_collection_id,
                 "next_batch": meta.next_batch,
                 "label_names": meta.label_names,
+                "settings": meta.settings.to_meta(),
                 "target": meta.target,
                 "shown_folders": meta.shown_folders,
                 "subfolders": meta.subfolders,
+                "stacks": meta.stacks.to_json(),
+                "timeline_events": meta.timeline_events.to_json(),
+                "saved_places": crate::places::save_list(&meta.saved_places),
+                "keyword_book": meta.keyword_book.to_json(),
+                "albums": meta.albums.to_json(),
                 "photos_library": meta.follows.as_ref().map(followed_to_json),
                 "collections": meta.collections.iter().map(collection_to_json).collect::<Vec<_>>(),
             });
@@ -255,13 +279,20 @@ impl Db {
             let strings = |v: &Value| v.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>();
             CatalogMeta {
                 name: stored["name"].as_str().unwrap_or("Laika Catalog").into(),
+                next_collection_id: stored["next_collection_id"].as_u64().unwrap_or(1),
                 next_batch: stored["next_batch"].as_u64().unwrap_or(1) as usize,
                 collections: stored["collections"].as_array().into_iter().flatten().filter_map(collection_from_json).collect(),
                 label_names: <[String; 5]>::try_from(strings(&stored["label_names"])).unwrap_or_else(|_| Catalog::new("", Vec::new(), Vec::new(), 1).label_names),
+                settings: crate::settings::CatalogSettings::from_meta(stored["settings"].as_str().map(String::from)),
                 target: stored["target"].as_str().map(String::from),
                 shown_folders: strings(&stored["shown_folders"]),
                 subfolders: stored["subfolders"].as_bool().unwrap_or(true),
                 follows: followed_from_json(&stored["photos_library"]),
+                stacks: crate::stacks::Stacks::from_json(&stored["stacks"], |id| self.photos.contains_key(&id)),
+                timeline_events: crate::timeline::EventSettings::from_json(&stored["timeline_events"]),
+                saved_places: crate::places::load_list(&stored["saved_places"]),
+                keyword_book: crate::keywords::KeywordBook::from_json(&stored["keyword_book"]),
+                albums: crate::album::Albums::from_json(&stored["albums"]),
             }
         });
         Ok(())
@@ -282,9 +313,11 @@ fn photo_to_json(photo: &Photo) -> Value {
         "folder": photo.folder,
         "captured": photo.captured,
         "captured_at": photo.captured_at,
+        "capture_local": photo.capture_time.map(crate::capture_time::CaptureTime::local_seconds),
+        "capture_offset": photo.capture_time.and_then(crate::capture_time::CaptureTime::offset_seconds),
         "origin": origin,
         "exif": exif_to_json(&photo.exif),
-        "settings": settings_to_json(&photo.settings),
+        "settings": photo_settings_to_json(photo),
         "rating": photo.rating,
         "picked": photo.picked(),
         "rejected": photo.rejected(),
@@ -293,6 +326,7 @@ fn photo_to_json(photo: &Photo) -> Value {
         "keywords": photo.keywords,
         "title": photo.title,
         "caption": photo.caption,
+        "descriptive_metadata": photo.catalog_metadata_json(),
         "history": history_to_json(&photo.history),
         "history_cursor": photo.history_cursor,
         "snapshots": snapshots_to_json(&photo.snapshots),
@@ -302,6 +336,10 @@ fn photo_to_json(photo: &Photo) -> Value {
         "as_shot": photo.as_shot.map(|(kelvin, tint)| [kelvin, tint]),
         "xmp_digest": photo.xmp.digest,
         "xmp_stamp": photo.xmp.stamp,
+        "capture_pending": photo.xmp.capture_pending,
+        "location_pending": photo.xmp.location_pending,
+        "location_edit": photo.location_edit.map(crate::geo::Location::to_json),
+        "place_suggestion": photo.place_suggestion.as_ref().map(|names| names.to_json()),
         "copy_of": photo.copy_of,
         "copy_name": photo.copy_name,
         "edited_at": photo.edited_at,
@@ -323,15 +361,20 @@ fn photo_from_json(stored: &Value) -> Option<Photo> {
         _ => Origin::Sample(stored["origin"]["sample"].as_u64().unwrap_or(0) as usize),
     };
     let history = history_from_json(&stored["history"].to_string());
+    let captured_at = stored["captured_at"].as_i64().unwrap_or(0);
+    let capture_local = stored.get("capture_local").map_or_else(|| (captured_at != 0).then_some(captured_at), Value::as_i64);
+    let capture_offset = stored["capture_offset"].as_i64().and_then(|n| i32::try_from(n).ok());
     Some(Photo {
         id: stored["id"].as_u64()? as PhotoId,
         name: text("name"),
         folder: text("folder"),
         captured: text("captured"),
-        captured_at: stored["captured_at"].as_i64().unwrap_or(0),
+        captured_at,
+        capture_time: capture_local.and_then(|seconds| crate::capture_time::CaptureTime::from_local_seconds(seconds, capture_offset)),
         exif: exif_from_json(&stored["exif"].to_string()),
         origin,
         settings: settings_from_json(&stored["settings"]),
+        before_settings: before_settings_from_json(&stored["settings"]),
         rating: stored["rating"].as_u64().unwrap_or(0).min(5) as u8,
         flag: match (stored["picked"].as_bool(), stored["rejected"].as_bool()) {
             (_, Some(true)) => Flag::Rejected,
@@ -343,16 +386,25 @@ fn photo_from_json(stored: &Value) -> Option<Photo> {
         keywords: stored["keywords"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)).collect(),
         title: text("title"),
         caption: text("caption"),
+        details: crate::photo_metadata::Values::from_json(&stored["descriptive_metadata"]),
+        plugin_fields: crate::photo_metadata::read_plugin_fields(&stored["descriptive_metadata"]),
+        clip_edit: crate::video::Edit::from_json(&stored["descriptive_metadata"]["$clip"]),
         history_cursor: (stored["history_cursor"].as_u64().unwrap_or(0) as usize).min(history.len().saturating_sub(1)),
+        history_limit: 0,
         history,
         snapshots: snapshots_from_json(&stored["snapshots"].to_string()),
         import_batch: stored["import_batch"].as_u64().unwrap_or(0) as usize,
         file_size: stored["file_size"].as_u64(),
         content_hash: stored["content_hash"].as_str().map(String::from),
         as_shot: stored["as_shot"].as_array().and_then(|white| Some((white.first()?.as_f64()? as f32, white.get(1)?.as_f64()? as f32))),
+        people: Vec::new(),
+        location_edit: crate::geo::Location::from_json(&stored["location_edit"]),
+        place_suggestion: crate::places::Suggestion::from_json(&stored["place_suggestion"]).map(Box::new),
         xmp: crate::metadata::Sync {
             digest: stored["xmp_digest"].as_str().map(String::from),
             stamp: stored["xmp_stamp"].as_str().map(String::from),
+            capture_pending: stored["capture_pending"].as_bool().unwrap_or(false),
+            location_pending: stored["location_pending"].as_bool().unwrap_or(false),
             ..Default::default()
         },
         copy_of: stored["copy_of"].as_u64().map(|id| id as PhotoId),
@@ -415,7 +467,7 @@ mod tests {
         // One photo, and the view, without the rest.
         let mut edited = catalog.photo(0).clone();
         edited.settings.set(Param::Exposure, 0.75);
-        db.write(&WriteBatch { photos: vec![edited], meta: None, ui: Some(json!({ "module": "develop" })) }).unwrap();
+        db.write(&WriteBatch { photos: vec![edited], ui: Some(json!({ "module": "develop" })), ..Default::default() }).unwrap();
         let loaded = db.load().unwrap().unwrap();
         assert_eq!(loaded.photo(0).settings.get(Param::Exposure), 0.75);
         assert_eq!((loaded.photo(1).flag, loaded.photos().len()), (Flag::Rejected, catalog.photos().len()));
@@ -469,7 +521,7 @@ mod tests {
         }
         catalog.rename_label(4, "Client pick");
         db.save_all(&catalog).unwrap();
-        db.write(&WriteBatch { photos: Vec::new(), meta: None, ui: Some(json!({ "module": "develop", "selected": 1 })) }).unwrap();
+        db.write(&WriteBatch { ui: Some(json!({ "module": "develop", "selected": 1 })), ..Default::default() }).unwrap();
         db.set_meta("xmp", "on").unwrap();
         let map = masks::put_map(Map { width: 4, height: 3, data: vec![9; 12] });
         let snapshot = db.take_snapshot().expect("a catalog was written");

@@ -1,5 +1,5 @@
 [package]
-name = "laika-unpack"
+name = "silverprint-unpack"
 version = "0.1.0"
 edition = "2024"
 description = "Unpacks the page's module: a brotli decoder small enough to fetch first."

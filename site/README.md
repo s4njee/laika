@@ -1,6 +1,6 @@
 # Laika product page
 
-A single page built with [Vite](https://vite.dev) and
+A product page and task guide built with [Vite](https://vite.dev) and
 [HoloCSS](../../holocss) (`@mk7s/holocss`, a `file:` dependency on the sibling checkout).
 
 ```sh
@@ -12,6 +12,9 @@ pnpm preview   # serves dist/ on http://localhost:5184
 
 `node ../scripts/publish-site-mk7s.mjs` builds the page and replaces
 `../mk7s/public/laika/` with `dist/`. Deploying is mk7s's own workflow.
+
+The guide at `/laika/help/` uses the same Markdown topics as the in-app help. Edit the topic
+files in [docs/help](../docs/help) and the index in [docs/user-guide.md](../docs/user-guide.md).
 
 ## What comes from HoloCSS
 

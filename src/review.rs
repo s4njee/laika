@@ -10,7 +10,7 @@
 //!
 //! In these views a rating, flag or label applies to the active photo only, as in Lightroom.
 //! The panes are mkit `Viewport`s without their toolbar; previews are developed at
-//! [`REVIEW_EDGE`] in the background and a few are kept.
+//! the standard preview size in the background and a few are kept.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -19,11 +19,12 @@ use std::sync::Arc;
 
 use gpui_pre::{
     AnyElement, AppContext, Bounds, Context, Entity, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, RenderImage, Subscription, Window, div, img, point, prelude::*, px, size,
+    ObjectFit, Pixels, Point, RenderImage, Subscription, Window, div, fill, img, point, prelude::*, px, size,
 };
 use mkit::tooltip::Tooltip;
 use mkit::viewport::{TransformChanged, ViewTransform, Viewport};
 
+use crate::shortcuts::{Command, key_label};
 use crate::app::{LibraryView, Module, Laika, render_shown};
 use crate::assets::Icon;
 use crate::catalog::{Flag, PhotoId, load_source};
@@ -31,10 +32,8 @@ use crate::imaging::{Prepared, Settings, Show, develop_to};
 use crate::selection::{Click, Selection};
 use crate::ui::{self, MONO, icon, palette, theme};
 
-/// Long edge of a review preview, in pixels.
-pub const REVIEW_EDGE: u32 = 1800;
 /// Previews kept in memory (about 13 MB each).
-const MAX_PREVIEWS: usize = 12;
+pub(crate) const MAX_PREVIEWS: usize = 12;
 const WORKERS: usize = 2;
 /// Space kept around a fitted photo.
 const PADDING: f32 = 16.0;
@@ -104,6 +103,7 @@ struct LargePreview {
     image: Arc<RenderImage>,
     size: (u32, u32),
     settings: Settings,
+    warp: crate::imaging::geometry::Warp,
 }
 
 /// What a pane's painter needs; shared with the `Viewport`'s painter closure.
@@ -113,6 +113,8 @@ struct PaneState {
     content: Cell<(f32, f32)>,
     bounds: Cell<Option<Bounds<Pixels>>>,
     view: Cell<Option<View>>,
+    surround: Cell<Option<gpui_pre::Rgba>>,
+    aids: RefCell<crate::view_aids::Drawing>,
 }
 
 impl PaneState {
@@ -130,6 +132,7 @@ impl PaneState {
             // A refresh asked for while painting is lost; ask for one after this frame.
             window.on_next_frame(|window, _| window.refresh());
         }
+        window.paint_quad(fill(bounds, self.surround.get().unwrap_or(ui::PHOTO_SURROUND)));
         let (Some(image), Some(t)) = (self.image.borrow().clone(), self.transform()) else { return };
         let (cw, ch) = self.content.get();
         let origin = t.world_to_screen(point(0.0, 0.0));
@@ -138,6 +141,7 @@ impl PaneState {
             size(px(cw * t.scale), px(ch * t.scale)),
         );
         let _ = window.paint_image(bounds, rect, Default::default(), image, 0, false);
+        self.aids.borrow().paint(bounds, rect, window);
     }
 }
 
@@ -171,6 +175,15 @@ pub struct Review {
 }
 
 impl Review {
+    #[cfg(test)]
+    pub(crate) fn pane_aids(&self, index: usize) -> crate::view_aids::Drawing {
+        self.panes[index].state.aids.borrow().clone()
+    }
+
+    pub(crate) fn retry_preview(&mut self, id: PhotoId) {
+        self.failed.remove(&id);
+    }
+
     pub fn new(cx: &mut Context<Laika>) -> Self {
         let pane = |index: usize, cx: &mut Context<Laika>| {
             let state = Rc::new(PaneState::default());
@@ -261,6 +274,30 @@ impl LibraryView {
 impl Laika {
     // ---------------------------------------------------------------- previews
 
+    #[cfg(test)]
+    pub(crate) fn review_idle(&self) -> bool {
+        self.review.workers == 0
+    }
+
+    /// The current large preview, without queuing any offscreen work.
+    pub(crate) fn cached_review_image(&self, id: PhotoId) -> Option<Arc<RenderImage>> {
+        self.review.previews.get(&id)
+            .filter(|preview| preview.settings == self.catalog.photo(id).settings)
+            .map(|preview| preview.image.clone())
+    }
+
+    pub(crate) fn review_preview_failed(&self, id: PhotoId) -> bool {
+        self.review.failed.contains(&id)
+    }
+
+    pub(crate) fn request_visible_review(&mut self, id: PhotoId, cx: &mut Context<Self>) {
+        if !self.catalog.contains(id) { return; }
+        self.review.seen.insert(id, self.frame);
+        if self.cached_review_image(id).is_none() {
+            self.request_review(id, cx);
+        }
+    }
+
     /// The large preview for `id` if it's ready and current; otherwise it's requested and the
     /// thumbnail stands in.
     pub(crate) fn review_image(&mut self, id: PhotoId, cx: &mut Context<Self>) -> Option<(Arc<RenderImage>, (f32, f32))> {
@@ -280,8 +317,16 @@ impl Laika {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn clear_large_previews(&mut self, cx: &mut Context<Self>) {
+        for (_, preview) in self.review.previews.drain() {
+            cx.drop_image(preview.image, None);
+        }
+        self.review.failed.clear();
+    }
+
     fn request_review(&mut self, id: PhotoId, cx: &mut Context<Self>) {
-        if self.review.workers >= WORKERS || self.review.failed.contains(&id) || !self.review.pending.insert(id) {
+        if self.review.workers >= WORKERS.min(crate::imaging::cores()) || self.review.failed.contains(&id) || !self.review.pending.insert(id) {
             return;
         }
         let photo = self.catalog.photo(id);
@@ -291,10 +336,13 @@ impl Laika {
         // Straight into the display's colour space, as Develop's loupe is.
         let shown = crate::imaging::space::display();
         let into = shown.clone();
+        let edge = self.standard_preview_edge;
         let job = cx.background_executor().spawn(async move {
-            let source = load_source(&origin, Some(REVIEW_EDGE))?;
+            let source = load_source(&origin, Some(edge))?;
             let white = source.as_shot.unwrap_or(white);
-            Ok::<_, String>(develop_to(&Prepared::new(Arc::new(source)), &settings, white, Show::Photo, &into))
+            let prepared = Prepared::new(Arc::new(source));
+            let warp = prepared.warp(&settings);
+            Ok::<_, String>((develop_to(&prepared, &settings, white, Show::Photo, &into), warp))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -306,10 +354,10 @@ impl Laika {
                 this.review.pending.remove(&id);
                 match result {
                     // (One made for a display the window has since left is asked for again.)
-                    Ok(_) if crate::imaging::space::display() != shown => {}
-                    Ok(developed) => {
+                    Ok(_) if crate::imaging::space::display() != shown || edge != this.standard_preview_edge => {}
+                    Ok((developed, warp)) => {
                         let size = (developed.width, developed.height);
-                        let preview = LargePreview { image: render_shown(developed), size, settings };
+                        let preview = LargePreview { image: render_shown(developed), size, settings, warp };
                         if let Some(old) = this.review.previews.insert(id, preview) {
                             cx.drop_image(old.image, None);
                         }
@@ -347,7 +395,29 @@ impl Laika {
     /// Give pane `index` its photo and bring its `Viewport` in line with the shared view.
     fn load_pane(&mut self, index: usize, id: PhotoId, cx: &mut Context<Self>) {
         let image = self.review_image(id, cx);
+        let drawing = if self.aids.active()
+            && let Some(preview) = self.review.previews.get(&id)
+                .filter(|preview| preview.settings == self.catalog.photo(id).settings)
+        {
+            let (photo, warp, crop) = (preview.image.clone(), preview.warp.clone(), preview.settings.crop);
+            self.aid_drawing(index + 1, id, photo, None, Some((&warp, &crop)), cx)
+        } else {
+            Default::default()
+        };
         let pane = &self.review.panes[index];
+        if crate::view_aids::Drawing::install(&pane.state.aids, drawing) {
+            pane.viewport.update(cx, |_, cx| cx.notify());
+        }
+        let surround = if self.review.preview.is_some() {
+            gpui_pre::rgb(0x000000)
+        } else if self.library_view == LibraryView::Loupe {
+            self.prefs.value(&crate::settings::LOUPE_SURROUND).color()
+        } else {
+            ui::PHOTO_SURROUND
+        };
+        if pane.state.surround.replace(Some(surround)) != Some(surround) {
+            pane.viewport.update(cx, |_, cx| cx.notify());
+        }
         if let Some((image, size)) = image {
             *pane.state.image.borrow_mut() = Some(image);
             pane.state.content.set(size);
@@ -416,6 +486,47 @@ impl Laika {
                 })
                 .unwrap_or(select);
             self.set_compare(select, candidate, false, cx);
+        }
+    }
+
+    pub(crate) fn review_selection_state(&self) -> serde_json::Value {
+        match (self.module, self.library_view) {
+            (Module::Library, LibraryView::Compare) => serde_json::json!({
+                "pair": self.review.compare,
+                "candidate_focused": self.review.candidate_focused,
+            }),
+            (Module::Library, LibraryView::Survey) => serde_json::json!({"photos": self.selected_photos()}),
+            _ => serde_json::Value::Null,
+        }
+    }
+
+    pub(crate) fn restore_review_selection(&mut self, state: &serde_json::Value) {
+        if self.module != Module::Library || !matches!(self.library_view, LibraryView::Compare | LibraryView::Survey) {
+            return;
+        }
+        let visible = self.visible_order();
+        let Some(&first) = visible.first() else { return };
+        let active = if visible.contains(&self.selected) { self.selected } else { first };
+        match self.library_view {
+            LibraryView::Compare => {
+                let stored = serde_json::from_value::<(PhotoId, PhotoId)>(state["pair"].clone()).ok()
+                    .filter(|(select, candidate)| visible.contains(select) && visible.contains(candidate));
+                let (select, candidate) = stored.unwrap_or_else(|| {
+                    let candidate = visible.iter().copied().skip_while(|id| *id != active).nth(1).unwrap_or(first);
+                    (active, candidate)
+                });
+                self.review.compare = Some((select, candidate));
+                self.review.candidate_focused = stored.is_some() && select != candidate
+                    && state["candidate_focused"].as_bool().unwrap_or(false);
+                self.selected = if self.review.candidate_focused { candidate } else { select };
+                self.selection = Selection::from_photos([select, candidate]);
+            }
+            LibraryView::Survey => {
+                let photos = serde_json::from_value::<Vec<PhotoId>>(state["photos"].clone()).unwrap_or_default();
+                self.selected = active;
+                self.selection = Selection::from_photos(photos.into_iter().filter(|id| visible.contains(id)).chain([active]));
+            }
+            _ => {}
         }
     }
 
@@ -552,6 +663,7 @@ impl Laika {
                 if !self.has_photos() {
                     return;
                 }
+                self.close_retouch(cx);
                 let enter = !window.is_fullscreen();
                 if enter {
                     window.toggle_fullscreen();
@@ -568,19 +680,13 @@ impl Laika {
     /// What the info overlay says about a photo.
     fn info_lines(&self, id: PhotoId) -> Vec<String> {
         let photo = self.catalog.photo(id);
-        match self.review.info {
-            1 => vec![photo.name.clone(), photo.captured.clone(), photo.exif.dimensions.clone()],
-            2 => {
-                let exposure = [&photo.exif.shutter, &photo.exif.aperture, &photo.exif.iso, &photo.exif.focal]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("  ·  ");
-                vec![photo.name.clone(), if exposure.is_empty() { "No exposure data".into() } else { exposure }, photo.exif.lens.clone()]
-            }
-            _ => Vec::new(),
-        }
+        let fields = match self.review.info {
+            1 => self.prefs.value(&crate::settings::INFO_ONE),
+            2 => self.prefs.value(&crate::settings::INFO_TWO),
+            _ => return Vec::new(),
+        };
+        let region = self.prefs.region();
+        fields.into_iter().filter_map(|field| field.text(photo, region)).collect()
     }
 
     /// One zoomable pane showing `id`, with its overlays.
@@ -606,11 +712,12 @@ impl Laika {
                 .h(px(t.controls.xsmall))
                 .rounded(px(t.radii.small))
                 .bg(ui::rgba(0x0a0a0a, 0.7))
+                .text_color(ui::PHOTO_TEXT)
                 .text_size(px(t.typography.caption))
                 .when(in_compare, |e| e.child(div().font_family(MONO).child(name)))
                 .children(label.map(|l| ui::label_dot(l, 8.0)))
                 .when(flag != Flag::Unflagged, |e| {
-                    e.child(icon(if flag == Flag::Rejected { Icon::FlagRejected } else { Icon::FlagFilled }, 11.0, p.text))
+                    e.child(icon(if flag == Flag::Rejected { Icon::FlagRejected } else { Icon::FlagFilled }, 11.0, ui::PHOTO_TEXT))
                 })
                 .when(rating > 0, |e| e.child("★".repeat(rating as usize)))
         });
@@ -637,7 +744,7 @@ impl Laika {
                         .rounded(px(t.radii.small))
                         .bg(ui::rgba(0x0a0a0a, 0.7))
                         .text_size(px(t.typography.caption))
-                        .text_color(if focused { p.text } else { p.text_muted })
+                        .text_color(if focused { ui::PHOTO_TEXT } else { ui::PHOTO_TEXT_MUTED })
                         .child(caption),
                 )
             })
@@ -648,14 +755,19 @@ impl Laika {
                         .top(px(t.spacing.medium))
                         .left(px(t.spacing.medium))
                         .p(px(t.spacing.small))
+                        .max_w(gpui_pre::relative(0.75))
                         .rounded(px(t.radii.small))
                         .bg(ui::rgba(0x0a0a0a, 0.7))
+                        .text_color(ui::PHOTO_TEXT)
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
                         .text_size(px(t.typography.caption))
                         .children(info.into_iter().enumerate().map(|(i, line)| {
-                            div().when(i == 0, |e| e.font_family(MONO)).when(i > 0, |e| e.text_color(p.text_muted)).child(line)
+                            div().debug_selector({
+                                let line = line.clone();
+                                move || format!("loupe-info-line-{line}")
+                            }).when(i == 0, |e| e.font_family(MONO)).when(i > 0, |e| e.text_color(ui::PHOTO_TEXT_MUTED)).child(line)
                         })),
                 )
             })
@@ -730,6 +842,8 @@ impl Laika {
                     .child(self.render_pane(1, candidate, Some("Candidate"), cx)),
             )
             .child(bar)
+            .child(div().px(px(t.spacing.medium)).opacity(self.review.lights.chrome_opacity())
+                .child(self.render_aid_bar(cx)))
             .into_any_element()
     }
 
@@ -738,6 +852,8 @@ impl Laika {
         let t = theme(cx);
         let ids = self.selected_photos();
         let n = ids.len();
+        // A survey larger than the preview cache would continuously evict previews it still needs.
+        let use_previews = n <= MAX_PREVIEWS;
         // As close to square as the count allows, wider than tall.
         let columns = ((n as f32).sqrt().ceil() as usize).max(1);
         let removable = n > 1;
@@ -747,7 +863,11 @@ impl Laika {
                 let tiles: Vec<AnyElement> = row
                     .iter()
                     .map(|&id| {
-                        let image = self.review_image(id, cx).map(|(image, _)| image);
+                        let image = if use_previews {
+                            self.review_image(id, cx).map(|(image, _)| image)
+                        } else {
+                            self.thumb(id, cx)
+                        };
                         let photo = self.catalog.photo(id);
                         let active = id == self.selected;
                         let (rating, flag, label, name) =
@@ -764,6 +884,7 @@ impl Laika {
                             .border_color(if active { p.text } else { gpui_pre::transparent_black().into() })
                             .overflow_hidden()
                             .cursor_pointer()
+                            .bg(ui::PHOTO_SURROUND)
                             .when_some(image, |e, image| {
                                 e.child(
                                     img(image)
@@ -784,6 +905,7 @@ impl Laika {
                                     .h(px(t.controls.xsmall))
                                     .rounded(px(t.radii.small))
                                     .bg(ui::rgba(0x0a0a0a, 0.7))
+                                    .text_color(ui::PHOTO_TEXT)
                                     .text_size(px(t.typography.caption))
                                     .child(div().font_family(MONO).child(name))
                                     .children(label.map(|l| ui::label_dot(l, 8.0)))
@@ -791,7 +913,7 @@ impl Laika {
                                         e.child(icon(
                                             if flag == Flag::Rejected { Icon::FlagRejected } else { Icon::FlagFilled },
                                             11.0,
-                                            p.text,
+                                            ui::PHOTO_TEXT,
                                         ))
                                     })
                                     .when(rating > 0, |e| e.child("★".repeat(rating as usize))),
@@ -809,6 +931,7 @@ impl Laika {
                                                 .justify_center()
                                                 .rounded(px(t.radii.small))
                                                 .bg(ui::rgba(0x0a0a0a, 0.8))
+                                                .text_color(ui::PHOTO_TEXT)
                                                 .child("×")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
@@ -843,7 +966,8 @@ impl Laika {
                         .flex_none()
                         .text_size(px(t.typography.caption))
                         .text_color(p.text_muted)
-                        .child("Survey shows the selected photos. Select several in the grid (⌘- or ⇧-click), then press N."),
+                        .child(format!("Survey shows the selected photos. Select several in the grid ({}- or {}-click), then press {}.",
+                            key_label("secondary"), key_label("shift"), Command::ShowSurvey.label(cx))),
                 )
             })
             .into_any_element()
@@ -859,20 +983,27 @@ impl Laika {
         match self.library_view {
             LibraryView::Compare => self.render_compare(cx),
             LibraryView::Survey => self.render_survey(cx),
-            _ => div()
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .p(px(t.spacing.small))
-                .child(self.render_pane(0, self.selected, None, cx))
-                .into_any_element(),
+            _ => {
+                let surround = self.prefs.value(&crate::settings::LOUPE_SURROUND);
+                div()
+                    .debug_selector(move || format!("library-surround-{}", surround.id()))
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .bg(surround.color())
+                    .p(px(t.spacing.small))
+                    .child(self.render_pane(0, self.selected, None, cx))
+                    .child(div().opacity(self.review.lights.chrome_opacity()).child(self.render_aid_bar(cx)))
+                    .into_any_element()
+            }
         }
     }
 
     /// The full-screen preview: the active photo on black, over everything.
     pub fn render_preview_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.review.preview?;
-        if !self.has_photos() {
+        if !self.has_photos() || self.photo().exif.video.is_some() {
             return None;
         }
         // Compare's bookkeeping doesn't apply here: one pane, the active photo.
@@ -892,11 +1023,11 @@ impl Laika {
     }
 
     /// The icon buttons for the three review views, for the Library toolbar.
-    pub fn review_view_buttons(&self) -> [(LibraryView, Icon, &'static str, &'static str); 3] {
+    pub(crate) fn review_view_buttons(&self) -> [(LibraryView, Icon, &'static str, Command); 3] {
         [
-            (LibraryView::Loupe, Icon::ViewLoupe, "Loupe view", "Loupe  E"),
-            (LibraryView::Compare, Icon::ViewCompare, "Compare view", "Compare  C"),
-            (LibraryView::Survey, Icon::ViewSurvey, "Survey view", "Survey  N"),
+            (LibraryView::Loupe, Icon::ViewLoupe, "Loupe view", Command::ShowLoupe),
+            (LibraryView::Compare, Icon::ViewCompare, "Compare view", Command::ShowCompare),
+            (LibraryView::Survey, Icon::ViewSurvey, "Survey view", Command::ShowSurvey),
         ]
     }
 }

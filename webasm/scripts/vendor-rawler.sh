@@ -23,7 +23,7 @@ mkdir -p vendor/rawler
 
 cd vendor/rawler
 cat > src/notime.rs <<'RUST'
-//! Added for Laika's browser build (webasm/scripts/vendor-rawler.sh): a clock that
+//! Added for Silverprint's browser build (webasm/scripts/vendor-rawler.sh): a clock that
 //! does nothing, in place of `std::time::Instant` where the crate times its own work.
 
 pub struct Instant;
@@ -51,7 +51,7 @@ for file in src/imgop/sensor/xtrans/markesteijn.rs src/imgop/sensor/xtrans/bilin
 done
 cat > PATCHED.md <<'NOTE'
 This is rawler 0.8.0 (https://github.com/dnglab/dnglab, LGPL-2.1: see LICENSE) as copied from
-cargo's registry by Laika's `webasm/scripts/vendor-rawler.sh`, without its test photos,
+cargo's registry by Silverprint's `webasm/scripts/vendor-rawler.sh`, without its test photos,
 and with one change: `src/notime.rs` is added, and four files import its `Instant` in place of
 `std::time::Instant` (`imgop/sensor/bayer/ppg.rs`, `imgop/sensor/xtrans/markesteijn.rs`,
 `imgop/sensor/xtrans/bilinear.rs`, `decompressors/crx/decoder.rs`). std's clock is not there in

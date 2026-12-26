@@ -468,7 +468,7 @@ impl Render for Develop {
                     .bg(c.surface)
                     .border_b_1()
                     .border_color(c.border)
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Laika"))
+                    .child(div().font_weight(FontWeight::MEDIUM).child("Silverprint"))
                     .child(div().text_color(c.text_muted).child("Develop, in the browser"))
                     .child(div().flex_1())
                     .child(div().text_color(c.text_muted).child(self.name.clone()))

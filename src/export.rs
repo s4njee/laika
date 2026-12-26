@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::catalog::{Origin, Photo, load_source};
+use crate::catalog::{Origin, Photo, load_source, load_source_with_proxies};
+use crate::imaging::annotation::{AnnotationSet, frame::{Framing, Layout, Ratio}};
+use crate::imaging::cutout::{Background, Matte};
 use crate::imaging::encode::{self, CatalogFields, Encoding, Format, MetadataOptions, MetadataScope};
 use crate::imaging::output::{self, ColorSpace, Corner, Resize, Rgb16, SharpenAmount, SharpenFor};
 use crate::imaging::space::Target;
@@ -23,18 +25,26 @@ pub enum FileType {
     Jpeg,
     Png,
     Tiff,
+    WebP,
+    Avif,
+    Jxl,
+    Heic,
     /// The original file, copied as it is.
     Original,
 }
 
 impl FileType {
-    pub const ALL: [FileType; 4] = [FileType::Jpeg, FileType::Png, FileType::Tiff, FileType::Original];
+    pub const ALL: [FileType; 8] = [FileType::Jpeg, FileType::Png, FileType::Tiff, FileType::WebP, FileType::Avif, FileType::Jxl, FileType::Heic, FileType::Original];
 
     pub fn id(self) -> &'static str {
         match self {
             FileType::Jpeg => "jpeg",
             FileType::Png => "png",
             FileType::Tiff => "tiff",
+            FileType::WebP => "webp",
+            FileType::Avif => "avif",
+            FileType::Jxl => "jxl",
+            FileType::Heic => "heic",
             FileType::Original => "original",
         }
     }
@@ -48,6 +58,10 @@ impl FileType {
             FileType::Jpeg => "JPEG",
             FileType::Png => "PNG",
             FileType::Tiff => "TIFF",
+            FileType::WebP => "WebP",
+            FileType::Avif => "AVIF",
+            FileType::Jxl => "JPEG XL",
+            FileType::Heic => "HEIC",
             FileType::Original => "Original",
         }
     }
@@ -58,11 +72,66 @@ impl FileType {
         matches!(self, FileType::Jpeg | FileType::Png)
     }
 
+    pub(crate) fn has_quality(self, lossless: bool) -> bool {
+        matches!(self, Self::Jpeg | Self::WebP | Self::Avif | Self::Jxl | Self::Heic)
+            && (self != Self::Jxl || !lossless)
+    }
+
+    pub(crate) fn allows_16_bit(self) -> bool {
+        self.encoder().is_some_and(Format::allows_16_bit)
+    }
+
+    pub(crate) fn allows_alpha(self) -> bool {
+        self.encoder().is_some_and(Format::allows_alpha)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn rendered_formats() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().filter(|kind| *kind != Self::Original && kind.offered())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Jpeg => &["jpg", "jpeg"],
+            Self::Png => &["png"],
+            Self::Tiff => &["tif", "tiff"],
+            Self::WebP => &["webp"],
+            Self::Avif => &["avif"],
+            Self::Jxl => &["jxl"],
+            Self::Heic => &["heic", "heif"],
+            Self::Original => &[],
+        }
+    }
+
+    pub fn offered(self) -> bool {
+        if !crate::host::FILES {
+            return self.handed_back();
+        }
+        match self {
+            Self::WebP | Self::Avif => cfg!(any(target_os = "macos", target_os = "linux")),
+            Self::Jxl => cfg!(not(target_family = "wasm")),
+            Self::Heic => encode::heic_available(),
+            _ => true,
+        }
+    }
+
+    pub fn extension(self, original_name: &str) -> String {
+        match self.encoder() {
+            Some(format) => format.extension().into(),
+            None => Path::new(original_name).extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase()),
+        }
+    }
+
     fn encoder(self) -> Option<Format> {
         match self {
             FileType::Jpeg => Some(Format::Jpeg),
             FileType::Png => Some(Format::Png),
             FileType::Tiff => Some(Format::Tiff),
+            FileType::WebP => Some(Format::WebP),
+            FileType::Avif => Some(Format::Avif),
+            FileType::Jxl => Some(Format::Jxl),
+            FileType::Heic => Some(Format::Heic),
             FileType::Original => None,
         }
     }
@@ -103,17 +172,17 @@ pub enum Watermark {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {
     Nothing,
-    ShowInFinder,
+    ShowInFileManager,
     OpenIn,
 }
 
 impl After {
-    pub const ALL: [After; 3] = [After::Nothing, After::ShowInFinder, After::OpenIn];
+    pub const ALL: [After; 3] = [After::Nothing, After::ShowInFileManager, After::OpenIn];
 
     pub fn id(self) -> &'static str {
         match self {
             After::Nothing => "nothing",
-            After::ShowInFinder => "finder",
+            After::ShowInFileManager => "finder",
             After::OpenIn => "open",
         }
     }
@@ -139,16 +208,20 @@ pub struct ExportSettings {
     pub start_number: usize,
     // File settings
     pub file_type: FileType,
-    /// JPEG quality, 0–100.
+    pub(crate) video_preset: Option<crate::video::Preset>,
+    pub hdr_gain_map: bool,
+    /// Lossy compression quality, 0–100.
     pub quality: u8,
+    pub lossless: bool,
     /// Keep JPEGs under this many KB.
     pub size_limit_kb: Option<u32>,
     pub color_space: ColorSpace,
-    /// PNG and TIFF only; JPEG is always 8-bit.
+    /// PNG, TIFF and JPEG XL.
     pub sixteen_bit: bool,
     // Sizing
     pub resize: Option<Resize>,
     pub dont_enlarge: bool,
+    pub(crate) framing: Framing,
     // Output sharpening
     pub sharpen: Option<(SharpenFor, SharpenAmount)>,
     // Metadata
@@ -176,12 +249,16 @@ impl Default for ExportSettings {
             custom_text: String::new(),
             start_number: 1,
             file_type: FileType::Jpeg,
+            video_preset: None,
+            hdr_gain_map: false,
             quality: 90,
+            lossless: false,
             size_limit_kb: None,
             color_space: ColorSpace::Srgb,
             sixteen_bit: false,
             resize: None,
             dont_enlarge: true,
+            framing: Framing::default(),
             sharpen: None,
             metadata: MetadataScope::All,
             strip_location: false,
@@ -263,6 +340,7 @@ pub fn scope_id(s: MetadataScope) -> &'static str {
         MetadataScope::All => "all",
         MetadataScope::AllExceptCamera => "no-camera",
         MetadataScope::CopyrightOnly => "copyright",
+        MetadataScope::None => "none",
     }
 }
 
@@ -270,6 +348,7 @@ pub fn scope_from(id: &str) -> MetadataScope {
     match id {
         "no-camera" => MetadataScope::AllExceptCamera,
         "copyright" => MetadataScope::CopyrightOnly,
+        "none" => MetadataScope::None,
         _ => MetadataScope::All,
     }
 }
@@ -304,12 +383,16 @@ impl ExportSettings {
             "custom_text": self.custom_text,
             "start_number": self.start_number,
             "file_type": self.file_type.id(),
+            "video_preset": self.video_preset.map(crate::video::Preset::id),
+            "hdr_gain_map": self.hdr_gain_map,
             "quality": self.quality,
+            "lossless": self.lossless,
             "size_limit_kb": self.size_limit_kb,
             "color_space": self.color_space.id(),
             "sixteen_bit": self.sixteen_bit,
             "resize": resize_json(self.resize),
             "dont_enlarge": self.dont_enlarge,
+            "framing": self.framing,
             "sharpen": self.sharpen.map(|(f, a)| json!({ "for": sharpen_for_id(f), "amount": amount_id(a) })),
             "metadata": scope_id(self.metadata),
             "strip_location": self.strip_location,
@@ -341,12 +424,16 @@ impl ExportSettings {
             custom_text: s("custom_text").unwrap_or_default().to_string(),
             start_number: v.get("start_number").and_then(Value::as_u64).map_or(1, |n| n.max(1) as usize),
             file_type: s("file_type").map_or(d.file_type, FileType::from_id),
+            video_preset: s("video_preset").and_then(crate::video::Preset::from_id),
+            hdr_gain_map: b("hdr_gain_map", false),
             quality: v.get("quality").and_then(Value::as_u64).map_or(d.quality, |q| q.clamp(0, 100) as u8),
+            lossless: b("lossless", false),
             size_limit_kb: v.get("size_limit_kb").and_then(Value::as_u64).map(|n| n.max(10) as u32),
             color_space: s("color_space").map_or(d.color_space, ColorSpace::from_id),
             sixteen_bit: b("sixteen_bit", false),
             resize: v.get("resize").and_then(resize_from),
             dont_enlarge: b("dont_enlarge", true),
+            framing: v.get("framing").and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default(),
             sharpen: v.get("sharpen").filter(|s| s.is_object()).map(|s| {
                 let id = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or_default();
                 (sharpen_for_from(id("for")), amount_from(id("amount")))
@@ -378,6 +465,8 @@ impl ExportSettings {
             subfolder: d.subfolder,
             existing: d.existing,
             file_type: if self.file_type.handed_back() { self.file_type } else { d.file_type },
+            video_preset: None,
+            hdr_gain_map: false,
             metadata: d.metadata,
             strip_location: d.strip_location,
             strip_personal: d.strip_personal,
@@ -393,7 +482,27 @@ impl ExportSettings {
 
     /// These settings as an export can run with them here.
     pub fn offered(self) -> Self {
-        if crate::host::FILES { self } else { self.handed_back() }
+        if !crate::host::FILES {
+            return self.handed_back();
+        }
+        if self.file_type.offered() { self } else { Self { file_type: FileType::Jpeg, ..self } }
+    }
+
+    pub(crate) fn supports_gain_map(file_type: FileType) -> bool {
+        crate::host::FILES && matches!(file_type, FileType::Jpeg | FileType::Avif) && file_type.offered()
+    }
+
+    pub(crate) fn gain_map(&self) -> bool {
+        self.hdr_gain_map && Self::supports_gain_map(self.file_type)
+    }
+
+    pub(crate) fn only_srgb(&self) -> bool {
+        self.file_type == FileType::Avif || self.gain_map()
+            || (cfg!(target_os = "windows") && self.file_type == FileType::Heic)
+    }
+
+    fn output_space(&self) -> ColorSpace {
+        if self.only_srgb() { ColorSpace::Srgb } else { self.color_space }
     }
 
     /// Where the files go.
@@ -405,6 +514,12 @@ impl ExportSettings {
     /// A one-line description, for the preset list and the confirmation notice.
     pub fn summary(&self) -> String {
         let mut parts = vec![self.file_type.label().to_string()];
+        if self.gain_map() {
+            parts.push("HDR gain map".into());
+        }
+        if self.file_type == FileType::Jxl && self.lossless {
+            parts.push("lossless".into());
+        }
         if self.file_type != FileType::Original {
             match self.resize {
                 Some(Resize::LongEdge(px)) => parts.push(format!("long edge {px}px")),
@@ -414,7 +529,10 @@ impl ExportSettings {
                 Some(Resize::Percent(p)) => parts.push(format!("{p}%")),
                 None => parts.push("full size".into()),
             }
-            parts.push(self.color_space.label().into());
+            if let Some((w, h)) = self.framing.ratio.dimensions() {
+                parts.push(format!("{w}:{h} canvas"));
+            }
+            parts.push(self.output_space().label().into());
         }
         parts.join(" · ")
     }
@@ -427,18 +545,8 @@ fn sanitize(text: &str) -> String {
 
 /// The file name (without extension) for one photo.
 pub fn file_stem(template: &str, custom: &str, photo: &Item, sequence: usize) -> String {
-    let original = photo.name.rsplit_once('.').map_or(photo.name.as_str(), |(s, _)| s);
-    let date = chrono::DateTime::from_timestamp(photo.captured_at, 0).unwrap_or_default().format("%Y%m%d").to_string();
-    let title = if photo.fields.title.trim().is_empty() { original } else { photo.fields.title.trim() };
-    let custom = if custom.trim().is_empty() { "Untitled" } else { custom.trim() };
-    let stem = template
-        .replace("{name}", original)
-        .replace("{seq}", &format!("{sequence:04}"))
-        .replace("{date}", &date)
-        .replace("{title}", title)
-        .replace("{text}", custom);
-    let stem = sanitize(&stem);
-    if stem.is_empty() { sanitize(original) } else { stem }
+    let date = photo.capture_date.map_or_else(|| "undated".into(), |date| photo.date_order.filename(date));
+    crate::filename::stem(template, &photo.name, sequence, &date, &photo.fields.title, custom)
 }
 
 /// Lightroom's starting templates.
@@ -486,11 +594,135 @@ pub fn builtin_presets() -> Vec<Preset> {
         sharpen: Some((SharpenFor::GlossyPaper, SharpenAmount::Standard)),
         ..base.clone()
     };
-    let originals = ExportSettings { subfolder: "Originals".into(), file_type: FileType::Original, ..base };
+    let originals = ExportSettings { subfolder: "Originals".into(), file_type: FileType::Original, ..base.clone() };
+    let sharing = [
+        ("Instagram Square", Ratio::Square, 1080, 1080),
+        ("Instagram Portrait", Ratio::Portrait, 1080, 1350),
+        ("Instagram Stories", Ratio::Story, 1080, 1920),
+    ].map(|(name, ratio, width, height)| (name, ExportSettings {
+        subfolder: name.into(),
+        quality: 90,
+        resize: Some(Resize::Dimensions(width, height)),
+        framing: Framing { ratio, ..Framing::default() },
+        sharpen: Some((SharpenFor::Screen, SharpenAmount::Standard)),
+        strip_location: true,
+        ..base.clone()
+    }));
     [("Web 2048", web), ("Email", email), ("Full-size JPEG", full), ("Print TIFF (16-bit)", print), ("Originals", originals)]
         .into_iter()
+        .chain(sharing)
         .map(|(name, settings)| Preset { name: name.into(), builtin: true, settings })
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DragPhotoAs {
+    Rendition,
+    Original,
+}
+
+impl DragPhotoAs {
+    pub(crate) const OPTIONS: &'static [(&'static str, &'static str)] =
+        &[("rendition", "Rendered Photo"), ("original", "Original File")];
+    pub(crate) const IDS: &'static [&'static str] = &["rendition", "original"];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Rendition => "rendition",
+            Self::Original => "original",
+        }
+    }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "rendition" => Some(Self::Rendition),
+            "original" => Some(Self::Original),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy)]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) enum PresetPurpose {
+    Export,
+    SaveCopy,
+    Clipboard,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl PresetPurpose {
+    pub(crate) fn setting(self) -> &'static crate::settings::Setting<Option<String>> {
+        use crate::settings::*;
+        match self {
+            Self::Export => &EXPORT_PRESET,
+            Self::SaveCopy => &SAVE_COPY_PRESET,
+            Self::Clipboard => &CLIPBOARD_PRESET,
+        }
+    }
+
+    pub(crate) fn accepts(self, preset: &Preset) -> bool {
+        let format = preset.settings.file_type;
+        format.offered() && (matches!(self, Self::Export) || format != FileType::Original)
+    }
+
+    pub(crate) fn selected(self, app: &crate::app::Laika, presets: &Presets) -> Option<Preset> {
+        self.named(app.catalog_setting(self.setting()).as_deref(), presets)
+    }
+
+    pub(crate) fn named(self, name: Option<&str>, presets: &Presets) -> Option<Preset> {
+        let name = name?;
+        presets.all().into_iter().find(|preset| preset.name == name && self.accepts(preset))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl crate::app::Laika {
+    pub(crate) fn apply_export_defaults(&self, settings: &mut ExportSettings) {
+        use crate::settings::*;
+        if let Some(space) = self.catalog_setting(&EXPORT_COLOR_SPACE) {
+            settings.color_space = space;
+        }
+        if let Some(folder) = self.catalog_setting(&EXPORT_FOLDER) {
+            settings.folder = folder;
+        }
+        if let Some(after) = self.catalog_setting(&EXPORT_AFTER) {
+            settings.after = After::from_id(&after);
+            if settings.after == After::OpenIn
+                && let Some(app) = self.catalog_setting(&EXPORT_AFTER_APP)
+            {
+                settings.open_app = Some(app);
+            }
+        }
+        match self.catalog_setting(&EXPORT_WATERMARK).as_deref() {
+            Some("none") => settings.watermark = Watermark::None,
+            Some("text") => {
+                if let Some(text) = self.catalog_setting(&EXPORT_WATERMARK_TEXT).filter(|text| !text.trim().is_empty()) {
+                    settings.watermark = Watermark::Text(text);
+                }
+            }
+            Some("image") => {
+                if let Some(path) = self.catalog_setting(&EXPORT_WATERMARK_IMAGE) {
+                    settings.watermark = Watermark::Image(path);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl crate::app::Laika {
+    /// Shared preset lookup for the photo copy commands. Their destination and delivery
+    /// mechanism belong to the command; the preset supplies the rendered image settings.
+    pub(crate) fn copy_render_settings(&self, purpose: PresetPurpose, presets: &Presets) -> ExportSettings {
+        let mut settings = purpose.selected(self, presets).map(|preset| preset.settings).unwrap_or_default();
+        if let Some(strip) = self.catalog_setting(&crate::settings::EXPORT_STRIP_LOCATION) {
+            settings.strip_location = strip;
+        }
+        settings
+    }
 }
 
 /// User presets and the last export's settings (for Export with Previous), kept beside the
@@ -512,6 +744,7 @@ impl Presets {
                 .map(|items| {
                     items
                         .iter()
+                        .filter(|p| !Self::is_album(p))
                         .filter_map(|p| {
                             let name = p.get("name")?.as_str()?.to_string();
                             Some(Preset { name, builtin: false, settings: ExportSettings::from_json(p.get("settings")?) })
@@ -528,16 +761,75 @@ impl Presets {
         if !crate::host::FILES {
             return Ok(());
         }
-        let text = serde_json::to_string_pretty(&json!({
-            "presets": self.user.iter().map(|p| json!({ "name": p.name, "settings": p.settings.to_json() })).collect::<Vec<_>>(),
-            "previous": self.previous.as_ref().map(ExportSettings::to_json),
-        }))
-        .map_err(|e| e.to_string())?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::prefs::modify_json(path, |doc| {
+                let mut records: Vec<_> = Self::records(doc).iter().filter(|p| Self::is_album(p)).cloned().collect();
+                records.extend(self.user.iter().map(|p| json!({ "name": p.name, "settings": p.settings.to_json() })));
+                doc["presets"] = json!(records);
+                doc["previous"] = json!(self.previous.as_ref().map(ExportSettings::to_json));
+                (true, ())
+            }).map_err(|e| e.to_string())
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| e.to_string())
+        #[cfg(target_family = "wasm")]
+        Ok(())
+    }
+
+    fn is_album(record: &Value) -> bool {
+        record["kind"].as_str() == Some("album")
+    }
+
+    fn records(doc: &Value) -> &[Value] {
+        doc["presets"].as_array().map_or(&[], Vec::as_slice)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn album_presets(path: &Path) -> Vec<crate::album::output::Preset> {
+        let doc = std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null);
+        Self::records(&doc).iter().filter(|p| Self::is_album(p)).filter_map(|p| {
+            Some(crate::album::output::Preset {
+                name: p["name"].as_str()?.to_owned(),
+                settings: crate::album::output::Settings::from_json(p.get("settings")?),
+            })
+        }).collect()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn put_album(
+        path: &Path, name: &str, settings: &crate::album::output::Settings,
+    ) -> Result<String, String> {
+        let mut name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err("Enter a preset name".into());
+        }
+        if crate::album::output::builtin_presets().iter().any(|preset| preset.name == name) {
+            name.push_str(" (copy)");
+        }
+        crate::prefs::modify_json(path, |doc| {
+            let mut records = Self::records(doc).to_vec();
+            let value = json!({ "kind": "album", "name": name, "settings": settings.to_json() });
+            if let Some(record) = records.iter_mut().find(|p| Self::is_album(p) && p["name"].as_str() == Some(&name)) {
+                *record = value;
+            } else {
+                records.push(value);
+            }
+            doc["presets"] = json!(records);
+            (true, name)
+        }).map_err(|error| error.to_string())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn remove_album(path: &Path, name: &str) -> Result<(), String> {
+        crate::prefs::modify_json(path, |doc| {
+            let mut records = Self::records(doc).to_vec();
+            let before = records.len();
+            records.retain(|p| !Self::is_album(p) || p["name"].as_str() != Some(name));
+            let changed = records.len() != before;
+            if changed {
+                doc["presets"] = json!(records);
+            }
+            (changed, ())
+        }).map_err(|error| error.to_string())
     }
 
     /// Built-in presets first, then the person's own.
@@ -579,32 +871,99 @@ pub fn presets_path() -> PathBuf {
 /// One photo to export, detached from the catalog so the work runs in the background.
 #[derive(Clone)]
 pub struct Item {
+    pub photo: Option<crate::catalog::PhotoId>,
     pub name: String,
     pub origin: Origin,
     pub settings: Settings,
     pub white: (f32, f32),
-    pub captured_at: i64,
+    pub capture_date: Option<chrono::NaiveDate>,
+    pub(crate) date_order: crate::region::DateOrder,
+    pub private_location: bool,
     pub fields: CatalogFields,
+    pub(crate) clip: Option<(crate::video::Info, crate::video::Edit)>,
 }
 
 impl Item {
     pub fn of(photo: &Photo) -> Self {
         Item {
+            photo: Some(photo.id),
             name: photo.name.clone(),
             origin: photo.origin.clone(),
             settings: photo.settings,
             white: photo.white(),
-            captured_at: photo.captured_at,
+            capture_date: photo.capture_time.map(crate::capture_time::CaptureTime::date),
+            date_order: crate::region::DateOrder::YearMonthDay,
+            private_location: false,
+            clip: photo.exif.video.map(|info| (info, photo.clip_edit)),
             fields: CatalogFields {
+                location: photo.location_edit,
                 title: photo.title.clone(),
                 caption: photo.caption.clone(),
                 keywords: photo.keywords.clone(),
+                details: photo.details.clone(),
                 rating: photo.rating,
+                ..Default::default()
             },
         }
     }
 
-    fn original_path(&self) -> Option<&Path> {
+    pub(crate) fn from_catalog(catalog: &crate::catalog::Catalog, id: crate::catalog::PhotoId) -> Self {
+        let photo = catalog.photo(id);
+        let mut item = Self::of(photo);
+        item.private_location = crate::places::private_location(photo, &catalog.saved_places);
+        if crate::keywords::SUPPORTED {
+            item.fields.keywords = catalog.keyword_book.output_words(&photo.keywords, Default::default(), true);
+            item.fields.keywords_authoritative = true;
+        }
+        item
+    }
+
+    pub(crate) fn from_app(app: &crate::app::Laika, id: crate::catalog::PhotoId) -> Self {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return Self::with_preferences(&app.catalog, id, &app.prefs);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        Self::from_catalog(&app.catalog, id)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn with_preferences(catalog: &crate::catalog::Catalog, id: crate::catalog::PhotoId, prefs: &crate::settings::Prefs) -> Self {
+        Self::with_catalog_photo(catalog, catalog.photo(id), prefs)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn with_catalog_photo(catalog: &crate::catalog::Catalog, photo: &Photo, prefs: &crate::settings::Prefs) -> Self {
+        let mut item = Self::of(photo);
+        let options = crate::metadata_policy::KeywordOptions::from_catalog(catalog, prefs);
+        item.private_location = crate::places::private_location(photo, &catalog.saved_places);
+        item.date_order = prefs.region().order;
+        item.fields.keyword_style = options.style;
+        item.fields.keywords = catalog.keyword_book.output_words(&photo.keywords, options, true);
+        item.fields.keywords_authoritative = true;
+        item
+    }
+
+    pub(crate) fn file_type(&self, settings: &ExportSettings) -> FileType {
+        if (self.private_location || settings.strip_location) && settings.file_type == FileType::Original {
+            FileType::Jpeg
+        } else {
+            settings.file_type
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn renders_clip(&self, settings: &ExportSettings) -> bool {
+        self.clip.is_some() && self.file_type(settings) != FileType::Original
+    }
+
+    pub(crate) fn extension(&self, settings: &ExportSettings) -> String {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.renders_clip(settings) {
+            return settings.video_preset.unwrap_or_default().extension().into();
+        }
+        self.file_type(settings).extension(&self.name)
+    }
+
+    pub(crate) fn original_path(&self) -> Option<&Path> {
         match &self.origin {
             Origin::File { path } | Origin::ApplePhotos { path, .. } => Some(path),
             Origin::Sample(_) => None,
@@ -634,13 +993,16 @@ impl Progress {
 #[derive(Debug, Default)]
 pub struct Report {
     pub written: Vec<PathBuf>,
+    pub(crate) written_photos: Vec<crate::catalog::PhotoId>,
+    pub(crate) written_clips: usize,
     /// Names whose file was already there, with "Skip".
     pub skipped: usize,
-    pub failed: Vec<(String, String)>,
+    pub failed: Vec<crate::activity::Failure>,
     pub cancelled: bool,
     /// Photos written from their smart preview because the original was offline: these are
     /// at most `smart_preview::EDGE` pixels on the long side, whatever size was asked for.
     pub from_smart_previews: usize,
+    pub private_locations_stripped: usize,
     /// Where files are handed back: the answer that ended the run before its last photo.
     pub stopped: Option<NotTaken>,
 }
@@ -666,10 +1028,7 @@ pub fn plan(settings: &ExportSettings, items: &[Item]) -> Vec<Option<PathBuf>> {
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let ext = match settings.file_type.encoder() {
-                Some(format) => format.extension().to_string(),
-                None => Path::new(&item.name).extension().map_or(String::new(), |e| e.to_string_lossy().to_lowercase()),
-            };
+            let ext = item.extension(settings);
             let stem = file_stem(&settings.template, &settings.custom_text, item, settings.start_number + i);
             let name = |n: usize| {
                 let stem = if n == 0 { stem.clone() } else { format!("{stem}-{n}") };
@@ -691,9 +1050,65 @@ pub fn plan(settings: &ExportSettings, items: &[Item]) -> Vec<Option<PathBuf>> {
         .collect()
 }
 
-/// Develop `item` at full size and run export's image stages.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    path.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn same_original(original: &Path, target: &Path) -> bool {
+    file_id(original).is_some_and(|id| file_id(target) == Some(id))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn protect_originals(settings: &ExportSettings, items: &[Item]) -> Result<(), String> {
+    let originals: HashSet<_> = items.iter().filter_map(Item::original_path).filter_map(file_id).collect();
+    for target in plan(settings, items).into_iter().flatten() {
+        if file_id(&target).is_some_and(|id| originals.contains(&id)) {
+            return Err(format!("Export would overwrite an original at {}. Choose another output folder.", target.display()));
+        }
+    }
+    Ok(())
+}
+
 pub fn render(item: &Item, settings: &ExportSettings, cancel: &AtomicBool) -> Result<Rgb16, String> {
-    let source = load_source(&item.origin, None)?;
+    render_sdr(item, settings, cancel, crate::smart_preview::Proxies::current().as_ref(), false, None).map(|(image, _)| image)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn render_preview(item: &Item, settings: &ExportSettings, cancel: &AtomicBool, edge: u32) -> Result<Rgb16, String> {
+    render_sdr(item, settings, cancel, crate::smart_preview::Proxies::current().as_ref(), false, Some(edge)).map(|(image, _)| image)
+}
+
+struct DevelopedPixels {
+    image: Rgb16,
+    preview_edge: Option<u32>,
+    matte: Option<Matte>,
+}
+
+pub(crate) fn render_pixels_with_proxies(
+    item: &Item,
+    settings: &ExportSettings,
+    cancel: &AtomicBool,
+    proxies: Option<&crate::smart_preview::Proxies>,
+) -> Result<(Rgb16, Option<u32>), String> {
+    let DevelopedPixels { mut image, preview_edge, matte } = render_pixels_at_range(item, settings, cancel, proxies, false, None)?;
+    if let Some(matte) = matte {
+        matte.flatten(&mut image, item.settings.cutout_background, &Target::of(settings.output_space()), false);
+    }
+    Ok((image, preview_edge))
+}
+
+fn render_pixels_at_range(
+    item: &Item, settings: &ExportSettings, cancel: &AtomicBool,
+    proxies: Option<&crate::smart_preview::Proxies>, hdr: bool, source_edge: Option<u32>,
+) -> Result<DevelopedPixels, String> {
+    if item.origin.path().is_some_and(crate::video::is_clip) {
+        return Err("Open the video in Loupe to save a clip or capture a still frame.".into());
+    }
+    let (source, from_preview) = load_source_with_proxies(&item.origin, source_edge, proxies)?;
+    let preview_edge = from_preview.then_some(source.width.max(source.height));
     let white = source.as_shot.unwrap_or(item.white);
     // A photo is exported once: its blurs are worked out only if its settings use them.
     let prepared = Prepared::for_one_develop(Arc::new(source));
@@ -708,96 +1123,271 @@ pub fn render(item: &Item, settings: &ExportSettings, cancel: &AtomicBool) -> Re
     }
     // Straight into the output colour space, so colours sRGB can't hold reach the file. The
     // stages below work on that space's values.
-    let space = Target::of(settings.color_space);
+    let space = Target::of(settings.output_space());
     // On the CPU: sending a full-size photo to the GPU for one develop takes longer than
     // developing it here (the tests can time the other way).
     #[cfg(not(test))]
-    let developed = develop16_to(&prepared, &item.settings, white, &space);
+    let ordinary = || develop16_to(&prepared, &item.settings, white, &space);
     #[cfg(test)]
-    let developed = tests::ON_GPU
+    let ordinary = || tests::ON_GPU
         .load(Ordering::Relaxed)
         .then(|| crate::imaging::gpu::develop16_to(&prepared, &item.settings, white, &space))
         .flatten()
         .unwrap_or_else(|| develop16_to(&prepared, &item.settings, white, &space));
+    let developed = if hdr { crate::imaging::develop::develop_hdr(&prepared, &item.settings, white) } else { ordinary() };
+    let matte = Matte::build(&item.settings, &prepared, (developed.width, developed.height), &item.origin.cache_key())?;
     drop(prepared);
-    let mut image = Rgb16::from_raw(developed.width, developed.height, developed.rgb).ok_or("developed buffer has the wrong size")?;
-    if let Some(resize) = settings.resize {
-        let (w, h) = resize.size(image.width(), image.height(), settings.dont_enlarge);
-        image = output::resize(&image, w, h);
+    let image = Rgb16::from_raw(developed.width, developed.height, developed.rgb)
+        .ok_or_else(|| "developed buffer has the wrong size".to_owned())?;
+    Ok(DevelopedPixels { image, preview_edge, matte })
+}
+
+fn render_sdr(
+    item: &Item, settings: &ExportSettings, cancel: &AtomicBool,
+    proxies: Option<&crate::smart_preview::Proxies>, keep_alpha: bool, source_edge: Option<u32>,
+) -> Result<(Rgb16, Option<Matte>), String> {
+    let DevelopedPixels { mut image, mut matte, .. } = render_pixels_at_range(item, settings, cancel, proxies, false, source_edge)?;
+    let background = item.settings.cutout_background;
+    let keep_alpha = keep_alpha && background == Background::Transparent;
+    let layout = settings.framing.layout(image.dimensions(), settings.resize, settings.dont_enlarge)?;
+    // Preserve the original photo for the blur before resampling discards RGB under zero alpha.
+    let padding = if keep_alpha && matte.is_some() { layout.blurred_padding(&image) } else { None };
+    if layout.photo != image.dimensions() {
+        let (w, h) = layout.photo;
+        if keep_alpha && let Some(alpha) = matte.take() {
+            let (resized, alpha) = alpha.resize_image(image, w, h);
+            image = resized;
+            matte = Some(alpha);
+        } else {
+            image = output::resize(&image, w, h);
+            matte = matte.map(|alpha| alpha.resize(w, h));
+        }
     }
-    if let Some((target, amount)) = settings.sharpen {
-        output::sharpen(&mut image, target, amount);
+    let stage = OutputStage::new(settings, layout, item.settings.annotations)?;
+    let cutout = matte.as_ref().filter(|_| !keep_alpha).map(|alpha| (alpha, background));
+    let image = stage.composite(image, cutout, padding, false);
+    let matte = matte.filter(|_| keep_alpha).map(|alpha| alpha.pad(layout.canvas, layout.origin()));
+    Ok((image, matte))
+}
+
+/// Apply the treatments that depend on the image's output size.
+pub(crate) fn finish_render(
+    image: Rgb16, settings: &ExportSettings, annotations: AnnotationSet,
+) -> Result<Rgb16, String> {
+    let layout = settings.framing.layout(image.dimensions(), settings.resize, settings.dont_enlarge)?;
+    let image = resize_output(image, layout.photo);
+    Ok(OutputStage::new(settings, layout, annotations)?.composite(image, None, None, false))
+}
+
+fn resize_output(image: Rgb16, (w, h): (u32, u32)) -> Rgb16 {
+    if image.dimensions() == (w, h) {
+        image
+    } else {
+        output::resize(&image, w, h)
     }
-    let mark = match &settings.watermark {
+}
+
+fn output_mark(width: u32, settings: &ExportSettings) -> Result<Option<image::RgbaImage>, String> {
+    let mut mark = match &settings.watermark {
         Watermark::None => None,
         Watermark::Text(text) if text.trim().is_empty() => None,
         Watermark::Text(text) => {
             // Size the text so the mark spans the asked-for share of the width.
             let probe = encode::render_text(text, 100.0)?;
-            let wanted = image.width() as f32 * settings.watermark_size / 100.0;
+            let wanted = width as f32 * settings.watermark_size / 100.0;
             Some(encode::render_text(text, (100.0 * wanted / probe.width().max(1) as f32).max(6.0))?)
         }
         Watermark::Image(path) => {
             let mark = image::open(path).map_err(|e| format!("watermark image: {e}"))?.to_rgba8();
-            let w = (image.width() as f32 * settings.watermark_size / 100.0).max(1.0) as u32;
+            let w = (width as f32 * settings.watermark_size / 100.0).max(1.0) as u32;
             let h = ((mark.height() as f32 * w as f32 / mark.width().max(1) as f32).round() as u32).max(1);
             Some(image::imageops::resize(&mark, w, h, image::imageops::FilterType::Lanczos3))
         }
     };
-    if let Some(mut mark) = mark {
+    if let Some(mark) = mark.as_mut() {
         // The mark's colours are sRGB's; the photo's are the output space's by now.
         let width = mark.width() as usize;
-        space.convert_rgba(&mut mark, width);
-        let margin = (image.width().min(image.height()) as f32 * 0.03) as u32;
-        output::composite(&mut image, &mark, settings.watermark_corner, margin, settings.watermark_opacity);
+        Target::of(settings.output_space()).convert_rgba(mark, width);
     }
-    Ok(image)
+    Ok(mark)
+}
+
+struct OutputStage<'a> {
+    settings: &'a ExportSettings,
+    layout: Layout,
+    annotations: AnnotationSet,
+    mark: Option<image::RgbaImage>,
+    target: Target,
+}
+
+impl<'a> OutputStage<'a> {
+    fn new(settings: &'a ExportSettings, layout: Layout, annotations: AnnotationSet) -> Result<Self, String> {
+        let mark = output_mark(layout.photo.0, settings)?;
+        let target = Target::of(settings.output_space());
+        Ok(Self { settings, layout, annotations, mark, target })
+    }
+
+    fn composite(&self, mut image: Rgb16, cutout: Option<(&Matte, Background)>, padding: Option<Rgb16>, hdr: bool) -> Rgb16 {
+        let padding = padding.or_else(|| self.layout.blurred_padding(&image));
+        if let Some((target, amount)) = self.settings.sharpen {
+            output::sharpen(&mut image, target, amount);
+        }
+        self.annotations.composite(&mut image, &self.target, hdr);
+        if let Some(mark) = &self.mark {
+            let margin = (image.width().min(image.height()) as f32 * 0.03) as u32;
+            output::composite_at_range(&mut image, mark, self.settings.watermark_corner, margin, self.settings.watermark_opacity, hdr);
+        }
+        if let Some((matte, background)) = cutout {
+            matte.flatten(&mut image, background, &self.target, hdr);
+        }
+        self.layout.composite(image, padding, &self.target, hdr)
+    }
 }
 
 /// The finished file's bytes for `item`.
-fn produce(item: &Item, settings: &ExportSettings, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
-    let Some(format) = settings.file_type.encoder() else {
+pub(crate) fn produce(item: &Item, settings: &ExportSettings, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    produce_with_proxies(item, settings, cancel, crate::smart_preview::Proxies::current().as_ref())
+}
+
+pub(crate) fn produce_with_proxies(
+    item: &Item, settings: &ExportSettings, cancel: &AtomicBool, proxies: Option<&crate::smart_preview::Proxies>,
+) -> Result<Vec<u8>, String> {
+    let Some(format) = item.file_type(settings).encoder() else {
         let path = item.original_path().ok_or("the sample photos have no original file")?;
         return std::fs::read(path).map_err(|e| e.to_string());
     };
-    let image = render(item, settings, cancel)?;
+    let (base, hdr, matte) = output_renditions(item, settings, format, cancel, proxies)?;
+    encode_renditions(item, settings, format, &base, hdr.as_ref(), matte.as_ref())
+}
+
+fn output_renditions(
+    item: &Item, settings: &ExportSettings, format: Format, cancel: &AtomicBool,
+    proxies: Option<&crate::smart_preview::Proxies>,
+) -> Result<(Rgb16, Option<Rgb16>, Option<Matte>), String> {
+    let renditions = if settings.gain_map() {
+        let DevelopedPixels { image, matte, .. } = render_pixels_at_range(item, settings, cancel, proxies, true, None)?;
+        let layout = settings.framing.layout(image.dimensions(), settings.resize, settings.dont_enlarge)?;
+        let hdr = resize_output(image, layout.photo);
+        let base = crate::imaging::hdr::sdr(&hdr);
+        let stage = OutputStage::new(settings, layout, item.settings.annotations)?;
+        let matte = matte.map(|alpha| alpha.resize(layout.photo.0, layout.photo.1));
+        let cutout = matte.as_ref().map(|alpha| (alpha, item.settings.cutout_background));
+        let base = stage.composite(base, cutout, None, false);
+        let hdr = stage.composite(hdr, cutout, None, true);
+        (base, Some(hdr), None)
+    } else {
+        let (image, matte) = render_sdr(item, settings, cancel, proxies, format.allows_alpha(), None)?;
+        (image, None, matte)
+    };
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    let encoding = Encoding {
-        format,
-        quality: settings.quality as f32 / 100.0,
-        sixteen_bit: settings.sixteen_bit,
-        space: settings.color_space,
-        source: item.original_path(),
-        metadata: MetadataOptions {
-            scope: settings.metadata,
-            strip_location: settings.strip_location,
-            strip_personal: settings.strip_personal,
-        },
-        fields: item.fields.clone(),
-    };
-    match settings.size_limit_kb {
-        Some(kb) if format == Format::Jpeg => encode::encode_within(&image, &encoding, kb as usize * 1024),
-        _ => encode::encode(&image, &encoding),
+    Ok(renditions)
+}
+
+fn encode_renditions(
+    item: &Item, settings: &ExportSettings, format: Format, base: &Rgb16, hdr: Option<&Rgb16>, matte: Option<&Matte>,
+) -> Result<Vec<u8>, String> {
+    if let Some(alpha) = matte {
+        return encode::encode_alpha(base, alpha.values(), &encoding(item, settings, format));
+    }
+    match hdr {
+        Some(hdr) => encode::gain_map::encode(base, hdr, &encoding(item, settings, format), settings.size_limit_kb),
+        None => encode_rendered(item, settings, base, format),
     }
 }
 
-/// Develop `item` and write it to exactly `path`, with `settings`' file settings (its folder
-/// and naming are not used). For a file made for one purpose, such as an edit copy.
-pub fn write_to(item: &Item, settings: &ExportSettings, path: &Path) -> Result<(), String> {
+/// Offer the preset's encoding with an optional SDR PNG for applications that request PNG.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn clipboard_rendition(
+    item: &Item, settings: &ExportSettings, png_fallback: bool, cancel: &AtomicBool,
+) -> Result<(Format, Vec<u8>, Option<Vec<u8>>), String> {
+    let format = item.file_type(settings).encoder().ok_or("Choose a rendered clipboard preset.")?;
+    let (base, hdr, matte) = output_renditions(item, settings, format, cancel, crate::smart_preview::Proxies::current().as_ref())?;
+    let primary = encode_renditions(item, settings, format, &base, hdr.as_ref(), matte.as_ref())?;
+    let fallback = if png_fallback && format != Format::Png && !cancel.load(Ordering::Relaxed) {
+        let mut options = encoding(item, settings, Format::Png);
+        options.sixteen_bit = false;
+        options.metadata.scope = MetadataScope::None;
+        Some(match &matte {
+            Some(alpha) => encode::encode_alpha(&base, alpha.values(), &options)?,
+            None => encode::encode(&base, &options)?,
+        })
+    } else {
+        None
+    };
+    Ok((format, primary, fallback))
+}
+
+/// Encode pixels already developed with these output settings. An album can reuse them
+/// when writing a modern image and its JPEG fallback.
+pub(crate) fn encode_rendered(
+    item: &Item, settings: &ExportSettings, image: &Rgb16, format: Format,
+) -> Result<Vec<u8>, String> {
+    let encoding = encoding(item, settings, format);
+    match settings.size_limit_kb {
+        Some(kb) if format == Format::Jpeg => encode::encode_within(image, &encoding, kb as usize * 1024),
+        _ => encode::encode(image, &encoding),
+    }
+}
+
+fn encoding<'a>(item: &'a Item, settings: &ExportSettings, format: Format) -> Encoding<'a> {
+    Encoding {
+        format,
+        quality: settings.quality as f32 / 100.0,
+        lossless: settings.lossless && format == Format::Jxl,
+        sixteen_bit: settings.sixteen_bit,
+        space: settings.output_space(),
+        source: item.original_path(),
+        metadata: MetadataOptions {
+            scope: settings.metadata,
+            strip_location: settings.strip_location || item.private_location,
+            strip_personal: settings.strip_personal,
+        },
+        fields: item.fields.clone(),
+    }
+}
+
+/// Render an editor handoff and install it only if the reserved path is still free.
+pub(crate) fn write_new(item: &Item, settings: &ExportSettings, path: &Path) -> Result<(), String> {
     let bytes = produce(item, settings, &AtomicBool::new(false))?;
-    write_atomically(path, &bytes)
+    write_atomically(path, &bytes, false, true).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+pub(crate) fn write_to(item: &Item, settings: &ExportSettings, path: &Path) -> Result<(), String> {
+    let bytes = produce(item, settings, &AtomicBool::new(false))?;
+    write_atomically(path, &bytes, true, false).map_err(|error| error.to_string())
 }
 
 /// Write `bytes` beside `path` under a hidden name, then move it into place, so a cancelled or
 /// failed export never leaves a partial file.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+#[cfg(not(target_family = "wasm"))]
+fn write_atomically(path: &Path, bytes: &[u8], overwrite: bool, _private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    if !_private {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder.tempfile_in(parent)?;
+    temporary.write_all(bytes)?;
+    if overwrite {
+        temporary.persist(path)?;
+    } else {
+        temporary.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_family = "wasm")]
+fn write_atomically(path: &Path, bytes: &[u8], _: bool, _: bool) -> std::io::Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.laika-tmp"));
-    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| {
+    std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-        e.to_string()
     })
 }
 
@@ -810,11 +1400,68 @@ fn workers(count: usize) -> usize {
 /// Export every item. Runs on the calling thread (with a few helpers); call it from a
 /// background task.
 pub fn run(settings: &ExportSettings, items: &[Item], progress: &Progress) -> Report {
+    run_with_progress(settings, items, progress, crate::smart_preview::Proxies::current().as_ref(), |_, _| {})
+}
+
+pub(crate) fn run_with_progress(
+    settings: &ExportSettings,
+    items: &[Item],
+    progress: &Progress,
+    proxies: Option<&crate::smart_preview::Proxies>,
+    advanced: impl Fn(usize, usize) + Sync,
+) -> Report {
     progress.total.store(items.len(), Ordering::Relaxed);
     progress.done.store(0, Ordering::Relaxed);
+    run_counted(settings, items, &progress.cancel, proxies, |done, total| {
+        progress.done.store(done, Ordering::Relaxed);
+        advanced(done, total);
+    })
+}
+
+fn write_item(
+    item: &Item, path: &Path, settings: &ExportSettings, cancel: &AtomicBool,
+    proxies: Option<&crate::smart_preview::Proxies>,
+) -> Result<Option<PathBuf>, String> {
+    let overwrite = settings.existing == Existing::Overwrite;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if item.renders_clip(settings) && let Some((info, edit)) = item.clip {
+        let source = item.original_path().ok_or("The video original is unavailable.")?;
+        let preset = settings.video_preset.unwrap_or_default();
+        let written = crate::video::render_clip(source, edit.range(info), edit.grade, preset, path, overwrite, cancel)?;
+        return match (written, settings.existing) {
+            (true, _) => Ok(Some(path.to_owned())),
+            (false, Existing::Skip) => Ok(None),
+            _ => Err("A file with this name already exists. Choose a different name.".into()),
+        };
+    }
+    let bytes = produce_with_proxies(item, settings, cancel, proxies)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    match write_atomically(path, &bytes, overwrite, false) {
+        Ok(()) => Ok(Some(path.to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && settings.existing == Existing::Skip => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) fn run_counted(
+    settings: &ExportSettings,
+    items: &[Item],
+    cancel: &AtomicBool,
+    proxies: Option<&crate::smart_preview::Proxies>,
+    advanced: impl Fn(usize, usize) + Sync,
+) -> Report {
     let mut report = Report::default();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if settings.existing == Existing::Overwrite
+        && let Err(error) = protect_originals(settings, items)
+    {
+        report.failed.push(crate::activity::Failure::file(settings.destination(), error));
+        return report;
+    }
     if let Err(e) = std::fs::create_dir_all(settings.destination()) {
-        report.failed.push(("Export folder".into(), e.to_string()));
+        report.failed.push(crate::activity::Failure::file(settings.destination(), e.to_string()));
         return report;
     }
     let targets = plan(settings, items);
@@ -825,34 +1472,37 @@ pub fn run(settings: &ExportSettings, items: &[Item], progress: &Progress) -> Re
             scope.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= items.len() || progress.cancelled() {
+                    if i >= items.len() || cancel.load(Ordering::Relaxed) {
                         break;
                     }
                     let outcome = match &targets[i] {
                         None => Ok(None),
-                        Some(path) => produce(&items[i], settings, &progress.cancel)
-                            .and_then(|bytes| if progress.cancelled() { Err("cancelled".into()) } else { Ok(bytes) })
-                            .and_then(|bytes| write_atomically(path, &bytes))
-                            .map(|()| Some(path.clone())),
+                        Some(path) => write_item(&items[i], path, settings, cancel, proxies),
                     };
-                    results.lock().unwrap_or_else(|e| e.into_inner()).push((i, outcome));
-                    progress.done.fetch_add(1, Ordering::Relaxed);
+                    let mut results = results.lock().unwrap_or_else(|e| e.into_inner());
+                    results.push((i, outcome));
+                    advanced(results.len(), items.len());
                 }
             });
         }
     });
     let mut results = results.into_inner().unwrap_or_else(|e| e.into_inner());
     results.sort_by_key(|(i, _)| *i);
-    report.cancelled = progress.cancelled();
+    report.cancelled = cancel.load(Ordering::Relaxed);
     for (i, outcome) in results {
         match outcome {
             Ok(Some(path)) => {
-                report.from_smart_previews += usize::from(crate::smart_preview::stands_in(&items[i].origin));
+                report.from_smart_previews += usize::from(items[i].clip.is_none() && proxies.is_some_and(|proxies| {
+                    proxies.status(&items[i].origin) == crate::smart_preview::Status::Preview
+                }));
+                report.private_locations_stripped += usize::from(items[i].private_location);
+                report.written_photos.extend(items[i].photo);
+                report.written_clips += usize::from(items[i].clip.is_some());
                 report.written.push(path)
             }
             Ok(None) => report.skipped += 1,
-            Err(_) if report.cancelled => {}
-            Err(error) => report.failed.push((items[i].name.clone(), error)),
+            Err(error) if report.cancelled && error == "cancelled" => {}
+            Err(error) => report.failed.push(crate::activity::Failure::new(items[i].photo, items[i].name.clone(), error)),
         }
     }
     report
@@ -896,10 +1546,11 @@ pub async fn hand_back(
             .await;
         match made {
             _ if progress.cancelled() => break,
-            Err(error) => report.failed.push((item.name.clone(), error)),
+            Err(error) => report.failed.push(crate::activity::Failure::new(item.photo, item.name.clone(), error)),
             Ok(bytes) => match hand_over(&name, &bytes).await {
                 Ok(()) => {
                     report.from_smart_previews += usize::from(crate::smart_preview::stands_in(&item.origin));
+                    report.private_locations_stripped += usize::from(item.private_location);
                     report.written.push(PathBuf::from(name));
                 }
                 Err(not) => {
@@ -921,13 +1572,18 @@ pub fn after_export(settings: &ExportSettings, written: &[PathBuf]) {
     }
     match settings.after {
         After::Nothing => {}
-        After::ShowInFinder => {
-            // Select the files in a Finder window of the export folder.
-            let _ = std::process::Command::new("open").arg("-R").args(written.iter().take(50)).spawn();
+        After::ShowInFileManager => {
+            if let Err(error) = crate::file_manager::show(written, true) {
+                log::warn!("Could not show the export in the file manager: {error}");
+            }
         }
         After::OpenIn => {
             if let Some(app) = &settings.open_app {
-                let _ = std::process::Command::new("open").arg("-a").arg(app).args(written).spawn();
+                if let Some(editor) = crate::external::Editor::at(app)
+                    && let Err(error) = editor.open(written)
+                {
+                    log::warn!("Could not open the export in the editor: {error}");
+                }
             }
         }
     }
@@ -940,12 +1596,131 @@ pub(crate) mod tests {
 
     fn item(name: &str, i: usize) -> Item {
         Item {
+            photo: None,
             name: name.into(),
             origin: Origin::Sample(i),
             settings: Settings::default(),
             white: SAMPLE_WHITE,
-            captured_at: 1_790_000_000,
+            capture_date: chrono::DateTime::from_timestamp(1_790_000_000, 0).map(|time| time.date_naive()),
+            date_order: crate::region::DateOrder::YearMonthDay,
+            private_location: false,
+            clip: None,
             fields: CatalogFields { title: if i == 1 { "Glacier lagoon".into() } else { String::new() }, ..Default::default() },
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn jpeg_xl_export_reimports_lossless_sixteen_bit_pixels() {
+        use crate::imaging::{decode, space};
+        use image::ImageDecoder;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("gradient.png");
+        Rgb16::from_fn(93, 67, |x, y| {
+            image::Rgb([(701 * x + 17 * y) as u16, (23 * x + 880 * y) as u16, (891 * y + 11 * x) as u16])
+        }).save(&path).unwrap();
+        let mut item = item("gradient.png", 0);
+        item.origin = Origin::File { path };
+        let settings = ExportSettings {
+            file_type: FileType::Jxl,
+            lossless: true,
+            sixteen_bit: true,
+            color_space: ColorSpace::DisplayP3,
+            ..Default::default()
+        };
+        assert!(settings.file_type.offered());
+        assert_eq!(ExportSettings::from_json(&settings.to_json()), settings);
+        let cancel = AtomicBool::new(false);
+        let expected = render(&item, &settings, &cancel).unwrap();
+        let jxl = produce(&item, &settings, &cancel).unwrap();
+        let mut decoder = jxl_oxide::integration::JxlDecoder::new(jxl.as_slice()).unwrap();
+        assert_eq!(decoder.color_type(), image::ColorType::Rgb16);
+        let profile = decoder.icc_profile().unwrap().unwrap();
+        let pixels = image::DynamicImage::from_decoder(decoder).unwrap().into_rgb16();
+        assert!(pixels == expected, "lossless JPEG XL changed the rendered pixels");
+        let output = folder.path().join("gradient.jxl");
+        std::fs::write(&output, jxl).unwrap();
+        assert!(crate::ingest::is_photo(&output));
+        assert_eq!(crate::ingest::probe(&output).unwrap().exif.dimensions, "93 × 67");
+        let decoded = decode::decode_file(&output, None).unwrap();
+        let linear = decoded.linear.as_ref().unwrap();
+        let reader = space::Reader::of(&profile).unwrap();
+        let max_error = pixels.pixels().zip(linear.chunks_exact(3))
+            .flat_map(|(pixel, actual)| reader.linear(pixel.0).into_iter().zip(actual))
+            .map(|(wanted, actual)| (wanted - actual).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_error < 0.0001, "linear decode exceeded the tolerance: {max_error}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hdr_export_keeps_the_sdr_rendition_and_gain_map() {
+        use crate::imaging::tiff_xmp::write_merged_dng;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("steps.dng");
+        let linear: Vec<f32> = (0..96 * 64)
+            .flat_map(|i| {
+                let light = [0.2, 1.3, 2.6, 5.2][i % 96 / 24];
+                [light, light, light]
+            })
+            .collect();
+        write_merged_dng(std::fs::File::create(&path).unwrap(), 96, 64, &linear).unwrap();
+        let mut source = item("steps.dng", 1);
+        source.origin = Origin::File { path };
+        let cancel = AtomicBool::new(false);
+        assert!(!ExportSettings::from_json(&json!({})).gain_map());
+
+        for file_type in [FileType::Jpeg, FileType::Avif] {
+            let settings = ExportSettings {
+                file_type, hdr_gain_map: true, resize: Some(Resize::LongEdge(72)),
+                metadata: MetadataScope::None, quality: 96, ..Default::default()
+            };
+            assert!(ExportSettings::from_json(&settings.to_json()).gain_map());
+            let ordinary = produce(&source, &ExportSettings { hdr_gain_map: false, ..settings.clone() }, &cancel).unwrap();
+            let bytes = produce(&source, &settings, &cancel).unwrap();
+            let marker: &[u8] = if file_type == FileType::Jpeg { b"MPF\0" } else { b"tmap" };
+            assert!(bytes.windows(marker.len()).any(|window| window == marker));
+            assert!(!ordinary.windows(marker.len()).any(|window| window == marker));
+            let path = folder.path().join(format!("rendition.{}", file_type.extension("dng")));
+            std::fs::write(&path, bytes).unwrap();
+            let decoded = crate::imaging::decode::decode_file(&path, None).unwrap();
+            assert_eq!((decoded.width, decoded.height), (72, 48));
+            let sample = |x: usize| decoded.rgb[(24 * 72 + x) * 3];
+            assert!((115..=133).contains(&sample(9)));
+            assert!(sample(27) < sample(45) && sample(45) < sample(63));
+
+            let framed = ExportSettings {
+                resize: Some(Resize::Dimensions(90, 160)),
+                framing: Framing { ratio: Ratio::Story, ..Framing::default() },
+                ..settings
+            };
+            let bytes = produce(&source, &framed, &cancel).unwrap();
+            assert!(bytes.windows(marker.len()).any(|window| window == marker));
+            std::fs::write(&path, bytes).unwrap();
+            let decoded = crate::imaging::decode::decode_file(&path, None).unwrap();
+            assert_eq!((decoded.width, decoded.height), (90, 160));
+            assert!(decoded.rgb[..3].iter().all(|&sample| sample >= 250));
+        }
+    }
+
+    #[test]
+    fn sharing_presets_keep_exact_canvas_dimensions_for_any_photo_orientation() {
+        let presets = builtin_presets();
+        for (name, size) in [
+            ("Instagram Square", (1080, 1080)),
+            ("Instagram Portrait", (1080, 1350)),
+            ("Instagram Stories", (1080, 1920)),
+        ] {
+            let settings = &presets.iter().find(|preset| preset.name == name).unwrap().settings;
+            for source in [(4000, 3000), (3000, 4000), (240, 120)] {
+                let layout = settings.framing.layout(source, settings.resize, settings.dont_enlarge).unwrap();
+                assert_eq!(layout.canvas, size);
+                assert!(layout.photo.0 <= source.0 && layout.photo.1 <= source.1);
+                assert!((f64::from(layout.photo.0) / f64::from(layout.photo.1)
+                    - f64::from(source.0) / f64::from(source.1)).abs() < 0.005);
+            }
         }
     }
 
@@ -955,6 +1730,7 @@ pub(crate) mod tests {
     /// A whole export of real files, three ways: as it was before L28 (the preparation steps
     /// on one core), as it is now, and with the develop itself on the GPU.
     /// `RAW_SAMPLES=<dir> cargo test export_three_ways -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
     fn export_three_ways() {
@@ -967,11 +1743,16 @@ pub(crate) mod tests {
             let items: Vec<Item> = (0..rounds)
                 .flat_map(|round| files.iter().enumerate().map(move |(i, path)| (round, i, path.clone())))
                 .map(|(round, i, path)| Item {
+                    photo: None,
                     name: format!("{round}-{i}.raw"),
                     origin: Origin::File { path },
                     settings: edit,
                     white: crate::imaging::DEFAULT_WHITE,
-                    captured_at: 1_790_000_000 + (round * 100 + i) as i64,
+                    capture_date: chrono::DateTime::from_timestamp(1_790_000_000 + (round * 100 + i) as i64, 0)
+                        .map(|time| time.date_naive()),
+                    date_order: crate::region::DateOrder::YearMonthDay,
+                    clip: None,
+                    private_location: false,
                     fields: CatalogFields::default(),
                 })
                 .collect();
@@ -1093,6 +1874,7 @@ pub(crate) mod tests {
                         let encoding = Encoding {
                             format: Format::Jpeg,
                             quality: 0.85,
+                            lossless: false,
                             sixteen_bit: false,
                             space: settings_space(),
                             source: Some(&path),
@@ -1141,6 +1923,7 @@ pub(crate) mod tests {
         let encoding = |space| Encoding {
             format: Format::Png,
             quality: 1.0,
+            lossless: false,
             sixteen_bit: false,
             space,
             source: None,
@@ -1224,8 +2007,18 @@ pub(crate) mod tests {
         assert_eq!(presets, Presets::default());
         let mut s = builtin_presets()[0].settings.clone();
         s.watermark = Watermark::Text("© Sanjee".into());
-        s.after = After::ShowInFinder;
+        s.after = After::ShowInFileManager;
         s.resize = Some(Resize::Dimensions(1600, 1200));
+        s.framing = Framing {
+            ratio: Ratio::Portrait,
+            blur: true,
+            border: crate::imaging::annotation::frame::Trim {
+                width: 8,
+                colour: crate::imaging::annotation::frame::Colour([32, 54, 78]),
+            },
+            ..Framing::default()
+        };
+        assert_eq!(ExportSettings::from_json(&json!({})).framing, Framing::default());
         assert_eq!(ExportSettings::from_json(&s.to_json()), s);
         assert_eq!(presets.put("Web 2048", s.clone()), "Web 2048 (copy)");
         assert_eq!(presets.put("Mine", s.clone()), "Mine");
@@ -1492,4 +2285,40 @@ pub(crate) mod tests {
             assert!(wrong_mean > mean + 0.5 && wrong_far > far + 0.03, "{name}: masks a little out pass too ({wrong_mean} levels, {wrong_far} far)");
         }
     }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn private_place_original_export_cannot_leak_coordinates_or_iptc_location() {
+    use crate::geo::{Gps, Location, Provenance};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("original.jpg");
+    let at = Gps::new(38.71, -9.15).unwrap();
+    let mut details = crate::photo_metadata::Values::default();
+    details.insert(crate::photo_metadata::Field::City, "Lisbon".into());
+    let image = image::ImageBuffer::from_pixel(32, 24, image::Rgb([14_000_u16, 30_000, 42_000]));
+    let encoding = Encoding {
+        format: Format::Jpeg, quality: 0.9, lossless: false, sixteen_bit: false, space: ColorSpace::Srgb, source: None,
+        metadata: MetadataOptions { scope: MetadataScope::All, strip_location: false, strip_personal: false },
+        fields: CatalogFields { location: Some(Location { gps: Some(at), source: Provenance::User }), details, ..Default::default() },
+    };
+    let original = encode::encode(&image, &encoding).unwrap();
+    assert!(crate::imaging::exif::read(&original).and_then(|shot| shot.gps).is_some());
+    std::fs::write(&path, original).unwrap();
+    let mut catalog = crate::catalog::Catalog::sample();
+    let photo = catalog.photo_mut(0);
+    photo.origin = Origin::File { path };
+    photo.exif.location = Some((at.lat, at.lon));
+    photo.details = encoding.fields.details;
+    catalog.saved_places.push(crate::places::SavedPlace { name: "Home".into(), at, private: true, radius: 1.0 });
+    let item = Item::from_catalog(&catalog, 0);
+    let settings = ExportSettings { folder: temp.path().join("out"), file_type: FileType::Original,
+        metadata: MetadataScope::All, strip_location: false, ..Default::default() };
+    let report = run(&settings, &[item], &Progress::default());
+    assert_eq!(report.private_locations_stripped, 1, "{report:?}");
+    let path = &report.written[0];
+    let reader = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(std::fs::File::open(path).unwrap())).unwrap();
+    assert!(reader.fields().all(|value| value.tag.context() != exif::Context::Gps));
+    let packet = crate::metadata::read_packet(path).unwrap();
+    assert!(crate::photo_metadata::Values::read_details(&packet).get(crate::photo_metadata::Field::City).is_none());
 }

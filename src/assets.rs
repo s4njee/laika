@@ -1,9 +1,21 @@
-//! Bundled icons. They are the stroke icons from the design, drawn as single-colour masks and
+//! Bundled fonts and icons. The stroke icons are drawn as single-colour masks and
 //! tinted with the element's text colour.
 
 use std::borrow::Cow;
 
 use gpui_pre::{AssetSource, Result, SharedString};
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_family = "wasm"))]
+pub fn load_fonts(cx: &gpui_pre::App) -> Result<()> {
+    let fonts: [&'static [u8]; 5] = [
+        include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
+        include_bytes!("../assets/fonts/IBMPlexSans-Light.ttf"),
+        include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf"),
+        include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+        include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf"),
+    ];
+    cx.text_system().add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
+}
 
 macro_rules! icons {
     ($($variant:ident => $file:literal),* $(,)?) => {
@@ -31,6 +43,7 @@ macro_rules! icons {
 
 icons! {
     Aperture => "aperture",
+    MapPin => "map-pin",
     Upload => "upload",
     Download => "download",
     Plus => "plus",
@@ -45,7 +58,9 @@ icons! {
     BeforeAfter => "before-after",
     Crop => "crop",
     Spot => "spot",
+    Eraser => "eraser",
     Mask => "mask",
+    Annotate => "annotate",
     Eye => "eye",
     ChevronDown => "chevron-down",
     ChevronRight => "chevron-right",

@@ -9,6 +9,7 @@
 //! The person's presets, their groups and favourites live in `develop-presets.json` beside
 //! the preferences, so every catalog shares them.
 
+use crate::imaging::point_colour::{PointColours, XMP_COLOURS, XMP_VARIANCE};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -68,6 +69,7 @@ pub struct DevelopPreset {
     pub values: Vec<(Param, f32)>,
     /// Colour or black & white, if it sets the treatment.
     pub bw: Option<bool>,
+    pub point_colours: Option<PointColours>,
     /// The tone curve's splits, point curves and switch, if it sets them (the region amounts
     /// are in `values`).
     pub curve: Option<ToneCurve>,
@@ -97,6 +99,7 @@ impl DevelopPreset {
             white_balance: None,
             values: Vec::new(),
             bw: None,
+            point_colours: None,
             curve: None,
             lens: None,
             profile: None,
@@ -107,9 +110,12 @@ impl DevelopPreset {
                 Group::WhiteBalance => preset.white_balance = Some(wb_of(settings, as_shot)),
                 Group::Treatment => preset.bw = Some(settings.bw),
                 // A crop and masks belong to one photo: a preset holds neither.
-                Group::Crop | Group::Masks => {}
+                Group::Crop | Group::Masks | Group::Negative => {}
                 other => {
                     preset.values.extend(other.params().iter().map(|&p| (p, settings.get(p))));
+                    if *other == Group::ColorMixer {
+                        preset.point_colours = Some(settings.point_colours);
+                    }
                     if *other == Group::ToneCurve {
                         preset.curve = Some(settings.curve);
                     }
@@ -137,6 +143,9 @@ impl DevelopPreset {
         if self.bw.is_some() {
             self.bw = Some(settings.bw);
         }
+        if self.point_colours.is_some() {
+            self.point_colours = Some(settings.point_colours);
+        }
         if self.curve.is_some() {
             self.curve = Some(settings.curve);
         }
@@ -163,6 +172,7 @@ impl DevelopPreset {
                 Group::WhiteBalance => self.white_balance.is_some(),
                 Group::Treatment => self.bw.is_some(),
                 Group::ToneCurve => self.curve.is_some(),
+                Group::ColorMixer => self.point_colours.is_some() || self.values.iter().any(|(p, _)| g.params().contains(p)),
                 Group::Lens => self.lens.is_some(),
                 Group::Profile => self.profile.is_some(),
                 other => self.values.iter().any(|(p, _)| other.params().contains(p)),
@@ -171,7 +181,7 @@ impl DevelopPreset {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.white_balance.is_none() && self.values.is_empty() && self.bw.is_none() && self.curve.is_none() && self.lens.is_none() && self.profile.is_none()
+        self.white_balance.is_none() && self.values.is_empty() && self.bw.is_none() && self.point_colours.is_none() && self.curve.is_none() && self.lens.is_none() && self.profile.is_none()
     }
 
     /// `base` with the preset applied, for a photo whose As-shot white is `as_shot`.
@@ -182,6 +192,9 @@ impl DevelopPreset {
         }
         if let Some(bw) = self.bw {
             out.bw = bw;
+        }
+        if let Some(points) = self.point_colours {
+            out.point_colours = points;
         }
         if let Some(curve) = self.curve {
             out.curve = curve;
@@ -215,17 +228,33 @@ impl DevelopPreset {
 
     /// The preset at `amount` (1 is as saved, 0 leaves `base` alone, 2 doubles its effect).
     pub fn apply_amount(&self, base: &Settings, as_shot: Option<(f32, f32)>, amount: f32) -> Settings {
+        if amount == 0.0 {
+            return *base;
+        }
         let full = self.apply(base, as_shot);
+        if amount == 1.0 {
+            return full;
+        }
         let mut out = *base;
         for param in Param::ALL {
             let (from, to) = (base.get(param), full.get(param));
+            if from == to {
+                continue;
+            }
             // To the precision the sliders show: hundredths of a stop, whole units otherwise.
             let scale = 10f32.powi(param.decimals() as i32);
             let value = from + (to - from) * amount;
-            out.set(param, if amount == 1.0 { to } else { (value * scale).round() / scale });
+            out.set(param, (value * scale).round() / scale);
         }
         if amount > 0.0 {
             out.bw = full.bw;
+            if let Some(points) = self.point_colours {
+                out.point_colours = PointColours::of(points.get().iter().copied().map(|mut swatch| {
+                    swatch.shift = swatch.shift.map(|shift| (shift * amount).clamp(-1.0, 1.0));
+                    swatch.variance = (swatch.variance * amount).clamp(-1.0, 1.0);
+                    swatch
+                }));
+            }
             // The region amounts scale with the rest; the splits and points come whole.
             out.curve = full.curve;
             out.lens = full.lens;
@@ -240,12 +269,12 @@ impl DevelopPreset {
         !self.is_empty() && close(&self.apply(settings, as_shot), settings)
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let mut values = Map::new();
         for (param, value) in &self.values {
             values.insert(param.key().into(), json!(value));
         }
-        json!({
+        let mut record = json!({
             "id": self.id,
             "name": self.name,
             "folder": self.folder,
@@ -263,10 +292,14 @@ impl DevelopPreset {
             "lens": self.lens.as_ref().map(crate::db::lens_to_json),
             "profile": self.profile,
             "vignette_style": self.vignette_style.map(VignetteStyle::id),
-        })
+        });
+        if let Some(points) = self.point_colours {
+            record["point_colours"] = points.to_json();
+        }
+        record
     }
 
-    fn from_json(v: &Value) -> Option<Self> {
+    pub(crate) fn from_json(v: &Value) -> Option<Self> {
         let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         let pair = |v: &Value| -> Option<(f32, f32)> {
             let a = v.as_array()?;
@@ -295,6 +328,7 @@ impl DevelopPreset {
             white_balance,
             values,
             bw: v.get("bw").and_then(Value::as_bool),
+            point_colours: v.get("point_colours").filter(|v| v.is_array()).map(PointColours::from_json),
             curve: v.get("curve").filter(|c| c.is_object()).map(crate::db::curve_from_json),
             lens: v.get("lens").filter(|l| l.is_object()).map(crate::db::lens_from_json),
             profile: v.get("profile").and_then(Value::as_str).map(crate::imaging::profile::known),
@@ -323,6 +357,7 @@ fn wb_of(settings: &Settings, as_shot: Option<(f32, f32)>) -> Wb {
 fn close(a: &Settings, b: &Settings) -> bool {
     a.bw == b.bw
         && a.crop == b.crop
+        && a.point_colours == b.point_colours
         && a.curve == b.curve
         && a.lens == b.lens
         && a.profile == b.profile
@@ -360,6 +395,7 @@ pub fn builtin_presets() -> Vec<DevelopPreset> {
                     .map(|p| (p, full.get(p)))
                     .collect(),
                 bw: Some(full.bw),
+                point_colours: Some(full.point_colours),
                 curve: Some(full.curve),
                 lens: None,
                 profile: None,
@@ -387,6 +423,7 @@ pub struct PresetStore {
     pub favourites: BTreeSet<String>,
     /// Ids of favourite profiles: the profile browser lists them first.
     pub favourite_profiles: BTreeSet<String>,
+    pub creative_profiles: Vec<crate::imaging::profile::CreativeProfile>,
     /// Groups shown closed.
     pub collapsed: BTreeSet<String>,
     /// The setting groups ticked the last time a preset was made.
@@ -397,6 +434,18 @@ impl PresetStore {
     pub fn load(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
         let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let store = Self::from_document(&v);
+        store.register_profiles();
+        store
+    }
+
+    pub(crate) fn register_profiles(&self) {
+        for profile in &self.creative_profiles {
+            profile.register();
+        }
+    }
+
+    fn from_document(v: &Value) -> Self {
         let strings = |k: &str| -> Vec<String> {
             v.get(k)
                 .and_then(Value::as_array)
@@ -412,6 +461,8 @@ impl PresetStore {
             folders: strings("folders"),
             favourites: strings("favourites").into_iter().collect(),
             favourite_profiles: strings("favourite_profiles").into_iter().collect(),
+            creative_profiles: v["creative_profiles"].as_array().into_iter().flatten()
+                .filter_map(crate::imaging::profile::CreativeProfile::from_json).collect(),
             collapsed: strings("collapsed").into_iter().collect(),
             last_groups: v
                 .get("last_groups")
@@ -424,25 +475,65 @@ impl PresetStore {
         store
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        // A page keeps no files: nothing is kept from one visit to the next yet (webasm/plan.md).
-        if !crate::host::FILES {
-            return Ok(());
-        }
-        let text = serde_json::to_string_pretty(&json!({
+    #[cfg(not(target_family = "wasm"))]
+    fn document(&self) -> Value {
+        json!({
             "presets": self.user.iter().map(DevelopPreset::to_json).collect::<Vec<_>>(),
             "folders": self.folders,
             "favourites": self.favourites,
             "favourite_profiles": self.favourite_profiles,
+            "creative_profiles": self.creative_profiles.iter().map(crate::imaging::profile::CreativeProfile::to_json).collect::<Vec<_>>(),
             "collapsed": self.collapsed,
-            "last_groups": self.last_groups.as_ref().map(|g| g.iter().map(|g| g.id()).collect::<Vec<_>>()),
-        }))
-        .map_err(|e| e.to_string())?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            "last_groups": self.last_groups.as_ref().map(|groups| groups.iter().map(|group| group.id()).collect::<Vec<_>>()),
+        })
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if !crate::host::FILES {
+            return Ok(());
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| e.to_string())
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let _lock = crate::prefs::lock_json(path).map_err(|error| error.to_string())?;
+            crate::prefs::write_json(path, &self.document()).map_err(|error| error.to_string())?;
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = path;
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn save_confirmed(&self, path: &Path, before: &Self) -> Result<(), String> {
+        let _lock = crate::prefs::lock_json(path).map_err(|error| error.to_string())?;
+        let mut current = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string())?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(error) => return Err(error.to_string()),
+        };
+        if Self::from_document(&current).document() != before.document() {
+            return Err("Develop presets changed. Reopen the archive to review the import.".into());
+        }
+        let fields = current.as_object_mut().ok_or("The local develop presets file has an invalid format.")?;
+        let records = fields.entry("presets").or_insert_with(|| json!([]))
+            .as_array_mut().ok_or("The local develop preset list has an invalid format.")?;
+        let existing: BTreeSet<_> = before.user.iter().map(|preset| preset.id.as_str()).collect();
+        records.extend(self.user.iter().filter(|preset| !existing.contains(preset.id.as_str())).map(DevelopPreset::to_json));
+        if self.folders != before.folders {
+            fields.insert("folders".into(), json!(self.folders));
+        }
+        if self.favourites != before.favourites {
+            fields.insert("favourites".into(), json!(self.favourites));
+        }
+        if self.favourite_profiles != before.favourite_profiles {
+            fields.insert("favourite_profiles".into(), json!(self.favourite_profiles));
+        }
+        if self.creative_profiles != before.creative_profiles {
+            let profiles = fields.entry("creative_profiles").or_insert_with(|| json!([]))
+                .as_array_mut().ok_or("The local creative profile list has an invalid format.")?;
+            profiles.extend(self.creative_profiles.iter().filter(|profile| !before.creative_profiles.contains(profile))
+                .map(crate::imaging::profile::CreativeProfile::to_json));
+        }
+        crate::prefs::write_json(path, &current).map_err(|error| error.to_string())
     }
 
     /// Built-in presets, then the person's.
@@ -601,7 +692,7 @@ pub fn amount_of_label(label: &str) -> f32 {
 
 /// A top-level `crs:` field of an XMP preset.
 #[derive(Clone, Debug, PartialEq)]
-enum Field {
+pub(crate) enum Field {
     Text(String),
     List(Vec<String>),
     /// A structure Laika doesn't read (a Look, a mask...).
@@ -770,7 +861,7 @@ const BOOKKEEPING: [&str; 29] = [
 fn feature_of(name: &str) -> String {
     const FEATURES: [(&[&str], &str); 14] = [
         (&["ToneCurve", "Parametric", "CurveRefineSaturation"], "Tone curve"),
-        (&["PointColor"], "Point color"),
+        (&["PointColor", "ColorVariance"], "Point color"),
         (&["AutoGrayscaleMix"], "Auto black & white mix"),
         (&["AutoTone", "AutoExposure", "AutoContrast", "AutoShadows", "AutoBrightness"], "Auto tone"),
         (&["Grain"], "Grain"),
@@ -854,6 +945,17 @@ fn is_set(name: &str, field: &Field) -> bool {
 /// Read a Lightroom (Camera Raw) `.xmp` preset. `fallback_name` names it if the file doesn't.
 pub fn from_lightroom(xml: &str, fallback_name: &str) -> Result<Imported, String> {
     let fields = crs_fields(xml).filter(|f| !f.is_empty()).ok_or("it isn't a Lightroom preset")?;
+    let imported = from_lightroom_fields(&fields, fallback_name)?;
+    if imported.preset.is_empty() {
+        return Err(match imported.ignored.as_slice() {
+            [] => "it has no settings".to_string(),
+            features => format!("it only uses what Laika doesn't have yet ({})", features.join(", ")),
+        });
+    }
+    Ok(imported)
+}
+
+pub(crate) fn from_lightroom_fields(fields: &[(String, Field)], fallback_name: &str) -> Result<Imported, String> {
     let text = |name: &str| -> Option<String> {
         fields.iter().find(|(n, _)| n == name).and_then(|(_, f)| match f {
             Field::Text(t) => Some(t.clone()),
@@ -861,11 +963,25 @@ pub fn from_lightroom(xml: &str, fallback_name: &str) -> Result<Imported, String
             Field::Struct => None,
         })
     };
-    let number = |name: &str| text(name).and_then(|t| t.trim().trim_start_matches('+').parse::<f32>().ok());
+    let number = |name: &str| text(name).and_then(|t| t.trim().trim_start_matches('+').parse::<f32>().ok()).filter(|v| v.is_finite());
     if let Some(kind) = text("PresetType").filter(|k| !k.eq_ignore_ascii_case("normal")) {
         return Err(format!("it's a {} profile, not a develop preset", kind.to_lowercase()));
     }
     let mut used: Vec<&str> = Vec::new();
+    let list = |path: &str| {
+        let name = path.trim_start_matches("crs:");
+        fields.iter().find(|(n, _)| n == name).and_then(|(_, f)| match f {
+            Field::List(items) => Some(items.clone()),
+            Field::Text(text) => Some(vec![text.clone()]),
+            Field::Struct => None,
+        })
+    };
+    let point_colours = list(XMP_COLOURS).and_then(|records| {
+        PointColours::from_xmp(&records, &list(XMP_VARIANCE).unwrap_or_default())
+    });
+    if point_colours.is_some() {
+        used.extend([XMP_COLOURS, XMP_VARIANCE].map(|path| path.trim_start_matches("crs:")));
+    }
     let mut values = Vec::new();
     for (param, path) in crs_params() {
         let name = path.trim_start_matches("crs:");
@@ -875,7 +991,7 @@ pub fn from_lightroom(xml: &str, fallback_name: &str) -> Result<Imported, String
         }
     }
     in_order(&mut values);
-    let bw = text("ConvertToGrayscale").map(|v| v.eq_ignore_ascii_case("true"));
+    let bw = text("ConvertToGrayscale").map(|v| v.eq_ignore_ascii_case("true") || v == "1");
     // The tone curve: whichever of the splits and point curves the file has, on a linear curve.
     let mut curve: Option<ToneCurve> = None;
     let splits = SPLIT_PATHS.map(|path| number(path.trim_start_matches("crs:")));
@@ -938,7 +1054,7 @@ pub fn from_lightroom(xml: &str, fallback_name: &str) -> Result<Imported, String
     // Constrain Crop goes with a photo's crop, which a preset never touches.
     used.push(CRS_CONSTRAIN.trim_start_matches("crs:"));
     let mut ignored: Vec<String> = Vec::new();
-    for (name, field) in &fields {
+    for (name, field) in fields {
         if used.contains(&name.as_str()) || BOOKKEEPING.contains(&name.as_str()) || !is_set(name, field) {
             continue;
         }
@@ -956,18 +1072,13 @@ pub fn from_lightroom(xml: &str, fallback_name: &str) -> Result<Imported, String
         white_balance,
         values,
         bw,
+        point_colours,
         curve,
         lens,
         // Camera Raw's profiles are Adobe's own; a preset that names one says so in `ignored`.
         profile: None,
         vignette_style,
     };
-    if preset.is_empty() {
-        return Err(match ignored.as_slice() {
-            [] => "it has no settings".to_string(),
-            features => format!("it only uses what Laika doesn't have yet ({})", features.join(", ")),
-        });
-    }
     Ok(Imported { preset, ignored })
 }
 
@@ -983,6 +1094,7 @@ pub fn to_lightroom(preset: &DevelopPreset) -> String {
         let digest = Sha256::digest(format!("silverprint-preset:{}:{}", preset.id, preset.name).as_bytes());
         digest.iter().take(16).map(|b| format!("{b:02X}")).collect::<String>()
     };
+    let has_points = preset.point_colours.is_some_and(|points| !points.is_empty());
     let mut attrs: Vec<(String, String)> = [
         ("PresetType", "Normal"),
         ("Cluster", ""),
@@ -997,8 +1109,8 @@ pub fn to_lightroom(preset: &DevelopPreset) -> String {
         ("CameraModelRestriction", ""),
         ("Copyright", ""),
         ("ContactInfo", ""),
-        ("Version", "15.0"),
-        ("ProcessVersion", "11.0"),
+        ("Version", if has_points { "18.0" } else { "15.0" }),
+        ("ProcessVersion", if has_points { "15.4" } else { "11.0" }),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1045,17 +1157,23 @@ pub fn to_lightroom(preset: &DevelopPreset) -> String {
             attrs.push((path.trim_start_matches("crs:").into(), format!("{hue:.0}")));
         }
     }
-    let mut curves = String::new();
+    let mut sequences = String::new();
+    let mut sequence = |tag: &str, values: Vec<String>| {
+        let items: String = values.iter().map(|p| format!("     <rdf:li>{p}</rdf:li>\n")).collect();
+        sequences.push_str(&format!("   <{tag}>\n    <rdf:Seq>\n{items}    </rdf:Seq>\n   </{tag}>\n"));
+    };
+    if let Some(points) = preset.point_colours {
+        let (records, variance) = points.to_xmp();
+        sequence(XMP_COLOURS, records);
+        sequence(XMP_VARIANCE, variance);
+    }
     if let Some(curve) = &preset.curve {
         for (path, split) in SPLIT_PATHS.iter().zip(curve.splits()) {
             attrs.push((path.trim_start_matches("crs:").into(), format!("{split:.0}")));
         }
         attrs.push(("ToneCurveName2012".into(), curve.point_curve_name().into()));
         for channel in Channel::ALL {
-            let tag = channel.crs_path();
-            let items: String =
-                curve.point(channel).to_xmp().iter().map(|p| format!("     <rdf:li>{p}</rdf:li>\n")).collect();
-            curves.push_str(&format!("   <{tag}>\n    <rdf:Seq>\n{items}    </rdf:Seq>\n   </{tag}>\n"));
+            sequence(channel.crs_path(), curve.point(channel).to_xmp());
         }
     }
     attrs.push(("HasSettings".into(), "True".into()));
@@ -1067,7 +1185,7 @@ pub fn to_lightroom(preset: &DevelopPreset) -> String {
         )
     };
     format!(
-        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Laika\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"{attrs}>\n{}{}{}{}{}{curves}  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Laika\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\"\n    xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\"{attrs}>\n{}{}{}{}{}{sequences}  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n",
         alt("Name", &preset.name),
         alt("ShortName", ""),
         alt("SortName", ""),
@@ -1116,6 +1234,40 @@ mod tests {
         s
     }
 
+    #[test]
+    fn point_colour_preset_round_trips_without_other_adjustments() {
+        let mut source = Settings::default();
+        source.point_colours = PointColours::from_xmp(&[crate::imaging::point_colour::tests::ORANGE.into()], &[]).unwrap();
+        let mut preset = DevelopPreset::capture("Orange", USER_FOLDER, &source, None, &[Group::ColorMixer]);
+        preset.values.clear();
+        let xmp = to_lightroom(&preset);
+        let imported = from_lightroom(&xmp, "Imported").unwrap();
+        assert!(imported.ignored.is_empty());
+        assert_eq!(imported.preset.groups(), [Group::ColorMixer]);
+        let settings = imported.preset.apply(&Settings::default(), None);
+        assert_eq!(settings.point_colours, source.point_colours);
+        assert_eq!(DevelopPreset::from_json(&preset.to_json()), Some(preset));
+
+        // A few in-gamut patches from the published Camera Raw 18.7 synthetic D65 chart.
+        // Start with its unedited RGB to measure Point Colour independently of the RAW decoder.
+        use crate::imaging::color::{delta_e2000, srgb8_to_lab};
+        use crate::imaging::{DEFAULT_WHITE, Prepared, SourceImage, develop16};
+        let base: [[u16; 3]; 4] = [
+            [44305, 14776, 9050], [58417, 11300, 14792], [65330, 43882, 18701], [61511, 30422, 25468],
+        ];
+        let reference: [[u16; 3]; 4] = [
+            [42507, 23264, 6246], [55961, 27316, 11690], [61864, 52359, 14817], [58817, 39571, 23692],
+        ];
+        let linear = base.into_iter().flatten().map(|c| crate::imaging::space::decode(f32::from(c) / 65535.0)).collect();
+        let prepared = Prepared::new(std::sync::Arc::new(SourceImage::from_wide(4, 1, linear)));
+        let result = develop16(&prepared, &settings, DEFAULT_WHITE);
+        let lab = |value: [u16; 3]| srgb8_to_lab(value.map(|c| ((u32::from(c) + 128) / 257) as u8));
+        for (pixel, expected) in result.rgb.chunks_exact(3).zip(reference) {
+            let delta = delta_e2000(lab(pixel.try_into().unwrap()), lab(expected));
+            assert!(delta < 1.5, "Point Colour differs from the reference by {delta:.2} ΔE00");
+        }
+    }
+
     /// The backlog's check: a preset made from one photo and applied to another reproduces
     /// only the chosen groups.
     #[test]
@@ -1162,13 +1314,13 @@ mod tests {
         let preset = DevelopPreset::capture("Look", USER_FOLDER, &edited(), None, &[Group::Tone, Group::Treatment]);
         let mut base = Settings::default();
         base.set(Param::Exposure, 0.1);
-        base.set(Param::Vibrance, 25.0);
+        base.set(Param::Vibrance, 25.25);
         let at = |amount: f32| preset.apply_amount(&base, None, amount);
         assert_eq!(at(1.0), preset.apply(&base, None));
         assert_eq!(at(0.0), base);
         let half = at(0.5);
         assert!((half.get(Param::Exposure) - 0.4).abs() < 1e-5);
-        assert_eq!((half.get(Param::Contrast), half.get(Param::Vibrance)), (10.0, 25.0));
+        assert_eq!((half.get(Param::Contrast), half.get(Param::Vibrance)), (10.0, 25.25));
         // In-between amounts land on slider steps.
         let odd = at(1.51);
         assert_eq!(odd.get(Param::Contrast), 30.0);

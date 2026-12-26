@@ -13,10 +13,11 @@
 //! [`MapLink`] for when those are written and read.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
-use crate::catalog::{Catalog, Collection, Exif, Followed, HistoryEntry, Photo, Snapshot};
+use crate::catalog::{Catalog, Collection, Exif, Followed, HistoryEntry, Photo, PhotoId, Snapshot};
 use crate::imaging::curve::{Channel, DEFAULT_SPLITS, PointCurve, ToneCurve};
 use crate::imaging::{Param, Settings};
 use crate::imaging::effects::VignetteStyle;
@@ -28,12 +29,47 @@ use crate::imaging::profile;
 #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
 mod memory;
 #[cfg(not(target_family = "wasm"))]
+mod catalog_lock;
+#[cfg(not(target_family = "wasm"))]
 mod sqlite;
 
 #[cfg(target_family = "wasm")]
 pub use memory::{Db, remember};
 #[cfg(not(target_family = "wasm"))]
 pub use sqlite::Db;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use sqlite::{SimilarMatches, SimilarityReader};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use sqlite::{TransferCollection, TransferIndex, TransferPhoto, TransferWrite, revision};
+
+pub(crate) const BUNDLED_ORIGINALS: &str = "_laika-originals";
+
+/// A bundle stores paths beneath its originals directory relative to the catalog file.
+pub(crate) fn bundled_original(path: &std::path::Path) -> bool {
+    use std::path::Component::Normal;
+    let mut parts = path.components();
+    matches!(parts.next(), Some(Normal(marker)) if marker == BUNDLED_ORIGINALS)
+        && matches!(parts.next(), Some(Normal(uid)) if uid.to_str().is_some_and(|uid| {
+            uid.len() == 32 && uid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }))
+        && matches!(parts.next(), Some(Normal(_)))
+        && parts.next().is_none()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn relative_original<'a>(catalog: &std::path::Path, original: &'a std::path::Path) -> &'a std::path::Path {
+    catalog.parent().and_then(|parent| original.strip_prefix(parent).ok())
+        .filter(|path| bundled_original(path)).unwrap_or(original)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn resolve_original(catalog: &std::path::Path, path: String) -> PathBuf {
+    let path = PathBuf::from(path);
+    match catalog.parent() {
+        Some(parent) if bundled_original(&path) => parent.join(path),
+        _ => path,
+    }
+}
 
 /// Catalog-level state written alongside photos when it changes.
 #[derive(Clone)]
@@ -41,11 +77,18 @@ pub struct CatalogMeta {
     pub name: String,
     pub next_batch: usize,
     pub collections: Vec<Collection>,
+    pub(crate) next_collection_id: u64,
     pub label_names: [String; 5],
+    pub(crate) settings: crate::settings::CatalogSettings,
     pub target: Option<String>,
     pub shown_folders: Vec<String>,
     pub subfolders: bool,
     pub follows: Option<Followed>,
+    pub(crate) stacks: crate::stacks::Stacks,
+    pub(crate) timeline_events: crate::timeline::EventSettings,
+    pub(crate) saved_places: Vec<crate::places::SavedPlace>,
+    pub(crate) keyword_book: crate::keywords::KeywordBook,
+    pub(crate) albums: crate::album::Albums,
 }
 
 impl CatalogMeta {
@@ -54,11 +97,18 @@ impl CatalogMeta {
             name: catalog.name.clone(),
             next_batch: catalog.next_batch,
             collections: catalog.collections.clone(),
+            next_collection_id: catalog.next_collection_id,
             label_names: catalog.label_names.clone(),
+            settings: catalog.settings.clone(),
             target: catalog.target.clone(),
             shown_folders: catalog.shown_folders.iter().cloned().collect(),
             subfolders: catalog.subfolders,
             follows: catalog.follows.clone(),
+            stacks: catalog.stacks.clone(),
+            timeline_events: catalog.timeline_events.clone(),
+            saved_places: catalog.saved_places.clone(),
+            keyword_book: catalog.keyword_book.clone(),
+            albums: catalog.albums.clone(),
         }
     }
 }
@@ -79,13 +129,14 @@ fn followed_from_json(stored: &Value) -> Option<Followed> {
 #[derive(Clone, Default)]
 pub struct WriteBatch {
     pub photos: Vec<Photo>,
+    pub deleted: Vec<PhotoId>,
     pub meta: Option<CatalogMeta>,
     pub ui: Option<Value>,
 }
 
 impl WriteBatch {
     pub fn is_empty(&self) -> bool {
-        self.photos.is_empty() && self.meta.is_none() && self.ui.is_none()
+        self.photos.is_empty() && self.deleted.is_empty() && self.meta.is_none() && self.ui.is_none()
     }
 }
 
@@ -114,10 +165,28 @@ fn parse(text: &str) -> Value {
 /// each brush stroke once (see [`masks::stored`]). The settings themselves hold only a set's
 /// id, so a history of a hundred steps doesn't hold the masks a hundred times.
 fn masks_to_json(photo: &Photo) -> Option<Value> {
-    let sets = std::iter::once(photo.settings.masks)
+    masks::stored(photo_mask_sets(photo))
+}
+
+fn photo_mask_sets(photo: &Photo) -> impl Iterator<Item = MaskSet> + '_ {
+    std::iter::once(photo.settings.masks)
+        .chain(photo.before_settings.iter().map(|settings| settings.masks))
         .chain(photo.history.iter().map(|step| step.settings.masks))
-        .chain(photo.snapshots.iter().map(|snapshot| snapshot.settings.masks));
-    masks::stored(sets)
+        .chain(photo.snapshots.iter().map(|snapshot| snapshot.settings.masks))
+}
+
+fn photo_settings_to_json(photo: &Photo) -> Value {
+    let mut stored = settings_to_json(&photo.settings);
+    if let Some(before) = &photo.before_settings {
+        stored["comparison_before"] = settings_to_json(before);
+    }
+    stored
+}
+
+fn before_settings_from_json(stored: &Value) -> Option<Arc<Settings>> {
+    stored.get("comparison_before")
+        .filter(|value| value.is_object())
+        .map(|value| Arc::new(settings_from_json(value)))
 }
 
 /// Develop settings as JSON: only what differs from the defaults. Masks are named by their
@@ -133,6 +202,9 @@ pub fn settings_to_json(settings: &Settings) -> Value {
     if settings.bw {
         map.insert("bw".into(), json!(true));
     }
+    if let Some(negative) = settings.negative {
+        map.insert("negative".into(), negative.to_json());
+    }
     if !settings.mixer_on {
         map.insert("mixer_off".into(), json!(true));
     }
@@ -141,6 +213,9 @@ pub fn settings_to_json(settings: &Settings) -> Value {
     }
     if !settings.detail_on {
         map.insert("detail_off".into(), json!(true));
+    }
+    if settings.orientation != Default::default() {
+        map.insert("orientation".into(), json!(settings.orientation as u8));
     }
     let c = settings.crop;
     if !c.is_full() {
@@ -167,8 +242,20 @@ pub fn settings_to_json(settings: &Settings) -> Value {
     if settings.transform != TransformSettings::default() {
         map.insert("transform".into(), transform_to_json(&settings.transform));
     }
+    if !settings.point_colours.is_empty() {
+        map.insert("point_colours".into(), settings.point_colours.to_json());
+    }
     if !settings.masks.is_none() {
         map.insert("masks".into(), json!(settings.masks.to_hex()));
+    }
+    if !settings.retouches.is_empty() {
+        map.insert("retouches".into(), settings.retouches.to_json());
+    }
+    if !settings.annotations.is_empty() {
+        map.insert("annotations".into(), settings.annotations.to_json());
+    }
+    if settings.cutout_background != Default::default() {
+        map.insert("cutout_background".into(), settings.cutout_background.to_json());
     }
     Value::Object(map)
 }
@@ -311,7 +398,11 @@ pub fn settings_from_json(value: &Value) -> Settings {
                 settings.set(param, v as f32);
             }
         }
+        settings.orientation = crate::imaging::orientation::Orientation::from_code(
+            map.get("orientation").and_then(Value::as_u64).unwrap_or(1),
+        );
         settings.bw = map.get("bw").and_then(Value::as_bool).unwrap_or(false);
+        settings.negative = crate::imaging::negative::Negative::from_json(&value["negative"]);
         settings.mixer_on = !map.get("mixer_off").and_then(Value::as_bool).unwrap_or(false);
         settings.grade_on = !map.get("grade_off").and_then(Value::as_bool).unwrap_or(false);
         settings.detail_on = !map.get("detail_off").and_then(Value::as_bool).unwrap_or(false);
@@ -338,6 +429,10 @@ pub fn settings_from_json(value: &Value) -> Settings {
         }
         // A set that isn't known (its row's `masks` didn't hold it) reads as no masks.
         settings.masks = map.get("masks").and_then(Value::as_str).map_or(MaskSet::NONE, MaskSet::from_hex);
+        settings.point_colours = crate::imaging::point_colour::PointColours::from_json(&value["point_colours"]);
+        settings.retouches = crate::imaging::retouch::Retouches::from_json(&value["retouches"]);
+        settings.annotations = crate::imaging::annotation::AnnotationSet::from_json(&value["annotations"]);
+        settings.cutout_background = crate::imaging::cutout::Background::from_json(&value["cutout_background"]);
     }
     settings
 }
@@ -398,6 +493,8 @@ fn exif_to_json(exif: &Exif) -> Value {
         "iso": exif.iso, "focal": exif.focal, "aperture": exif.aperture,
         "shutter": exif.shutter, "lens": exif.lens, "dimensions": exif.dimensions,
         "camera": exif.camera, "location": exif.location.map(|(lat, lon)| [lat, lon]),
+        "gps_altitude": exif.gps_altitude, "gps_direction": exif.gps_direction,
+        "video": exif.video.map(crate::video::Info::to_json),
     })
 }
 
@@ -413,5 +510,8 @@ fn exif_from_json(text: &str) -> Exif {
         dimensions: field("dimensions"),
         camera: field("camera"),
         location: value.get("location").and_then(Value::as_array).and_then(|a| Some((a.first()?.as_f64()?, a.get(1)?.as_f64()?))),
+        gps_altitude: value["gps_altitude"].as_f64(),
+        gps_direction: value["gps_direction"].as_f64(),
+        video: crate::video::Info::from_json(&value["video"]),
     }
 }

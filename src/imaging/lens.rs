@@ -184,41 +184,71 @@ pub struct ShotInfo {
 /// Half the diagonal of a 36 × 24 mm frame, in millimetres.
 const HALF_DIAGONAL_35: f32 = 21.633;
 
+static DATABASE: OnceLock<(Option<PathBuf>, Result<Database, String>)> = OnceLock::new();
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static CONFIGURED_FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn configure_folder(folder: Option<PathBuf>) {
+    let _ = CONFIGURED_FOLDER.set(folder);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn active_folder() -> Option<&'static std::path::Path> {
+    DATABASE.get().and_then(|(folder, _)| folder.as_deref())
+}
+
 /// The Lensfun database, read once. `None` when its folder can't be found or read: profile
 /// corrections are then unavailable and everything else works.
 pub fn database() -> Option<&'static Database> {
-    static DATABASE: OnceLock<Option<Database>> = OnceLock::new();
-    DATABASE
-        .get_or_init(|| {
-            let found = database_dirs().into_iter().find(|dir| dir.is_dir())?;
-            match Database::load_dir(&found) {
-                Ok(database) if !database.lenses().is_empty() => Some(database),
-                Ok(_) => None,
-                Err(error) => {
-                    eprintln!("lens profiles unavailable: {error}");
-                    None
-                }
+    database_result().ok()
+}
+
+pub(crate) const PROFILES_UNAVAILABLE: &str = "Lens profiles are unavailable. Manual lens corrections still work.";
+
+pub(crate) fn database_result() -> Result<&'static Database, &'static String> {
+    DATABASE.get_or_init(|| {
+        let dirs = database_dirs();
+        let Some(found) = dirs.iter().find(|dir| dir.is_dir()) else {
+            let paths = dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join(", ");
+            return (None, Err(format!("Lensfun data directory not found. Checked {paths}")));
+        };
+        let database = Database::load_dir(found).and_then(|database| {
+            if database.lenses().is_empty() {
+                Err(format!("{} contains no lens profiles", found.display()))
+            } else {
+                Ok(database)
             }
-        })
-        .as_ref()
+        });
+        (Some(found.clone()), database)
+    }).1.as_ref()
 }
 
 /// Where the database may be: where `LAIKA_LENSFUN` says, in the app bundle, or in the
 /// source tree (a `cargo run` or a test).
 fn database_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(dir) = std::env::var_os("LAIKA_LENSFUN") {
-        dirs.push(PathBuf::from(dir));
-    }
+    dirs.extend(crate::runtime_options::EnvSwitch::Lensfun.path());
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    dirs.extend(CONFIGURED_FOLDER.get().and_then(|folder| folder.clone()));
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut source_build = cfg!(test) || !cfg!(any(target_os = "linux", target_os = "macos"));
     if let Ok(exe) = std::env::current_exe()
         && let Some(bin_dir) = exe.parent()
     {
         dirs.push(bin_dir.join("lensfun"));
-        if let Some(contents) = bin_dir.parent() {
+        if bin_dir.ends_with("Contents/MacOS") && let Some(contents) = bin_dir.parent() {
             dirs.push(contents.join("Resources").join("lensfun"));
+        } else {
+            // Cargo's profile directory also works for custom target directories. An
+            // installed build should report missing resources even on a developer machine.
+            let profile_dir = if bin_dir.ends_with("deps") { bin_dir.parent().unwrap_or(bin_dir) } else { bin_dir };
+            source_build |= profile_dir.join(".fingerprint").is_dir();
         }
     }
-    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets").join("lensfun"));
+    if source_build {
+        dirs.push(source.join("assets").join("lensfun"));
+    }
     dirs
 }
 
@@ -241,6 +271,12 @@ impl Profile {
             format!("{} {}", self.maker, self.model)
         }
     }
+}
+
+pub(crate) fn recognizes_exif(camera: &str, lens: &str) -> bool {
+    !lens.trim().is_empty() && database().is_some_and(|db| {
+        db.find_lens(db.find_camera(camera), lens).is_some()
+    })
 }
 
 /// The profile for a shot: the lens `chosen` (an id), or with 0 the one EXIF names. `aspect`
@@ -286,7 +322,7 @@ pub fn focal_in_half_diagonals(shot: Option<&ShotInfo>) -> Option<f32> {
 
 /// Lens vignetting, the profile's and the manual one: what the light a pixel recorded is
 /// multiplied by, going by how far the pixel is from the middle of the photo.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LensGain {
     pub(crate) centre: (f32, f32),
     /// One over the half-diagonal in pixels.
@@ -678,6 +714,7 @@ pub(crate) mod tests {
 
     /// What real files' EXIF finds in the database: `LENS_SAMPLES=<dir> cargo test
     /// real_files_find_their_lens -- --ignored --nocapture`.
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
     fn real_files_find_their_lens() {
@@ -697,6 +734,7 @@ pub(crate) mod tests {
     /// without it and corrected with the Lensfun profile instead, the photo should land where
     /// the maker's correction puts it, up to an overall zoom.
     /// `LENS_SAMPLES=<dir> cargo test profiles_agree_with_the_makers -- --ignored --nocapture`.
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
     fn profiles_agree_with_the_makers() {

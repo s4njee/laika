@@ -299,6 +299,22 @@ HoloCSS dependency still needs an independent checkout.
 
 ## Milestone 3 — It never loses work silently
 
+Implementation in progress. Foreground flushes now finish a queued write before writing newer
+edits, and a failed flush stops window close or an in-place restore. Desktop opens take an OS-held
+catalog lock and run a read-only SQLite check before upgrading. If an unavailable catalog has a
+backup, Catalogs can recover it into a new file. Migration backups use SQLite snapshots, including
+committed WAL pages, and expire after 30 days only after the live catalog loads again. Desktop
+logs rotate locally and record panics, backtraces and per-photo
+file import steps. Save Diagnostics bundles logs, recent timings and selected settings locally,
+without copying catalog and preferences paths into the bundle.
+The checked-in schema 11 fixture was written by the published v0.2.0 code. The earlier v0.1.x
+releases used a different format that still needs an upgrade path.
+
+The checkboxes below still track the full acceptance criteria. In particular, the recovery UI
+doesn't yet offer a live read-only session or a move out of synced folders, the panic hook doesn't
+yet flush a recovery batch or show a native alert, and the diagnostics UI still needs a macOS
+walkthrough.
+
 ### [ ] S13 — Panics: catch, save, tell
 
 - **Problem:** No `panic::set_hook` in the Mac build. A panic in a GPUI frame takes the window
@@ -449,7 +465,10 @@ HoloCSS dependency still needs an independent checkout.
 - **Touchpoints:** `src/prefs.rs`, `src/save.rs` (backup schedule), `src/xmp_sync.rs`,
   `src/thumbs.rs`.
 
-### [ ] S23 — Finish or hide the two placeholder tools (L30)
+### [x] S23 — Finish or hide the two placeholder tools (L30)
+
+V29 replaced the placeholder toolbar entries on macOS and Linux with Heal, Clone, and eye
+correction. The tools are hidden on deferred platforms. V37 tracks content-aware removal.
 
 - **Problem:** Spot removal and red eye are buttons in the Develop toolbar that read "not
   available yet" (`develop.rs:516`). A reviewer clicks them first.
@@ -476,6 +495,8 @@ HoloCSS dependency still needs an independent checkout.
 - **Done when:** `cargo deny check licenses` passes; the Acknowledgements window names Lensfun
   with the CC BY-SA link; legal review (a person, not this backlog) has read the file once.
 - **Touchpoints:** root, `assets/lensfun/`, `assets/fonts/`, `site/public/licenses/`.
+- **W53 decision:** Use user-installed FFmpeg executables. The packaging review records the
+  licensing constraints for any future redistribution or in-app download. [FFmpeg distribution decision](packaging/README.md#ffmpeg-distribution-decision-w53--s24)
 
 ### [ ] S25 — Help: a manual the app opens
 

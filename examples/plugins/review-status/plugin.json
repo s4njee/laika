@@ -1,0 +1,9 @@
+{
+  "api": 1,
+  "id": "example.review-status",
+  "name": "Review status",
+  "permission": {
+    "kind": "metadata",
+    "field": "Review status"
+  }
+}

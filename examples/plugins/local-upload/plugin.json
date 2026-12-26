@@ -1,0 +1,9 @@
+{
+  "api": 1,
+  "id": "example.local-upload",
+  "name": "Local JPEG delivery",
+  "permission": {
+    "kind": "export",
+    "endpoint": "http://127.0.0.1:8765/upload"
+  }
+}

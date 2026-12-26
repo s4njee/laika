@@ -2,17 +2,39 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use rusqlite::{Connection, MAIN_DB, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, backup::{Backup, StepResult}, params};
 
 use super::*;
+use super::catalog_lock::{CatalogLock, canonical_catalog_path};
 use crate::catalog::{Flag, Origin, PhotoId};
 use crate::smart::Smart;
 use crate::imaging::masks::MapId;
 #[cfg(test)]
 use crate::imaging::grading::{Part, Zone};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "people.rs"]
+mod people;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "similar.rs"]
+mod similar;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "transfer.rs"]
+mod transfer;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use transfer::{TransferCollection, TransferIndex, TransferPhoto, TransferWrite, revision};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use similar::{SimilarMatches, SimilarityReader};
 #[cfg(test)]
 use crate::imaging::mixer::{Band, Mix};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    OpenOrCreate,
+    Create,
+    Existing,
+}
 
 /// Schema migrations in order; migration `n` (1-based) produces schema `n`. Each runs in its own
 /// transaction together with the `user_version` bump. Never edit a released migration: add one.
@@ -87,13 +109,97 @@ const MIGRATIONS: &[&str] = &[
     // so nothing is looked for twice. A photo's masks name their maps by id.
     "CREATE TABLE mask_maps (id TEXT PRIMARY KEY, width INTEGER NOT NULL, height INTEGER NOT NULL, png BLOB NOT NULL);
      CREATE TABLE detections (source TEXT NOT NULL, thing TEXT NOT NULL, map TEXT NOT NULL, PRIMARY KEY (source, thing));",
+    // 12: editable descriptive XMP and IPTC metadata.
+    "ALTER TABLE photos ADD COLUMN descriptive_metadata TEXT NOT NULL DEFAULT '{}';",
+    // 13: a local clock reading and its optional UTC offset. Older rows contain a numeric
+    // date but lack reliable timezone or source information. Keep that number and never
+    // derive data from the display label. Zero was the old sentinel for a missing date.
+    "ALTER TABLE photos ADD COLUMN capture_local INTEGER;
+     ALTER TABLE photos ADD COLUMN capture_offset INTEGER;
+     UPDATE photos SET capture_local = captured_at WHERE captured_at != 0;",
+    // 14: a capture-time change not yet written to its sidecar.
+    "ALTER TABLE photos ADD COLUMN capture_pending INTEGER NOT NULL DEFAULT 0;",
+    // 15: indexed effective GPS, with the unmodified camera reading retained in EXIF.
+    "ALTER TABLE photos ADD COLUMN gps_lat REAL;
+     ALTER TABLE photos ADD COLUMN gps_lon REAL;
+     ALTER TABLE photos ADD COLUMN gps_alt REAL;
+     ALTER TABLE photos ADD COLUMN gps_direction REAL;
+     ALTER TABLE photos ADD COLUMN gps_origin TEXT;
+     ALTER TABLE photos ADD COLUMN gps_pending INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE photos ADD COLUMN gps_overridden INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE photos ADD COLUMN place_suggestion TEXT;
+     UPDATE photos SET gps_lat = json_extract(exif, '$.location[0]'),
+       gps_lon = json_extract(exif, '$.location[1]'),
+       gps_origin = 'file' WHERE json_valid(exif) AND json_type(exif, '$.location') = 'array';
+     CREATE INDEX photos_gps ON photos(gps_lat, gps_lon) WHERE gps_lat IS NOT NULL;",
+    // 16: each populated coordinate and optional reading exposes its provenance.
+    // Location changes replace the fix together, so populated fields share its origin.
+    "ALTER TABLE photos ADD COLUMN gps_lat_origin TEXT AS (CASE WHEN gps_lat IS NOT NULL THEN gps_origin END) VIRTUAL;
+     ALTER TABLE photos ADD COLUMN gps_lon_origin TEXT AS (CASE WHEN gps_lon IS NOT NULL THEN gps_origin END) VIRTUAL;
+     ALTER TABLE photos ADD COLUMN gps_alt_origin TEXT AS (CASE WHEN gps_alt IS NOT NULL THEN gps_origin END) VIRTUAL;
+     ALTER TABLE photos ADD COLUMN gps_direction_origin TEXT AS (CASE WHEN gps_direction IS NOT NULL THEN gps_origin END) VIRTUAL;
+     UPDATE photos SET gps_alt = json_extract(exif, '$.gps_altitude'), gps_direction = json_extract(exif, '$.gps_direction')
+       WHERE gps_origin = 'file' AND gps_overridden = 0 AND json_valid(exif);",
+    // 17: local People scans and confirmed names. Deleting a photo removes its faces.
+    "CREATE TABLE people_scans (photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE);
+     CREATE TABLE people_faces (
+        photo INTEGER NOT NULL REFERENCES people_scans(photo) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL, bounds TEXT NOT NULL, embedding BLOB NOT NULL,
+        thumbnail BLOB NOT NULL, name TEXT,
+        PRIMARY KEY (photo, ordinal)
+     );",
+    // 18: local similarity features of an original photo. Feature versions can be rebuilt.
+    "CREATE TABLE similarity (
+         photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+         version INTEGER NOT NULL, vector BLOB NOT NULL, norm REAL NOT NULL,
+         horizontal INTEGER NOT NULL, vertical INTEGER NOT NULL, colour BLOB NOT NULL,
+         aspect REAL NOT NULL, detail REAL NOT NULL
+     );
+     CREATE INDEX similarity_version ON similarity(version);
+     CREATE TRIGGER similarity_originals_only AFTER UPDATE OF copy_of ON photos
+       WHEN NEW.copy_of IS NOT NULL AND OLD.copy_of IS NULL
+       BEGIN DELETE FROM similarity WHERE photo = NEW.id; END;",
+    // 19: durable photo identities and merge ancestry for split catalogs.
+    "CREATE TABLE transfer_photos (
+         photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+         uid TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
+         baseline TEXT
+     );
+     INSERT INTO transfer_photos (photo) SELECT id FROM photos;
+     CREATE TRIGGER transfer_photo_identity AFTER INSERT ON photos
+       BEGIN INSERT INTO transfer_photos (photo) VALUES (NEW.id); END;
+     CREATE TABLE transfer_links (
+         uid TEXT PRIMARY KEY,
+         photo INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE
+     );
+     CREATE TABLE transfer_versions (
+         uid TEXT NOT NULL, revision TEXT NOT NULL,
+         photo INTEGER NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+         PRIMARY KEY (uid, revision)
+     );
+     INSERT INTO meta (key, value) VALUES ('transfer_catalog_uid', lower(hex(randomblob(16))));",
+    // 20: incremental publishing records one row per successfully delivered output.
+    "CREATE TABLE publish_outputs (
+        namespace TEXT NOT NULL, path TEXT NOT NULL, inputs TEXT NOT NULL, sha256 TEXT NOT NULL,
+        PRIMARY KEY (namespace, path)
+     ) WITHOUT ROWID;",
 ];
+
+const LOAD_PHOTOS: &str = "SELECT id, name, folder, captured, captured_at, origin, sample_index, path, apple_uuid,
+    exif, settings, rating, picked, quick_collection, keywords, title, caption, history, history_cursor,
+    import_batch, file_size, content_hash, as_shot_kelvin, as_shot_tint, xmp_digest, xmp_stamp,
+    rejected, label, snapshots, copy_of, copy_name, edited_at, proof, masks, descriptive_metadata,
+    capture_local, capture_offset, capture_pending, gps_lat, gps_lon, gps_alt, gps_direction, gps_origin, gps_pending, place_suggestion, gps_overridden FROM photos ORDER BY id";
+const LOAD_COLLECTIONS: &str = "SELECT id, name, grp, smart, parent, is_set FROM collections ORDER BY position";
+const MIGRATION_BACKUP_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 pub struct Db {
     conn: Connection,
     path: PathBuf,
     /// Where this catalog stands with the store of coverage maps.
     maps: MapLink,
+    // Drop this last so the connection and its WAL have closed before a new writer enters.
+    _lock: Option<CatalogLock>,
 }
 
 /// A catalog's side of the map store ([`masks::put_map`]): which maps the file holds, and
@@ -138,19 +244,66 @@ struct MapsWritten {
 }
 
 impl Db {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn check_catalog_name(path: &Path) -> Result<String, String> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
+        conn.query_row("SELECT value FROM meta WHERE key = 'name'", [], |r| r.get(0)).map_err(err)
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(dir) = path.parent() {
+        Self::open_path(path, OpenMode::OpenOrCreate)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn open_existing(path: &Path) -> Result<Self, String> {
+        Self::open_path(path, OpenMode::Existing)
+    }
+
+    fn open_path(path: &Path, mode: OpenMode) -> Result<Self, String> {
+        if mode == OpenMode::Existing && !path.is_file() {
+            return Err(format!("No catalog file at {}.", path.display()));
+        }
+        if mode != OpenMode::Existing && let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
         }
-        let conn = Connection::open(path)
+        let (path, lock) = if path.as_os_str() == ":memory:" {
+            (path.to_path_buf(), None)
+        } else {
+            let path = canonical_catalog_path(path).map_err(|e| format!("Couldn't resolve {}: {e}", path.display()))?;
+            let lock = CatalogLock::acquire(&path)?;
+            (path, Some(lock))
+        };
+        if path.try_exists().map_err(err)? {
+            if mode == OpenMode::Create {
+                return Err(format!("There's already a file at {}. Choose a new catalog filename.", path.display()));
+            }
+            // Do not open a damaged file for writing. Even closing a writer can checkpoint
+            // an existing WAL, which is undesirable when the user needs to preserve it.
+            let readonly = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| format!("Couldn't read the catalog at {}: {e}", path.display()))?;
+            readonly.busy_timeout(std::time::Duration::from_secs(2)).map_err(err)?;
+            if mode == OpenMode::Existing {
+                readonly.query_row("SELECT value FROM meta WHERE key = 'name'", [], |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("{} is not a Laika catalog. {e}", path.display()))?;
+            }
+            quick_check(&readonly).map_err(|e| format!("{} failed SQLite's catalog check: {e}. Laika didn't rewrite the catalog. Keep this file and open a copy of a known-good backup.", path.display()))?;
+        }
+        let flags = if mode == OpenMode::Existing {
+            rusqlite::OpenFlags::default() - rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+        } else {
+            rusqlite::OpenFlags::default()
+        };
+        let conn = Connection::open_with_flags(&path, flags)
             .map_err(|e| format!("Couldn't open the catalog at {}: {e}", path.display()))?;
-        // Wait briefly for another process's lock instead of failing at once; writes run off the
-        // main thread, so this never stalls the UI.
+        // Other SQLite readers may still hold locks even when we're the only Laika writer.
         conn.busy_timeout(std::time::Duration::from_secs(2)).map_err(err)?;
-        let mut db = Self { conn, path: path.to_path_buf(), maps: MapLink::default() };
+        let mut db = Self { conn, path, maps: MapLink::default(), _lock: lock };
         db.migrate()?;
+        db.check_schema()?;
         db.link_maps()?;
+        let schema: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(err)?;
+        log::info!("Opened catalog schema {schema}");
         Ok(db)
     }
 
@@ -184,13 +337,23 @@ impl Db {
 
     #[cfg(test)]
     pub fn in_memory() -> Self {
-        let mut db = Self { conn: Connection::open_in_memory().unwrap(), path: PathBuf::from(":memory:"), maps: MapLink::default() };
+        let mut db = Self { conn: Connection::open_in_memory().unwrap(), path: PathBuf::from(":memory:"), maps: MapLink::default(), _lock: None };
         db.migrate().unwrap();
         db
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    fn check_schema(&self) -> Result<(), String> {
+        for sql in [
+            "SELECT key, value FROM meta",
+            LOAD_PHOTOS,
+            LOAD_COLLECTIONS,
+            "SELECT collection_id, photo_id FROM collection_members",
+            "SELECT id, width, height, png FROM mask_maps",
+            "SELECT source, thing, map FROM detections",
+        ] {
+            self.conn.prepare(sql).map_err(|error| format!("{} has an incomplete catalog schema: {error}", self.display_name()))?;
+        }
+        Ok(())
     }
 
     fn migrate(&mut self) -> Result<(), String> {
@@ -215,6 +378,8 @@ impl Db {
             if tables > 0 {
                 return Err(format!("{} isn't a Laika catalog.", self.display_name()));
             }
+        } else if version < 0 || !has_catalog_tables(&self.conn)? {
+            return Err(format!("{} isn't a Laika catalog.", self.display_name()));
         }
         self.conn
             .execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
@@ -236,12 +401,55 @@ impl Db {
         if self.path.as_os_str() == ":memory:" {
             return Ok(());
         }
-        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(err)?;
-        let mut target = self.path.clone().into_os_string();
-        target.push(format!(".schema-{version}.backup"));
-        std::fs::copy(&self.path, &target)
-            .map(|_| ())
-            .map_err(|e| format!("Couldn't back up the catalog before upgrading it: {e}"))
+        let path = migration_backup_path(&self.path, version);
+        let mut temp = path.clone().into_os_string();
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        temp.push(format!(".tmp-{}-{nonce}", std::process::id()));
+        let temp = PathBuf::from(temp);
+        let file = std::fs::File::create_new(&temp).map_err(|e| format!("Couldn't reserve the migration backup: {e}"))?;
+        drop(file);
+        let result = (|| {
+            // SQLite's snapshot sees committed WAL pages even when a reader prevents a
+            // checkpoint. Only replace the previous backup after the new copy is complete.
+            let mut snapshot = Connection::open(&temp).map_err(err)?;
+            copy_catalog(&self.conn, &mut snapshot)?;
+            quick_check(&snapshot)?;
+            snapshot.close().map_err(|(_, e)| err(e))?;
+            std::fs::OpenOptions::new().write(true).open(&temp).and_then(|file| file.sync_all()).map_err(err)?;
+            std::fs::rename(&temp, &path).map_err(err)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result.map_err(|e| format!("Couldn't back up the catalog before upgrading it: {e}"))
+    }
+
+    fn prune_migration_backups(&self, now: SystemTime) {
+        // Only a desktop catalog opened for writing may retire its own backup files. Don't
+        // affect anything in the manual Backups directory, another catalog, or a staged copy.
+        if self._lock.is_none() {
+            return;
+        }
+        for version in 1..MIGRATIONS.len() as i64 {
+            let path = migration_backup_path(&self.path, version);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            let age = meta.modified().ok().and_then(|modified| now.duration_since(modified).ok());
+            if !meta.file_type().is_file() || !age.is_some_and(|age| age >= MIGRATION_BACKUP_AGE) {
+                continue;
+            }
+            // A same-named file replaced by the user is not necessarily our backup.
+            let is_backup = (|| {
+                let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+                let schema = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).ok()?;
+                let has_tables = has_catalog_tables(&conn).ok()?;
+                Some(schema == version && has_tables)
+            })() == Some(true);
+            if is_backup
+                && let Err(error) = std::fs::remove_file(&path)
+            {
+                log::warn!("Could not retire the old schema-{version} catalog backup: {error}");
+            }
+        }
     }
 
     fn display_name(&self) -> String {
@@ -250,10 +458,7 @@ impl Db {
 
     /// Create a new, empty catalog at `path`. Fails if a catalog already exists there.
     pub fn create(path: &Path, name: &str) -> Result<(Self, Catalog), String> {
-        let mut db = Self::open(path)?;
-        if db.load()?.is_some() {
-            return Err(format!("There's already a catalog at {}.", path.display()));
-        }
+        let mut db = Self::open_path(path, OpenMode::Create)?;
         let catalog = Catalog::new(name, Vec::new(), Vec::new(), 1);
         db.save_all(&catalog)?;
         Ok((db, catalog))
@@ -270,6 +475,10 @@ impl Db {
 
     /// Load the catalog, or `None` if this database has never held one.
     pub fn load(&self) -> Result<Option<Catalog>, String> {
+        self.load_at(&self.path)
+    }
+
+    fn load_at(&self, catalog_path: &Path) -> Result<Option<Catalog>, String> {
         let name: Option<String> = self
             .conn
             .query_row("SELECT value FROM meta WHERE key = 'name'", [], |r| r.get(0))
@@ -295,17 +504,7 @@ impl Db {
             }
         }
 
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, name, folder, captured, captured_at, origin, sample_index, path, apple_uuid,
-                        exif, settings, rating, picked, quick_collection, keywords, title, caption,
-                        history, history_cursor, import_batch, file_size, content_hash,
-                        as_shot_kelvin, as_shot_tint, xmp_digest, xmp_stamp, rejected, label, snapshots,
-                        copy_of, copy_name, edited_at, proof, masks
-                 FROM photos ORDER BY id",
-            )
-            .map_err(err)?;
+        let mut stmt = self.conn.prepare(LOAD_PHOTOS).map_err(err)?;
         let photos = stmt
             .query_map([], |r| {
                 // The row's mask sets first: its settings, history and snapshots name them.
@@ -317,20 +516,26 @@ impl Db {
                 let origin = match origin_kind.as_str() {
                     "apple-photos" => Origin::ApplePhotos {
                         uuid: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
-                        path: PathBuf::from(path.unwrap_or_default()),
+                        path: super::resolve_original(catalog_path, path.unwrap_or_default()),
                     },
-                    "file" => Origin::File { path: PathBuf::from(path.unwrap_or_default()) },
+                    "file" => Origin::File { path: super::resolve_original(catalog_path, path.unwrap_or_default()) },
                     _ => Origin::Sample(r.get::<_, Option<i64>>(6)?.unwrap_or(0) as usize),
                 };
+                let settings = parse(&r.get::<_, String>(10)?);
+                let capture_local: Option<i64> = r.get(35)?;
+                let capture_offset: Option<i32> = r.get(36)?;
+                let metadata = parse(&r.get::<_, String>(34)?);
                 Ok(Photo {
                     id: r.get::<_, i64>(0)? as PhotoId,
                     name: r.get(1)?,
                     folder: r.get(2)?,
                     captured: r.get(3)?,
                     captured_at: r.get(4)?,
+                    capture_time: capture_local.and_then(|seconds| crate::capture_time::CaptureTime::from_local_seconds(seconds, capture_offset)),
                     origin,
                     exif: exif_from_json(&r.get::<_, String>(9)?),
-                    settings: settings_from_json(&parse(&r.get::<_, String>(10)?)),
+                    settings: settings_from_json(&settings),
+                    before_settings: before_settings_from_json(&settings),
                     rating: r.get::<_, i64>(11)?.clamp(0, 5) as u8,
                     flag: match (r.get::<_, bool>(12)?, r.get::<_, bool>(26)?) {
                         (_, true) => Flag::Rejected,
@@ -342,8 +547,12 @@ impl Db {
                     keywords: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
                     title: r.get(15)?,
                     caption: r.get(16)?,
+                    details: crate::photo_metadata::Values::from_json(&metadata),
+                    plugin_fields: crate::photo_metadata::read_plugin_fields(&metadata),
+                    clip_edit: crate::video::Edit::from_json(&metadata["$clip"]),
                     history: history_from_json(&r.get::<_, String>(17)?),
                     history_cursor: r.get::<_, i64>(18)? as usize,
+                    history_limit: 0,
                     snapshots: snapshots_from_json(&r.get::<_, String>(28)?),
                     import_batch: r.get::<_, i64>(19)? as usize,
                     file_size: r.get::<_, Option<i64>>(20)?.map(|v| v as u64),
@@ -354,7 +563,24 @@ impl Db {
                         _ if origin_kind == "sample" => Some(crate::catalog::SAMPLE_WHITE),
                         _ => None,
                     },
-                    xmp: crate::metadata::Sync { digest: r.get(24)?, stamp: r.get(25)?, ..Default::default() },
+                    place_suggestion: r.get::<_, Option<String>>(44)?.as_deref()
+                        .and_then(|text| crate::places::Suggestion::from_json(&parse(text))).map(Box::new),
+                    people: Vec::new(),
+                    location_edit: {
+                        let origin: Option<String> = r.get(42)?;
+                        let lat: Option<f64> = r.get(38)?;
+                        let lon: Option<f64> = r.get(39)?;
+                        let altitude = r.get(40)?;
+                        let direction = r.get(41)?;
+                        let overridden: bool = r.get(45)?;
+                        origin.as_deref().filter(|_| overridden).and_then(crate::geo::Provenance::parse)
+                            .map(|source| crate::geo::Location {
+                                gps: lat.zip(lon).and_then(|(lat, lon)| crate::geo::Gps::new(lat, lon))
+                                    .map(|gps| gps.with_details(altitude, direction)),
+                                source,
+                            })
+                    },
+                    xmp: crate::metadata::Sync { digest: r.get(24)?, stamp: r.get(25)?, capture_pending: r.get(37)?, location_pending: r.get(43)?, ..Default::default() },
                     copy_of: r.get::<_, Option<i64>>(29)?.map(|id| id as PhotoId),
                     copy_name: r.get(30)?,
                     edited_at: r.get(31)?,
@@ -371,7 +597,7 @@ impl Db {
         let mut collections = Vec::new();
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, grp, smart, parent, is_set FROM collections ORDER BY position")
+            .prepare(LOAD_COLLECTIONS)
             .map_err(err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -408,6 +634,11 @@ impl Db {
         }
 
         let mut catalog = Catalog::new(super::catalog_title(&name), photos, collections, next_batch);
+        if let Some(next) = self.meta("next_collection_id").and_then(|value| value.parse().ok()) {
+            catalog.next_collection_id = catalog.next_collection_id.max(next);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.load_people_names(&mut catalog)?;
         // A set that has gone leaves its collections at the top; a target that has gone is forgotten.
         let ids: std::collections::HashSet<String> = catalog.collections.iter().filter(|c| c.set).map(|c| c.id.clone()).collect();
         for collection in &mut catalog.collections {
@@ -421,11 +652,31 @@ impl Db {
         }
         catalog.subfolders = self.meta("show_subfolders").as_deref() != Some("false");
         catalog.follows = self.meta("photos_library").and_then(|text| followed_from_json(&parse(&text)));
+        if let Some(stored) = self.meta("keyword_book") {
+            catalog.keyword_book = crate::keywords::KeywordBook::from_json(&parse(&stored));
+        }
+        if let Some(stored) = self.meta("stacks") {
+            catalog.stacks = crate::stacks::Stacks::from_json(&parse(&stored), |id| catalog.contains(id));
+        }
+        if let Some(stored) = self.meta("saved_places") {
+            catalog.saved_places = crate::places::load_list(&parse(&stored));
+        }
+        if let Some(stored) = self.meta("albums") {
+            catalog.albums = crate::album::Albums::from_json(&parse(&stored));
+        }
+        if let Some(stored) = self.meta("timeline_events") {
+            let mut events = crate::timeline::EventSettings::from_json(&parse(&stored));
+            events.keep(|id| catalog.contains(id));
+            catalog.timeline_events = events;
+        }
         if let Some(names) = self.meta("label_names").and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
             && let Ok(names) = <[String; 5]>::try_from(names)
         {
             catalog.label_names = names;
         }
+        catalog.settings = crate::settings::CatalogSettings::from_meta(
+            self.meta(crate::settings::CATALOG_META_KEY),
+        );
         // Clamp anything an older or damaged row could carry.
         let ids: Vec<PhotoId> = catalog.photos().iter().map(|p| p.id).collect();
         for id in ids {
@@ -446,6 +697,9 @@ impl Db {
                 }
             }
         }
+        // An album follows its collection, whose rows may have changed without it.
+        catalog.reconcile_albums();
+        self.prune_migration_backups(SystemTime::now());
         Ok(Some(catalog))
     }
 
@@ -455,6 +709,7 @@ impl Db {
             photos: catalog.photos().to_vec(),
             meta: Some(CatalogMeta::of(catalog)),
             ui: None,
+            ..Default::default()
         })
     }
 
@@ -465,15 +720,39 @@ impl Db {
             photos: photos.iter().filter(|id| catalog.contains(**id)).map(|id| catalog.photo(*id).clone()).collect(),
             meta: catalog_changed.then(|| CatalogMeta::of(catalog)),
             ui: None,
+            ..Default::default()
         })
     }
 
     /// Apply one batch in a single transaction: all of it lands, or none of it does.
     pub fn write(&mut self, batch: &WriteBatch) -> Result<(), String> {
+        self.write_with(batch, |_| Ok(()))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn write_lightroom_import(&mut self, batch: &WriteBatch, links: &str) -> Result<(), String> {
+        self.write_with(batch, |tx| {
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('lightroom_imports', ?1)", [links]).map_err(err)?;
+            Ok(())
+        })
+    }
+
+    fn write_with(&mut self, batch: &WriteBatch, extra: impl FnOnce(&Transaction) -> Result<(), String>) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(err)?;
-        write_photos(&tx, &batch.photos)?;
+        delete_photo_rows(&tx, &batch.deleted)?;
+        write_photos(&tx, &batch.photos, &self.path)?;
         if let Some(meta) = &batch.meta {
             write_meta(&tx, &meta.name, meta.next_batch, &meta.label_names)?;
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('next_collection_id', ?1)",
+                [meta.next_collection_id.to_string()]).map_err(err)?;
+            if let Some(settings) = meta.settings.to_meta() {
+                tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![crate::settings::CATALOG_META_KEY, settings]).map_err(err)?;
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if meta.settings.override_value(&crate::settings::PEOPLE_ENABLED) != Some(true) {
+                people::clear(&tx)?;
+            }
             tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('shown_folders', ?1)", [Value::from(meta.shown_folders.clone()).to_string()])
                 .map_err(err)?;
             tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('show_subfolders', ?1)", [meta.subfolders.to_string()]).map_err(err)?;
@@ -485,19 +764,43 @@ impl Db {
                 Some(id) => tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('target_collection', ?1)", [id]).map_err(err)?,
                 None => tx.execute("DELETE FROM meta WHERE key = 'target_collection'", []).map_err(err)?,
             };
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('stacks', ?1)", [meta.stacks.to_json().to_string()]).map_err(err)?;
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('saved_places', ?1)",
+                [crate::places::save_list(&meta.saved_places).to_string()]).map_err(err)?;
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('timeline_events', ?1)",
+                [meta.timeline_events.to_json().to_string()]).map_err(err)?;
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('keyword_book', ?1)", [meta.keyword_book.to_json().to_string()]).map_err(err)?;
+            tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('albums', ?1)", [meta.albums.to_json().to_string()]).map_err(err)?;
             write_collections(&tx, &meta.collections)?;
         }
         if let Some(ui) = &batch.ui {
             tx.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('ui', ?1)", [ui.to_string()]).map_err(err)?;
         }
+        extra(&tx)?;
         let written = write_maps(&tx, &batch.photos, &self.maps)?;
         tx.commit().map_err(err)?;
         self.maps.note(written);
         Ok(())
     }
 
+    /// IDs in a latitude/longitude rectangle, including rectangles crossing the antimeridian.
+    #[allow(dead_code)]
+    pub(crate) fn photos_in_bounds(&self, south: f64, west: f64, north: f64, east: f64) -> Result<Vec<PhotoId>, String> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT id FROM photos WHERE gps_lat BETWEEN ?1 AND ?3 AND
+             ((?2 <= ?4 AND gps_lon BETWEEN ?2 AND ?4) OR (?2 > ?4 AND (gps_lon >= ?2 OR gps_lon <= ?4)))
+             ORDER BY id",
+        ).map_err(err)?;
+        query.query_map(params![south, west, north, east], |row| row.get::<_, i64>(0).map(|id| id as PhotoId))
+            .map_err(err)?.collect::<Result<_, _>>().map_err(err)
+    }
+
     pub fn meta(&self, key: &str) -> Option<String> {
         self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub(crate) fn schema_version(&self) -> Option<i64> {
+        self.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).ok()
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
@@ -505,6 +808,31 @@ impl Db {
             .execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", [key, value])
             .map(|_| ())
             .map_err(err)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn meta_or_insert(&self, key: &str, value: &str) -> Result<String, String> {
+        self.conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?1, ?2)", [key, value])
+            .map_err(err)?;
+        self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0))
+            .map_err(err)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn publish_outputs(&self, namespace: &str) -> Result<Vec<(String, String, String)>, String> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT path, inputs, sha256 FROM publish_outputs WHERE namespace = ?1"
+        ).map_err(err)?;
+        query.query_map([namespace], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(err)?.collect::<Result<_, _>>().map_err(err)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn record_publish(&self, namespace: &str, path: &str, inputs: &str, sha256: &str) -> Result<(), String> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO publish_outputs (namespace, path, inputs, sha256) VALUES (?1, ?2, ?3, ?4)",
+            params![namespace, path, inputs, sha256],
+        ).map(|_| ()).map_err(err)
     }
 
     /// Write a consistent, compacted copy of the catalog to `target` (which must not exist).
@@ -518,38 +846,90 @@ impl Db {
             .map_err(|e| format!("Backup failed: {e}"))
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn backup_photo_count(path: &Path, verify: bool) -> Result<u64, String> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
+        if verify {
+            let check: String = db.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0)).map_err(err)?;
+            if check != "ok" {
+                return Err(format!("The backup failed SQLite integrity_check. {check}"));
+            }
+        }
+        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(err)?;
+        let has_name: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'name')", [], |row| row.get(0)).map_err(err)?;
+        if version <= 0 || version > MIGRATIONS.len() as i64 || !has_catalog_tables(&db)? || !has_name {
+            return Err("That file isn't a catalog backup this version of Laika can open.".into());
+        }
+        let count: i64 = db.query_row("SELECT count(*) FROM photos", [], |row| row.get(0)).map_err(err)?;
+        u64::try_from(count).map_err(err)
+    }
+
     /// Replace this catalog's contents with the backup at `source`, through the open connection,
     /// then bring an older backup up to the current schema.
     pub fn restore_from(&mut self, source: &Path) -> Result<(), String> {
-        let check = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("Couldn't read the backup: {e}"))?;
-        let version: i64 = check.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(err)?;
-        if version == 0 || version > MIGRATIONS.len() as i64 {
-            return Err("That file isn't a backup this version of Laika can restore.".into());
-        }
-        drop(check);
-        self.conn
-            .restore(MAIN_DB, source, None::<fn(rusqlite::backup::Progress)>)
-            .map_err(|e| format!("Restore failed: {e}"))?;
-        self.migrate()?;
+        let staged = Self::staged_backup(source)?;
+        copy_catalog(&staged.conn, &mut self.conn).map_err(|e| format!("Restore failed: {e}"))?;
         // The file now holds the backup's maps, not the ones it held a moment ago.
         self.link_maps()
     }
 
+    /// Recover to a new file instead of overwriting an unavailable or damaged catalog.
+    pub fn recover_to(source: &Path, destination: &Path) -> Result<(Self, Catalog), String> {
+        let staged = Self::staged_backup(source)?;
+        let path = canonical_catalog_path(destination).map_err(err)?;
+        let ownership = CatalogLock::acquire(&path)?;
+        let file = std::fs::File::create_new(&path)
+            .map_err(|e| format!("Couldn't create a new recovery catalog at {}: {e}", path.display()))?;
+        drop(file);
+        let result = (|| {
+            let conn = Connection::open(&path).map_err(err)?;
+            conn.busy_timeout(std::time::Duration::from_secs(2)).map_err(err)?;
+            let mut db = Self { conn, path: path.clone(), maps: MapLink::default(), _lock: None };
+            copy_catalog(&staged.conn, &mut db.conn)?;
+            db.migrate()?;
+            db.link_maps()?;
+            let catalog = db.load()?.ok_or_else(|| "The recovery copy doesn't contain a catalog.".to_owned())?;
+            Ok((db, catalog))
+        })();
+        match result {
+            Ok((mut db, catalog)) => {
+                db._lock = Some(ownership);
+                Ok((db, catalog))
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                Err(error)
+            }
+        }
+    }
+
+    fn staged_backup(source: &Path) -> Result<Self, String> {
+        let input = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("Couldn't read the backup: {e}"))?;
+        // Stage the exact snapshot we'll restore in an SQLite-managed temporary database.
+        // A malformed backup or a failed old-schema migration never overwrites the live file.
+        let mut staged = Self { conn: Connection::open("").map_err(err)?, path: ":memory:".into(), maps: MapLink::default(), _lock: None };
+        copy_catalog(&input, &mut staged.conn).map_err(|e| format!("Couldn't read the backup: {e}"))?;
+        quick_check(&staged.conn).map_err(|e| format!("The backup failed SQLite's catalog check: {e}"))?;
+        let version: i64 = staged.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(err)?;
+        if version <= 0 || version > MIGRATIONS.len() as i64 || !has_catalog_tables(&staged.conn)? || staged.meta("name").is_none() {
+            return Err("That file isn't a backup this version of Laika can restore.".into());
+        }
+        staged.migrate()?;
+        staged.check_schema()?;
+        Ok(staged)
+    }
+
     /// Insert new photos in one transaction (used by imports, off the main thread).
     /// Delete photos and their collection memberships, in one transaction.
+    #[cfg(test)]
     pub fn delete_photos(&mut self, ids: &[PhotoId]) -> Result<(), String> {
-        let tx = self.conn.transaction().map_err(err)?;
-        for id in ids {
-            tx.execute("DELETE FROM collection_members WHERE photo_id = ?1", [*id as i64]).map_err(err)?;
-            tx.execute("DELETE FROM photos WHERE id = ?1", [*id as i64]).map_err(err)?;
-        }
-        tx.commit().map_err(err)
+        self.write(&WriteBatch { deleted: ids.to_vec(), ..Default::default() })
     }
 
     pub fn insert_photos(&mut self, photos: &[Photo]) -> Result<(), String> {
         let tx = self.conn.transaction().map_err(err)?;
-        write_photos(&tx, photos)?;
+        write_photos(&tx, photos, &self.path)?;
         let written = write_maps(&tx, photos, &self.maps)?;
         tx.commit().map_err(err)?;
         self.maps.note(written);
@@ -565,6 +945,49 @@ impl Db {
     }
 }
 
+fn delete_photo_rows(tx: &rusqlite::Transaction<'_>, ids: &[PhotoId]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut members = tx.prepare("DELETE FROM collection_members WHERE photo_id = ?1").map_err(err)?;
+    let mut photos = tx.prepare("DELETE FROM photos WHERE id = ?1").map_err(err)?;
+    for &id in ids {
+        members.execute([id as i64]).map_err(err)?;
+        photos.execute([id as i64]).map_err(err)?;
+    }
+    Ok(())
+}
+
+fn quick_check(conn: &Connection) -> Result<(), String> {
+    let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).map_err(err)?;
+    if check == "ok" { Ok(()) } else { Err(check) }
+}
+
+fn has_catalog_tables(conn: &Connection) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT count(*) = 4 FROM sqlite_master WHERE type = 'table'
+         AND name IN ('meta', 'photos', 'collections', 'collection_members')",
+        [],
+        |row| row.get(0),
+    ).map_err(err)
+}
+
+fn migration_backup_path(catalog: &Path, version: i64) -> PathBuf {
+    let mut path = catalog.as_os_str().to_os_string();
+    path.push(format!(".schema-{version}.backup"));
+    PathBuf::from(path)
+}
+
+/// Read and write a complete SQLite snapshot in a single step. Busy is a recoverable error
+/// for the caller, not an unbounded wait or a partially applied destination.
+fn copy_catalog(source: &Connection, destination: &mut Connection) -> Result<(), String> {
+    let copy = Backup::new(source, destination).map_err(err)?;
+    match copy.step(-1).map_err(err)? {
+        StepResult::Done => Ok(()),
+        _ => Err("The catalog was busy while copying it. Try again when the other operation finishes.".into()),
+    }
+}
+
 fn write_meta(tx: &Transaction, name: &str, next_batch: usize, label_names: &[String; 5]) -> Result<(), String> {
     let mut stmt = tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)").map_err(err)?;
     stmt.execute(params!["name", name]).map_err(err)?;
@@ -575,22 +998,23 @@ fn write_meta(tx: &Transaction, name: &str, next_batch: usize, label_names: &[St
 
 /// Write photo rows, virtual copies first: when a copy and its master swap places, the old
 /// master gives up the Photos library id (one row may hold it) before the new one takes it.
-fn write_photos(tx: &Transaction, photos: &[Photo]) -> Result<(), String> {
+fn write_photos(tx: &Transaction, photos: &[Photo], catalog_path: &Path) -> Result<(), String> {
     let (copies, masters): (Vec<&Photo>, Vec<&Photo>) = photos.iter().partition(|p| p.copy_of.is_some());
     for photo in copies.into_iter().chain(masters) {
-        write_photo(tx, photo)?;
+        write_photo(tx, photo, catalog_path)?;
     }
     Ok(())
 }
 
 /// Insert a photo's row, or update it in place. Never `INSERT OR REPLACE`: that deletes the old
 /// row first, and the delete cascades to the photo's collection memberships.
-fn write_photo(tx: &Transaction, photo: &Photo) -> Result<(), String> {
+fn write_photo(tx: &Transaction, photo: &Photo, catalog_path: &Path) -> Result<(), String> {
+    let stored = |path: &Path| super::relative_original(catalog_path, path).to_string_lossy().into_owned();
     let (kind, sample, path, uuid) = match &photo.origin {
         Origin::Sample(i) => ("sample", Some(*i as i64), None, None),
-        Origin::File { path } => ("file", None, Some(path.to_string_lossy().into_owned()), None),
+        Origin::File { path } => ("file", None, Some(stored(path)), None),
         Origin::ApplePhotos { uuid, path } => {
-            ("apple-photos", None, Some(path.to_string_lossy().into_owned()), Some(uuid.clone()))
+            ("apple-photos", None, Some(stored(path)), Some(uuid.clone()))
         }
     };
     let mut stmt = tx
@@ -599,9 +1023,10 @@ fn write_photo(tx: &Transaction, photo: &Photo) -> Result<(), String> {
                  id, name, folder, captured, captured_at, origin, sample_index, path, apple_uuid,
                  exif, settings, rating, picked, quick_collection, keywords, title, caption,
                  history, history_cursor, import_batch, file_size, content_hash, as_shot_kelvin, as_shot_tint,
-                 xmp_digest, xmp_stamp, rejected, label, snapshots, copy_of, copy_name, edited_at, proof, masks)
+                 xmp_digest, xmp_stamp, rejected, label, snapshots, copy_of, copy_name, edited_at, proof, masks, descriptive_metadata,
+                 capture_local, capture_offset, capture_pending, gps_lat, gps_lon, gps_alt, gps_direction, gps_origin, gps_pending, place_suggestion, gps_overridden)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                     ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)
+                     ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46)
              ON CONFLICT(id) DO UPDATE SET
                  name = excluded.name, folder = excluded.folder, captured = excluded.captured,
                  captured_at = excluded.captured_at, origin = excluded.origin,
@@ -615,9 +1040,15 @@ fn write_photo(tx: &Transaction, photo: &Photo) -> Result<(), String> {
                  as_shot_tint = excluded.as_shot_tint, xmp_digest = excluded.xmp_digest,
                  xmp_stamp = excluded.xmp_stamp, rejected = excluded.rejected, label = excluded.label,
                  snapshots = excluded.snapshots, copy_of = excluded.copy_of, copy_name = excluded.copy_name,
-                 edited_at = excluded.edited_at, proof = excluded.proof, masks = excluded.masks",
+                 edited_at = excluded.edited_at, proof = excluded.proof, masks = excluded.masks,
+                 descriptive_metadata = excluded.descriptive_metadata, capture_local = excluded.capture_local,
+                 capture_offset = excluded.capture_offset, capture_pending = excluded.capture_pending,
+                 gps_lat = excluded.gps_lat, gps_lon = excluded.gps_lon, gps_alt = excluded.gps_alt,
+                 gps_direction = excluded.gps_direction, gps_origin = excluded.gps_origin, gps_pending = excluded.gps_pending,
+                 place_suggestion = excluded.place_suggestion, gps_overridden = excluded.gps_overridden",
         )
         .map_err(err)?;
+    let gps = photo.gps();
     stmt.execute(params![
         photo.id as i64,
         photo.name,
@@ -631,7 +1062,7 @@ fn write_photo(tx: &Transaction, photo: &Photo) -> Result<(), String> {
         // A row loaded without one has none to claim.
         if photo.copy_of.is_some() { None } else { uuid.filter(|u| !u.is_empty()) },
         exif_to_json(&photo.exif).to_string(),
-        settings_to_json(&photo.settings).to_string(),
+        photo_settings_to_json(photo).to_string(),
         photo.rating as i64,
         photo.picked(),
         photo.quick_collection,
@@ -655,6 +1086,18 @@ fn write_photo(tx: &Transaction, photo: &Photo) -> Result<(), String> {
         photo.edited_at,
         photo.proof.as_ref().map(|proof| proof.to_json().to_string()),
         masks_to_json(photo).map(|stored| stored.to_string()),
+        photo.catalog_metadata_json().to_string(),
+        photo.capture_time.map(crate::capture_time::CaptureTime::local_seconds),
+        photo.capture_time.and_then(crate::capture_time::CaptureTime::offset_seconds),
+        photo.xmp.capture_pending,
+        gps.map(|at| at.lat),
+        gps.map(|at| at.lon),
+        gps.and_then(|at| at.altitude),
+        gps.and_then(|at| at.direction),
+        photo.location_edit.map(|edit| edit.source.id()).or(gps.map(|_| "file")),
+        photo.xmp.location_pending,
+        photo.place_suggestion.as_ref().map(|names| names.to_json().to_string()),
+        photo.location_edit.is_some(),
     ])
     .map_err(err)?;
     Ok(())
@@ -702,10 +1145,7 @@ fn write_maps(tx: &Transaction, photos: &[Photo], link: &MapLink) -> Result<Maps
     }
     // The maps these photos' masks refer to, wherever they are from.
     for photo in photos {
-        let sets = std::iter::once(photo.settings.masks)
-            .chain(photo.history.iter().map(|step| step.settings.masks))
-            .chain(photo.snapshots.iter().map(|snapshot| snapshot.settings.masks));
-        for set in sets {
+        for set in photo_mask_sets(photo) {
             if set.is_none() || link.settled.contains(&set) || written.settled.contains(&set) {
                 continue;
             }
@@ -814,11 +1254,37 @@ mod tests {
         assert!(loaded.collection(&smart).unwrap().parent.is_none() && loaded.target.is_none());
     }
 
+    /// An album's page comes back with its collection, and a photo deleted while the album
+    /// wasn't written leaves it on the next load.
+    #[test]
+    fn albums_persist_with_their_collections() {
+        use crate::album::layout::Span;
+        let mut db = Db::in_memory();
+        let mut catalog = Catalog::sample();
+        let id = catalog.create_album("Hokkaidō", None, &[3, 1, 2]);
+        catalog.add_to_collection(&id, &[5]);
+        let album = catalog.albums.get_mut(&id).unwrap();
+        album.set_span(3, Span::new(2, 1));
+        album.page.title = "Hokkaidō, February".into();
+        album.cell_mut(1).unwrap().alt = "Snow on the harbour wall".into();
+        db.save_all(&catalog).unwrap();
+        let loaded = db.load().unwrap().unwrap();
+        assert_eq!(loaded.albums, catalog.albums);
+        assert_eq!(loaded.collection(&id).unwrap().group.as_deref(), Some(crate::album::GROUP));
+        db.delete_photos(&[2]).unwrap();
+        let loaded = db.load().unwrap().unwrap();
+        let photos: Vec<PhotoId> = loaded.albums.get(&id).unwrap().cells.iter().map(|cell| cell.photo).collect();
+        assert_eq!(photos, vec![3, 1, 5]);
+    }
+
     #[test]
     fn catalog_round_trips_through_the_database() {
         let mut db = Db::in_memory();
         assert!(db.load().unwrap().is_none());
         let mut catalog = Catalog::sample();
+        let time = crate::capture_time::CaptureTime::parse_metadata("2026-04-17T00:30:00+05:45");
+        catalog.photo_mut(4).set_capture_time(time);
+        catalog.photo_mut(5).set_capture_time(None);
         catalog.photo_mut(0).settings.bw = true;
         // A crop, also in a history state, so revert brings it back.
         let crop = crate::imaging::Crop { left: 0.1, top: 0.05, right: 0.8, bottom: 0.9, angle: -3.5 };
@@ -833,6 +1299,7 @@ mod tests {
         assert_eq!(loaded.len(), catalog.len());
         for original in catalog.photos() {
             let p = loaded.photo(original.id);
+            assert_eq!(p.capture_time, original.capture_time, "{}", p.name);
             assert_eq!(p.settings, original.settings, "{}", p.name);
             assert_eq!(p.history.len(), original.history.len());
             assert_eq!(p.history[0].settings, original.history[0].settings);
@@ -901,7 +1368,7 @@ mod tests {
             if !promoted_first {
                 photos.reverse();
             }
-            db.write(&WriteBatch { photos, meta: None, ui: None }).unwrap();
+            db.write(&WriteBatch { photos, ..Default::default() }).unwrap();
             let loaded = db.load().unwrap().unwrap();
             assert_eq!((loaded.photo(copy).copy_of, loaded.photo(100).copy_of), (None, Some(copy)));
             assert!(matches!(&loaded.photo(100).origin, Origin::ApplePhotos { uuid, .. } if uuid == "ABC-123"));
@@ -1024,6 +1491,7 @@ mod tests {
         catalog.photo_mut(copy).title = "Mono".into();
         // A proof copy keeps its profile, intent and paper simulation.
         let setup = crate::catalog::ProofSetup {
+            black_point_compensation: true,
             profile: "Generic CMYK Profile".into(),
             path: "/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc".into(),
             intent: crate::imaging::proof::Intent::Relative,
@@ -1067,8 +1535,7 @@ mod tests {
         }
     }
 
-    /// Schema 1 exactly as it shipped, with a row written the way that version wrote it. Frozen:
-    /// this is what an existing user's catalog looks like, whatever the current schema is.
+    /// A frozen schema 1 migration unit test. Released files are tested separately below.
     const V1_FIXTURE: &str = "
         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE photos (id INTEGER PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL,
@@ -1105,11 +1572,17 @@ mod tests {
     #[test]
     fn opens_a_schema_1_catalog_with_its_data_intact() {
         let path = temp_catalog("v1");
-        Connection::open(&path).unwrap().execute_batch(V1_FIXTURE).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(V1_FIXTURE).unwrap();
+        conn.execute("UPDATE photos SET captured = '28 septembre 2026 à 19 h' WHERE id = 7", []).unwrap();
+        drop(conn);
         let loaded = Db::open(&path).unwrap().load().unwrap().expect("catalog");
         assert_eq!(loaded.name, "Old catalog");
         assert_eq!(loaded.next_batch, 2);
         let photo = loaded.photo(7);
+        assert_eq!(photo.captured, "28 septembre 2026 à 19 h");
+        assert_eq!(photo.capture_time.unwrap().local_seconds(), 1_790_622_000);
+        assert_eq!(photo.capture_time.unwrap().offset_seconds(), None);
         assert_eq!(photo.settings.get(Param::Exposure), 0.5);
         assert!(photo.settings.bw);
         assert_eq!((photo.rating, photo.picked(), photo.title.as_str()), (4, true, "Lagoon"));
@@ -1119,11 +1592,39 @@ mod tests {
     }
 
     #[test]
+    fn opens_the_catalog_written_by_the_published_v020_release() {
+        let path = temp_catalog("release-v020");
+        std::fs::write(&path, include_bytes!("../../tests/fixtures/catalogs/laika-0.2.0.laika")).unwrap();
+        let db = Db::open(&path).unwrap();
+        let catalog = db.load().unwrap().unwrap();
+        assert_eq!(catalog.name, "Laika v0.2.0 compatibility shoot");
+        assert_eq!(catalog.len(), 21);
+        let original = catalog.photo(2);
+        assert_eq!(original.capture_time.unwrap().local_seconds(), original.captured_at);
+        assert_eq!(original.capture_time.unwrap().offset_seconds(), None);
+        assert_eq!(original.settings.get(Param::Exposure), 0.75);
+        assert_eq!(original.rating, 5);
+        assert_eq!(original.history[0].key, "fixture-mask");
+        let masks = original.settings.masks.get();
+        assert_eq!(masks.masks[0].name, "Darken the sky");
+        assert_eq!(masks.masks[0].adjust.get(crate::imaging::masks::Local::Exposure), -0.5);
+        assert_eq!(original.snapshots[0].name, "Delivered");
+        assert_eq!(original.snapshots[0].settings.masks, original.settings.masks);
+        let copy = catalog.photo(20);
+        assert_eq!((copy.copy_of, copy.copy_name.as_str()), (Some(2), "Alternate"));
+        let keepers = catalog.collection("fixture-keepers").unwrap();
+        assert_eq!(keepers.members, HashSet::from([2, 20]));
+        let smart = catalog.collection("fixture-five-stars").unwrap().smart.as_ref().unwrap();
+        assert_eq!(*smart, Smart::five_stars());
+        assert!(smart.matches(original, 0, &catalog.label_names));
+    }
+
+    #[test]
     fn upgrading_backs_up_first_and_keeps_every_row() {
         let path = temp_catalog("upgrade");
         Connection::open(&path).unwrap().execute_batch(V1_FIXTURE).unwrap();
         let conn = Connection::open(&path).unwrap();
-        let mut db = Db { conn, path: path.clone(), maps: MapLink::default() };
+        let mut db = Db { conn, path: path.clone(), maps: MapLink::default(), _lock: None };
         db.migrate_with(MIGRATIONS).unwrap();
         let version: i64 = db.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
@@ -1133,6 +1634,37 @@ mod tests {
         let backup = path.with_file_name("catalog.sqlite.schema-1.backup");
         let saved: i64 = Connection::open(&backup).unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(saved, 1, "the backup is the catalog as it was before the upgrade");
+    }
+
+    #[test]
+    fn migration_backups_age_out_only_after_a_successful_catalog_load() {
+        let path = temp_catalog("backup-retention");
+        let backup = migration_backup_path(&path, 1);
+        let foreign = migration_backup_path(&path, 2);
+        let unrelated = path.with_file_name("other.sqlite.schema-1.backup");
+        for file in [&backup, &unrelated] {
+            Connection::open(file).unwrap().execute_batch(V1_FIXTURE).unwrap();
+        }
+        std::fs::write(&foreign, b"not a migration backup").unwrap();
+        let (db, _) = Db::create(&path, "Current").unwrap();
+        let now = SystemTime::now();
+        let set_modified = |file: &Path, stamp| {
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(stamp).unwrap();
+        };
+        let recent = now - MIGRATION_BACKUP_AGE + Duration::from_secs(60);
+        let old = now - MIGRATION_BACKUP_AGE - Duration::from_secs(60);
+        set_modified(&backup, recent);
+        db.load().unwrap().unwrap();
+        assert!(backup.exists(), "retain a migration backup for at least 30 days");
+        for file in [&backup, &foreign, &unrelated] {
+            set_modified(file, old);
+        }
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert!(backup.exists(), "opening the connection alone does not prune");
+        db.load().unwrap().unwrap();
+        assert!(!backup.exists());
+        assert!(foreign.exists() && unrelated.exists());
     }
 
     #[test]
@@ -1149,6 +1681,59 @@ mod tests {
         Connection::open(&foreign).unwrap().execute_batch("CREATE TABLE notes (body TEXT);").unwrap();
         let error = Db::open(&foreign).err().expect("refused");
         assert!(error.contains("isn't a Laika catalog"), "{error}");
+    }
+
+    #[test]
+    fn corrupt_header_is_refused_without_overwriting_the_file() {
+        let path = temp_catalog("corrupt-header");
+        let bytes = b"Not a SQLite header. These bytes must survive.";
+        std::fs::write(&path, bytes).unwrap();
+        let error = Db::open(&path).err().expect("refused");
+        assert!(error.contains("catalog check") && error.contains("backup"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn live_lock_refuses_a_second_writer_and_stale_marker_does_not() {
+        let path = temp_catalog("writer-lock");
+        let marker = super::super::catalog_lock::lock_path(&path);
+        std::fs::write(&marker, "Laika catalog lock\n4294967295\nprevious-host\n").unwrap();
+        let (first, _) = Db::create(&path, "My catalog").expect("the stale marker owns no lock");
+        let error = Db::open(&path).err().expect("live session blocks another writer");
+        assert!(error.contains("already open"), "{error}");
+        drop(first);
+        assert!(marker.exists(), "keep the inode across sessions");
+        assert!(std::fs::read_to_string(&marker).unwrap().contains(&format!("\n{}\n", std::process::id())));
+        assert_eq!(Db::open(&path).unwrap().load().unwrap().unwrap().name, "My catalog");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_cannot_acquire_a_second_writer_lock() {
+        let path = temp_catalog("writer-alias");
+        let (first, _) = Db::create(&path, "The catalog").unwrap();
+        let alias = path.with_file_name("alias.sqlite");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert!(Db::open(&alias).err().unwrap().contains("already open"));
+        drop(first);
+        assert!(Db::open(&alias).is_ok());
+    }
+
+    #[test]
+    fn migration_backup_contains_committed_wal_changes_with_a_reader_open() {
+        let path = temp_catalog("upgrade-wal");
+        let source = Connection::open(&path).unwrap();
+        source.execute_batch(V1_FIXTURE).unwrap();
+        source.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        assert_eq!(reader.query_row("SELECT rating FROM photos WHERE id=7", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        source.execute("UPDATE photos SET rating=5 WHERE id=7", []).unwrap();
+        let upgraded = Db::open(&path).unwrap();
+        let backup = Connection::open(path.with_file_name("catalog.sqlite.schema-1.backup")).unwrap();
+        assert_eq!(backup.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(backup.query_row("SELECT rating FROM photos WHERE id=7", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+        assert_eq!(upgraded.load().unwrap().unwrap().photo(7).rating, 5);
     }
 
     #[test]
@@ -1182,6 +1767,7 @@ mod tests {
         assert_eq!(db.load().unwrap().unwrap().follows, Some(followed));
         catalog.follows = None;
         db.save(&catalog, &[], true).unwrap();
+        drop(db);
         assert_eq!(Db::open(&path).unwrap().load().unwrap().unwrap().follows, None);
     }
 
@@ -1207,6 +1793,47 @@ mod tests {
         let not_a_backup = path.with_file_name("notes.sqlite");
         Connection::open(&not_a_backup).unwrap().execute_batch("CREATE TABLE t (x);").unwrap();
         assert!(db.restore_from(&not_a_backup).is_err());
+        let damaged = path.with_file_name("broken-backup.sqlite");
+        let broken = Connection::open(&damaged).unwrap();
+        broken.execute_batch(V1_FIXTURE).unwrap();
+        broken.execute_batch("ALTER TABLE photos DROP COLUMN settings;").unwrap();
+        broken.pragma_update(None, "user_version", MIGRATIONS.len() as i64).unwrap();
+        drop(broken);
+        assert!(db.restore_from(&damaged).is_err(), "a structurally incomplete backup is refused");
+        assert_eq!(db.load().unwrap().unwrap().photos().len(), 3);
+        assert_eq!(db.load_ui().unwrap()["selected"], 2);
+    }
+
+    #[test]
+    fn restore_upgrades_an_old_backup_before_replacing_the_live_catalog() {
+        let path = temp_catalog("restore-old");
+        let (mut db, _) = Db::create(&path, "Current catalog").unwrap();
+        let source = path.with_file_name("old.backup");
+        Connection::open(&source).unwrap().execute_batch(V1_FIXTURE).unwrap();
+        db.restore_from(&source).unwrap();
+        let restored = db.load().unwrap().unwrap();
+        assert_eq!(restored.name, "Old catalog");
+        assert_eq!(restored.photo(7).rating, 4);
+        assert_eq!(db.conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), MIGRATIONS.len() as i64);
+        assert_eq!(Connection::open(&source).unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn recovery_does_not_touch_a_damaged_catalog_or_overwrite_another_file() {
+        let damaged = temp_catalog("recovery-copy");
+        std::fs::write(&damaged, b"keep the damaged bytes").unwrap();
+        let source = damaged.with_file_name("backup.sqlite");
+        Connection::open(&source).unwrap().execute_batch(V1_FIXTURE).unwrap();
+        assert!(Db::recover_to(&source, &damaged).is_err());
+        let fresh = damaged.with_file_name("recovered.sqlite");
+        assert!(Db::recover_to(&damaged, &fresh).is_err());
+        assert!(!fresh.exists());
+        let (db, catalog) = Db::recover_to(&source, &fresh).unwrap();
+        assert_eq!(catalog.photo(7).title, "Lagoon");
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"keep the damaged bytes");
+        assert!(Db::open(&fresh).is_err(), "the recovered copy remains locked");
+        drop(db);
+        assert_eq!(Db::open(&fresh).unwrap().load().unwrap().unwrap().name, "Old catalog");
     }
 
     #[test]
@@ -1223,6 +1850,7 @@ mod tests {
         assert_eq!(db.load().unwrap().unwrap().photo(0).rating, Catalog::sample().photo(0).rating);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_catalog_opens_and_refuses_writes_with_a_reason() {
         use std::os::unix::fs::PermissionsExt;
@@ -1282,6 +1910,7 @@ mod tests {
             let mut fourth = photo.settings;
             fourth.masks = MaskSet::of(sets[3].clone());
             photo.add_snapshot("Four strokes", fourth);
+            photo.before_settings = Some(Arc::new(fourth.with(&[(Param::Exposure, 0.75)])));
             // Back one step in history: the photo stands at the second set.
             photo.history_cursor = 1;
             photo.settings = photo.history[1].settings;
@@ -1329,6 +1958,7 @@ mod tests {
         let loaded = Db::open(&path).unwrap().load().unwrap().unwrap();
         let p = loaded.photo(2);
         assert_eq!(p.settings, saved.settings);
+        assert_eq!(p.before_settings, saved.before_settings);
         assert_eq!((p.history.len(), p.history_cursor), (4, 1));
         for (step, original) in p.history.iter().zip(&saved.history) {
             assert_eq!(step.settings, original.settings, "{}", step.key);
@@ -1569,4 +2199,32 @@ mod tests {
             let _ = std::fs::remove_file(file);
         }
     }
+}
+
+#[test]
+fn location_overrides_reload_and_use_effective_coordinates_for_bounds() {
+    use crate::geo::{Gps, Location, Provenance};
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("places.sqlite");
+    let mut catalog = Catalog::sample();
+    let photo = catalog.photo_mut(0);
+    photo.exif.location = Some((38.7, -9.2));
+    let gps = Gps::new(64.15, -21.94).unwrap().with_details(Some(23.0), Some(120.0));
+    photo.set_location(Some(Location { gps: Some(gps), source: Provenance::Copied }));
+    let mut db = Db::open(&path).unwrap();
+    db.save_all(&catalog).unwrap();
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    let origins: (String, String, String, String) = db.conn.query_row(
+        "SELECT gps_lat_origin, gps_lon_origin, gps_alt_origin, gps_direction_origin FROM photos WHERE id = 0",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(origins, ("copied".into(), "copied".into(), "copied".into(), "copied".into()));
+    let loaded = db.load().unwrap().unwrap();
+    let photo = loaded.photo(0);
+    assert_eq!(photo.gps(), Some(gps));
+    assert_eq!(photo.exif.location, Some((38.7, -9.2)));
+    assert_eq!(photo.location_edit.unwrap().source, Provenance::Copied);
+    assert_eq!(db.photos_in_bounds(63.0, -23.0, 65.0, -20.0).unwrap(), [0]);
+    assert!(!db.photos_in_bounds(37.0, -11.0, 39.0, -8.0).unwrap().contains(&0));
 }

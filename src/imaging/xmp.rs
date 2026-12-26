@@ -26,6 +26,7 @@ const TYPE_STRING: i32 = 1;
 const TYPE_ARRAY_UNORDERED: i32 = 2;
 const TYPE_ARRAY_ORDERED: i32 = 3;
 const TYPE_ALTERNATE_TEXT: i32 = 5;
+const TYPE_STRUCTURE: i32 = 6;
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
@@ -88,30 +89,7 @@ unsafe extern "C" {
     fn CFCopyDescription(cf: CFTypeRef) -> CFStringRef;
 }
 
-/// The namespaces Laika reads or writes, by prefix.
-pub const NAMESPACES: &[(&str, &str)] = &[
-    ("xmp", "http://ns.adobe.com/xap/1.0/"),
-    ("dc", "http://purl.org/dc/elements/1.1/"),
-    ("lr", "http://ns.adobe.com/lightroom/1.0/"),
-    ("crs", "http://ns.adobe.com/camera-raw-settings/1.0/"),
-    ("photoshop", "http://ns.adobe.com/photoshop/1.0/"),
-    ("exif", "http://ns.adobe.com/exif/1.0/"),
-    ("exifEX", "http://cipa.jp/exif/1.0/"),
-    ("aux", "http://ns.adobe.com/exif/1.0/aux/"),
-    ("tiff", "http://ns.adobe.com/tiff/1.0/"),
-    // Keep the existing wire namespace so earlier sidecars and embedded edits still work.
-    ("silverprint", "https://silverprint.dev/ns/1.0/"),
-];
-
-/// Laika fields with no Camera Raw equivalent. Their paths are part of the XMP format.
-pub mod laika {
-    pub const PROFILE: &str = "silverprint:Profile";
-    pub const PROFILE_AMOUNT: &str = "silverprint:ProfileAmount";
-    pub const LENS_MAKER: &str = "silverprint:LensMaker";
-    pub const LENS_MODEL: &str = "silverprint:LensModel";
-    pub const UPRIGHT: &str = "silverprint:Upright";
-    pub const UPRIGHT_GUIDES: &str = "silverprint:UprightGuides";
-}
+pub use super::xmp_names::{NAMESPACES, laika};
 
 fn namespace(prefix: &str) -> &'static str {
     NAMESPACES.iter().find(|(p, _)| *p == prefix).map(|(_, ns)| *ns).unwrap_or_else(|| panic!("unknown prefix {prefix}"))
@@ -149,9 +127,8 @@ impl Xmp {
         Xmp { delta: true, ..Self::new() }
     }
 
-    /// Changes for a PNG: see [`Xmp::clear_text`].
-    pub fn delta_blank() -> Self {
-        Xmp { delta: true, blank: true, ..Self::new() }
+    pub(crate) fn keep_clear_values(&mut self) {
+        self.blank = true;
     }
 
     fn from_ref(metadata: MetadataRef) -> Self {
@@ -182,7 +159,7 @@ impl Xmp {
         Ok(xmp)
     }
 
-    fn ptr(&self) -> MetadataRef {
+    pub(super) fn ptr(&self) -> MetadataRef {
         self.metadata.as_CFTypeRef()
     }
 
@@ -292,6 +269,21 @@ impl Xmp {
 
     pub fn set(&mut self, path: &str, value: &str) {
         self.set_tag(path, TYPE_STRING, CFString::new(value).as_CFTypeRef());
+    }
+
+    pub(crate) fn get_struct_text(&self, path: &str, field: &str) -> Option<String> {
+        self.get(&format!("{path}.{field}"))
+    }
+
+    pub(crate) fn set_struct_text(&mut self, path: &str, field: &str, value: &str) {
+        if !self.contains(path) {
+            let empty = CFDictionary::<CFString, CFString>::from_CFType_pairs(&[]);
+            self.set_tag(path, TYPE_STRUCTURE, empty.as_CFTypeRef());
+        }
+        let child = CFString::new(&format!("{path}.{field}"));
+        let value = CFString::new(value);
+        // SAFETY: valid metadata, a child path in the parent's namespace, and a string.
+        unsafe { CGImageMetadataSetValueWithPath(self.ptr(), std::ptr::null(), child.as_concrete_TypeRef(), value.as_CFTypeRef()) };
     }
 
     /// An unordered array (dc:subject).
@@ -464,7 +456,7 @@ pub fn read_embedded(path: &Path) -> Option<Xmp> {
 
 /// Merge `changes` (an [`Xmp::delta`]) into the file's own metadata without re-encoding its
 /// pixels. Properties removed from `changes` are deleted; everything else in the file is kept.
-/// JPEG is the format this is used for: ImageIO can't write DNG, and ignores deletions in PNG. The new file is written
+/// Used for JPEG. The new file is written
 /// beside the original and renamed over it, so a failure leaves the original untouched.
 pub fn embed(path: &Path, changes: &Xmp) -> Result<(), String> {
     let source = open(path)?;
@@ -529,33 +521,7 @@ pub(crate) mod tests {
     /// A sidecar in the shape Lightroom Classic writes, with fields Laika doesn't model:
     /// a tone curve sequence, a structure, a history sequence of structures and a foreign
     /// namespace.
-    pub const LIGHTROOM_SIDECAR: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 7.0-c000 1.000000, 0000/00/00-00:00:00        ">
- <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-  <rdf:Description rdf:about=""
-    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-    xmlns:dc="http://purl.org/dc/elements/1.1/"
-    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-    xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"
-    xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#"
-    xmlns:lr="http://ns.adobe.com/lightroom/1.0/"
-    xmlns:foo="http://example.com/foo/1.0/"
-   xmp:Rating="3"
-   xmp:Label="Red"
-   crs:Version="15.0"
-   crs:ProcessVersion="11.0"
-   crs:Exposure2012="+0.50"
-   crs:Sharpness="40"
-   foo:Unknown="keep me"
-   foo:Empty="">
-   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Harbour at dusk</rdf:li></rdf:Alt></dc:title>
-   <dc:subject><rdf:Bag><rdf:li>harbour</rdf:li><rdf:li>dusk</rdf:li></rdf:Bag></dc:subject>
-   <lr:hierarchicalSubject><rdf:Bag><rdf:li>Places|harbour</rdf:li><rdf:li>dusk</rdf:li></rdf:Bag></lr:hierarchicalSubject>
-   <crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>128, 140</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>
-   <crs:Look><rdf:Description crs:Name="Adobe Color" crs:Amount="1"/></crs:Look>
-   <xmpMM:History><rdf:Seq><rdf:li stEvt:action="saved" stEvt:softwareAgent="Adobe Photoshop Lightroom Classic"/></rdf:Seq></xmpMM:History>
-  </rdf:Description>
- </rdf:RDF>
-</x:xmpmeta>"#;
+    pub const LIGHTROOM_SIDECAR: &str = include_str!("../../tests/fixtures/catalogs/lightroom-sidecar.xmp");
 
     #[test]
     fn reads_lightroom_fields() {

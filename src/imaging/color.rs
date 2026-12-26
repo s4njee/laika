@@ -114,6 +114,18 @@ pub fn white_balance_matrix(as_shot: (f32, f32), temp: f32, tint: f32) -> [[f32;
     rgb.map(|row| row.map(|v| (v / y) as f32))
 }
 
+/// The colour temperature and tint of a light given as XYZ: the inverse of [`white_xyz`], for
+/// a camera's As-shot white worked out from its white balance and colour matrix.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn xyz_kelvin_tint(xyz: [f64; 3]) -> Option<(f32, f32)> {
+    let sum = xyz[0] + xyz[1] + xyz[2];
+    if !(sum.is_finite() && sum > 0.0 && xyz[1] > 0.0) {
+        return None;
+    }
+    let (u, v) = xy_to_uv(xyz[0] / sum, xyz[1] / sum);
+    Some(kelvin_tint(u, v))
+}
+
 /// The colour temperature and tint of the light whose CIE 1960 chromaticity is `(u, v)`: the
 /// inverse of [`white_xyz`]. The temperature is the one on the locus whose normal passes
 /// through the point, and the tint how far along that normal the point lies.

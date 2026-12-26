@@ -1,6 +1,6 @@
 //! The Folders panel (L34): the disks and folders the catalog's photos are in, as an mkit
 //! tree, and the work on them: Locate for a folder that has moved, rename, move and create on
-//! disk, Synchronize, and Show in Finder.
+//! disk, Synchronize, and opening folders in the file manager.
 //!
 //! What a folder is and how the tree is built is [`crate::folders`]. Looking at the disk
 //! (which files are there, how much room a disk has) is done in the background when a catalog
@@ -40,6 +40,7 @@ pub struct FoldersPanel {
     looking: bool,
     /// The nodes the tree was last given, and the disks already unfolded once.
     shown: Vec<TreeNode>,
+    tree_key: Option<(u64, u64, bool, std::collections::BTreeSet<String>)>,
     unfolded: HashSet<String>,
     pending: Option<Pending>,
     _subscriptions: [Subscription; 2],
@@ -59,6 +60,7 @@ pub fn new_panel(window: &mut Window, cx: &mut Context<Laika>) -> FoldersPanel {
         missing_folders: HashSet::new(),
         looking: false,
         shown: Vec::new(),
+        tree_key: None,
         unfolded: HashSet::new(),
         pending: None,
         _subscriptions: subscriptions,
@@ -85,7 +87,7 @@ impl Laika {
         }
         self.folders_panel.looking = true;
         let files = self.catalog.files();
-        let shown = self.catalog.shown_folders.iter().map(PathBuf::from).collect();
+        let shown = self.catalog.visible_folder_paths();
         let roots = self.catalog.folder_tree(&HashSet::new());
         let generation = self.generation;
         let job = cx.background_executor().spawn(async move { (folders::find_missing(&files, &shown), folders::volumes(&roots)) });
@@ -99,9 +101,14 @@ impl Laika {
                 // Only photos still in the catalog: one may have gone while the disk was read.
                 let photos: HashSet<PhotoId> = missing.photos.into_iter().filter(|id| this.catalog.contains(*id)).collect();
                 let changed = this.catalog.missing != photos;
+                for id in this.catalog.missing.difference(&photos) {
+                    this.thumb_failed.remove(id);
+                    this.review.retry_preview(*id);
+                }
                 this.catalog.missing = photos;
                 this.folders_panel.missing_folders = missing.folders;
                 this.folders_panel.volumes = volumes;
+                this.folders_panel.tree_key = None;
                 if changed {
                     this.missing_changed(cx);
                 }
@@ -114,6 +121,7 @@ impl Laika {
 
     /// The set of missing photos changed: the Missing source and its count follow.
     pub(crate) fn missing_changed(&mut self, cx: &mut Context<Self>) {
+        self.catalog.invalidate_queries();
         if self.source == Source::Missing && !self.catalog.any_missing() {
             self.set_source(Source::All, cx);
         }
@@ -128,6 +136,8 @@ impl Laika {
     fn folder_nodes(&self, node: &FolderNode) -> TreeNode {
         let count = if self.catalog.subfolders { node.total } else { node.own };
         let detail = if node.missing { format!("missing · {count}") } else { count.to_string() };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let detail = if let Some(label) = self.watch_folder_label(&node.path) { format!("{label} · {detail}") } else { detail };
         let id = node.path.to_string_lossy().into_owned();
         let children: Vec<TreeNode> = node.children.iter().map(|child| self.folder_nodes(child)).collect();
         if children.is_empty() { TreeNode::leaf(id, node.name.clone()) } else { TreeNode::branch(id, node.name.clone(), children) }.detail(detail)
@@ -136,40 +146,44 @@ impl Laika {
     /// Each frame: the tree shows the catalog's folders under their disks, and marks the
     /// folder that is showing.
     pub fn sync_folders(&mut self, cx: &mut Context<Self>) {
-        let roots = self.catalog.folder_tree(&self.folders_panel.missing_folders);
-        // Under their disks, in the order the system lists them; a disk not asked about yet
-        // (the first frames after a catalog opens) is listed by its mount point's name.
-        let mut mounts: Vec<PathBuf> = roots.iter().map(|r| folders::mount_of(&r.path)).collect();
-        mounts.sort();
-        mounts.dedup();
-        let nodes: Vec<TreeNode> = mounts
-            .iter()
-            .map(|mount| {
-                let known = self.folders_panel.volumes.iter().find(|v| v.mount == *mount);
-                let name = known.map_or_else(|| if mount == Path::new("/") { "This Mac".to_string() } else { name_of(mount) }, |v| v.name.clone());
-                let detail = match known {
-                    Some(Volume { online: false, .. }) => "offline".to_string(),
-                    Some(Volume { free: Some(free), .. }) => folders::free_text(*free),
-                    _ => String::new(),
-                };
-                let children = roots.iter().filter(|r| folders::mount_of(&r.path) == *mount).map(|r| self.folder_nodes(r)).collect();
-                let node = TreeNode::branch(format!("{VOLUME}{}", mount.display()), name, children);
-                if detail.is_empty() { node } else { node.detail(detail) }
-            })
-            .collect();
         let tree = self.folders_panel.tree.clone();
-        if self.folders_panel.shown != nodes {
-            self.folders_panel.shown = nodes.clone();
-            // A disk starts unfolded, once: after that its chevron is the person's.
-            let fresh: Vec<String> = nodes.iter().map(|n| n.id.clone()).filter(|id| self.folders_panel.unfolded.insert(id.clone())).collect();
-            tree.update(cx, |tree, cx| {
-                tree.set_roots(nodes, cx);
-                if !fresh.is_empty() {
-                    let mut open = tree.expanded().clone();
-                    open.extend(fresh);
-                    tree.set_expanded(open, cx);
-                }
-            });
+        let key = (self.generation, self.catalog.revision(), self.catalog.subfolders, self.catalog.shown_folders.clone());
+        if self.folders_panel.tree_key.as_ref() != Some(&key) {
+            self.folders_panel.tree_key = Some(key);
+            let roots = self.catalog.folder_tree(&self.folders_panel.missing_folders);
+            // Under their disks, in the order the system lists them; a disk not asked about yet
+            // (the first frames after a catalog opens) is listed by its mount point's name.
+            let mut mounts: Vec<PathBuf> = roots.iter().map(|r| folders::mount_of(&r.path)).collect();
+            mounts.sort();
+            mounts.dedup();
+            let nodes: Vec<TreeNode> = mounts
+                .iter()
+                .map(|mount| {
+                    let known = self.folders_panel.volumes.iter().find(|v| v.mount == *mount);
+                    let name = known.map_or_else(|| if mount == Path::new("/") { crate::file_manager::SYSTEM_DISK.to_string() } else { name_of(mount) }, |v| v.name.clone());
+                    let detail = match known {
+                        Some(Volume { online: false, .. }) => "offline".to_string(),
+                        Some(Volume { free: Some(free), .. }) => folders::free_text(*free),
+                        _ => String::new(),
+                    };
+                    let children = roots.iter().filter(|r| folders::mount_of(&r.path) == *mount).map(|r| self.folder_nodes(r)).collect();
+                    let node = TreeNode::branch(format!("{VOLUME}{}", mount.display()), name, children);
+                    if detail.is_empty() { node } else { node.detail(detail) }
+                })
+                .collect();
+            if self.folders_panel.shown != nodes {
+                self.folders_panel.shown = nodes.clone();
+                // A disk starts unfolded, once: after that its chevron is the person's.
+                let fresh: Vec<String> = nodes.iter().map(|n| n.id.clone()).filter(|id| self.folders_panel.unfolded.insert(id.clone())).collect();
+                tree.update(cx, |tree, cx| {
+                    tree.set_roots(nodes, cx);
+                    if !fresh.is_empty() {
+                        let mut open = tree.expanded().clone();
+                        open.extend(fresh);
+                        tree.set_expanded(open, cx);
+                    }
+                });
+            }
         }
         let showing = match &self.source {
             Source::Folder(key) if key.starts_with('/') => Some(key.as_str()),
@@ -213,18 +227,21 @@ impl Laika {
         }
         let subfolders = MenuItem::new("subfolders", if self.catalog.subfolders { "Don't show photos in subfolders" } else { "Show photos in subfolders" });
         let check = MenuItem::new("check", "Look for missing photos");
-        let finder = host::PROGRAMS.then(|| MenuItem::new("finder", "Show in Finder"));
+        let reveal = crate::file_manager::AVAILABLE.then(|| MenuItem::new("finder", crate::file_manager::LABEL));
         if id.starts_with(VOLUME) {
-            return finder.into_iter().chain([check, subfolders]).collect();
+            return reveal.into_iter().chain([check, subfolders]).collect();
         }
         let path = Path::new(id);
         if self.folders_panel.missing_folders.contains(path) {
-            return vec![MenuItem::new("locate", "Locate missing folder…"), check, subfolders];
+            let items = vec![MenuItem::new("locate", "Locate missing folder…"), check, subfolders];
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let items = self.with_watch_menu(path, items, false);
+            return items;
         }
         // At the top of the tree: nothing above it is listed.
         let top = self.catalog.folder_tree(&HashSet::new()).iter().any(|root| root.path == path);
         let hideable = top && self.catalog.shown_folders.contains(id) && !self.catalog.photos().iter().any(|p| folders::dir_of(p) == Some(path));
-        let mut items: Vec<MenuItem> = finder.into_iter().collect();
+        let mut items: Vec<MenuItem> = reveal.into_iter().collect();
         items.extend([
             MenuItem::new("create", "Create folder inside…"),
             MenuItem::new("rename", "Rename…"),
@@ -238,13 +255,16 @@ impl Laika {
         }
         items.push(check);
         items.push(subfolders);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        return self.with_watch_menu(path, items, true);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         items
     }
 
     pub(crate) fn folder_menu_chosen(&mut self, id: &str, item: &str, cx: &mut Context<Self>) {
         let path = PathBuf::from(id.strip_prefix(VOLUME).unwrap_or(id));
         match item {
-            "finder" => show_in_finder(&path, false),
+            "finder" => self.show_file_location(path, false, cx),
             "check" => self.check_folders(cx),
             "subfolders" => self.toggle_subfolders(cx),
             "locate" => self.locate_folder(path, cx),
@@ -259,6 +279,14 @@ impl Laika {
             }
             "move" => self.move_folder(path, cx),
             "synchronize" => self.synchronize_folder(path, cx),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "watch" => self.add_folder_watch(path, cx),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "unwatch" => self.remove_folder_watch(&path, cx),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "review-watch" => self.open_watch_review(cx),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            "watch-settings" => self.open_settings_at(crate::settings::WATCHED_FOLDERS.definition.id, cx),
             "parent" => {
                 if let Some(parent) = path.parent() {
                     self.catalog.shown_folders.insert(parent.to_string_lossy().into_owned());
@@ -304,6 +332,8 @@ impl Laika {
             self.catalog.photos().iter().filter(|p| matches!(&p.origin, Origin::File { path } if path.starts_with(old))).map(|p| (p.id, p.origin.clone())).collect();
         let moved = self.catalog.relocate_folder(old, new);
         self.watches_moved(old, new);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        self.folder_watches_moved(old, new, cx);
         if let Some(proxies) = crate::smart_preview::Proxies::current() {
             for (id, origin) in &before {
                 let (Some(from), Some(to)) = (proxies.path_of(origin), proxies.path_of(&self.catalog.photo(*id).origin)) else { continue };
@@ -371,12 +401,17 @@ impl Laika {
     }
 
     /// Ask where the missing folder is now.
-    fn locate_folder(&mut self, old: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn locate_folder(&mut self, old: PathBuf, cx: &mut Context<Self>) {
+        let generation = self.generation;
         let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Locate".into()) });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(new) = paths.into_iter().next() else { return };
-            this.update(cx, |this, cx| this.locate_folder_at(&old, &new, cx)).ok();
+            this.update(cx, |this, cx| {
+                if generation == this.generation {
+                    this.locate_folder_at(&old, &new, cx);
+                }
+            }).ok();
         })
         .detach();
     }
@@ -477,27 +512,50 @@ impl Laika {
         }
     }
 
-    pub(crate) fn show_photo_in_finder(&self, id: PhotoId) {
+    pub(crate) fn show_photo_location(&mut self, id: PhotoId, cx: &mut Context<Self>) {
         if let Some(path) = self.file_of(id) {
-            show_in_finder(&path, true);
+            self.show_file_location(path, true, cx);
+        }
+    }
+
+    fn show_file_location(&mut self, path: PathBuf, select: bool, cx: &mut Context<Self>) {
+        if let Err(error) = crate::file_manager::show(std::slice::from_ref(&path), select) {
+            log::warn!("Could not show {} in the file manager: {error}", path.display());
+            self.show_notice(format!("Couldn't show “{}” in the file manager. Open “{}” manually.", name_of(&path), path.display()), cx);
         }
     }
 
     /// Point a missing photo at `file`; its missing neighbours beside that file come too.
     pub fn locate_photo_at(&mut self, id: PhotoId, file: &Path, cx: &mut Context<Self>) {
+        self.locate_photo_with_neighbours(id, file, true, cx);
+    }
+
+    pub(crate) fn locate_photo_with_neighbours(&mut self, id: PhotoId, file: &Path, neighbours: bool, cx: &mut Context<Self>) {
         if !file.is_file() {
-            return self.show_notice(format!("{} isn't a file", file.display()), cx);
+            return self.show_notice(format!("Couldn't locate “{}”. Choose the original photo file and try again.", self.catalog.photo(id).name), cx);
         }
-        let moved = self.catalog.relocate_photo(id, file);
+        let origin = self.catalog.photo(id).origin.clone();
+        let moved = self.catalog.relocate_photo_with_neighbours(id, file, neighbours);
         if moved.is_empty() {
             return;
         }
         let count = moved.len();
+        if let Some(proxies) = crate::smart_preview::Proxies::current()
+            && let (Some(old), Some(new)) = (proxies.path_of(&origin), proxies.path_of(&self.catalog.photo(id).origin))
+            && old != new && !new.exists()
+        {
+            let _ = std::fs::rename(old, new);
+        }
         self.preview.photo = None;
         self.request_develop(cx);
         self.folders_changed(moved, cx);
         self.missing_changed(cx);
         self.show_notice(if count == 1 { "Located the photo".to_string() } else { format!("Located {count} photos in that folder") }, cx);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn invalidate_folder_tree(&mut self) {
+        self.folders_panel.tree_key = None;
     }
 
     pub(crate) fn locate_photo(&mut self, id: PhotoId, cx: &mut Context<Self>) {
@@ -509,19 +567,6 @@ impl Laika {
         })
         .detach();
     }
-}
-
-/// Open a Finder window on a folder, or with a file selected in its folder.
-fn show_in_finder(path: &Path, select: bool) {
-    // A test run must never open windows on the desktop. A browser page has no Finder to open.
-    if cfg!(test) || !host::PROGRAMS {
-        return;
-    }
-    let mut command = std::process::Command::new("/usr/bin/open");
-    if select {
-        command.arg("-R");
-    }
-    let _ = command.arg(path).spawn();
 }
 
 /// The marker a thumbnail wears when its file is missing.

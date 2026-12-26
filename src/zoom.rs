@@ -27,11 +27,11 @@ use crate::imaging::{Developed, Prepared, Settings, Show, develop_region_to, reg
 pub const TILE: u32 = 512;
 /// Tiles kept for the photo on show.
 const MAX_TILES: usize = 240;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(test, target_family = "wasm")))]
 const WORKERS: usize = 2;
 /// Where one task does the workers' work: how long it steps aside after each tile, for the
 /// page to draw and take input. (Not nothing: a wait of no length is no wait at all.)
-#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+#[cfg(any(test, target_family = "wasm"))]
 const BREATH: std::time::Duration = std::time::Duration::from_millis(1);
 
 pub type TileKey = (u32, u32, u32); // level, column, row
@@ -40,7 +40,7 @@ pub type TileKey = (u32, u32, u32); // level, column, row
 #[derive(Default)]
 pub struct TileLayer {
     pub photo: Option<PhotoId>,
-    /// The photo's full size, oriented, once the original has been opened.
+    /// The full size of the camera-oriented source, once the original has been opened.
     pub full: Option<(u32, u32)>,
     pub settings: Settings,
     /// The clipping marks the tiles were painted with.
@@ -140,8 +140,8 @@ struct Queue {
 /// The tile workers and the channel their results come back on.
 pub struct TileWorkers {
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    /// Where there are no threads, what tells the one task doing their work to look again.
-    #[cfg(target_family = "wasm")]
+    /// Wakes the cooperative worker in the browser and in deterministic GPUI tests.
+    #[cfg(any(test, target_family = "wasm"))]
     turn: mpsc::UnboundedSender<()>,
 }
 
@@ -156,7 +156,7 @@ impl TileWorkers {
     pub fn start(cx: &mut Context<Laika>) -> Self {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
         let (send, mut receive) = mpsc::unbounded::<Output>();
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(any(test, target_family = "wasm")))]
         for i in 0..WORKERS {
             let queue = queue.clone();
             let send = send.clone();
@@ -165,8 +165,8 @@ impl TileWorkers {
                 .spawn(move || work(&queue, &send))
                 .expect("spawn tile worker");
         }
-        // A browser gives this build no threads: one task takes the workers' place.
-        #[cfg(target_family = "wasm")]
+        // The browser has no worker threads, and GPUI tests must stay on their executor.
+        #[cfg(any(test, target_family = "wasm"))]
         let turn = {
             let (turn, woken) = mpsc::unbounded();
             cx.background_executor().spawn(work_in_turn(queue.clone(), send, woken, cx.background_executor().clone())).detach();
@@ -182,7 +182,7 @@ impl TileWorkers {
         .detach();
         TileWorkers {
             queue,
-            #[cfg(target_family = "wasm")]
+            #[cfg(any(test, target_family = "wasm"))]
             turn,
         }
     }
@@ -196,7 +196,7 @@ impl TileWorkers {
     /// Have the workers look at the queue again.
     fn wake(&self) {
         self.queue.1.notify_all();
-        #[cfg(target_family = "wasm")]
+        #[cfg(any(test, target_family = "wasm"))]
         let _ = self.turn.unbounded_send(());
     }
 }
@@ -221,10 +221,8 @@ fn take(q: &mut Queue, warmed: &Option<(u64, PathBuf)>) -> Option<Task> {
     None
 }
 
-/// The workers' loop where there are no threads to run it on: the same tasks, one at a
-/// time, with the page given a turn to draw and take input between one and the next.
-// (Where there are threads, only the tests run it.)
-#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+/// The cooperative worker runs the same tasks one at a time and yields after each one.
+#[cfg(any(test, target_family = "wasm"))]
 async fn work_in_turn(
     queue: Arc<(Mutex<Queue>, Condvar)>,
     send: mpsc::UnboundedSender<Output>,
@@ -255,7 +253,7 @@ async fn work_in_turn(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(test, target_family = "wasm")))]
 fn work(queue: &(Mutex<Queue>, Condvar), send: &mpsc::UnboundedSender<Output>) {
     let (lock, wake) = queue;
     let mut warmed: Option<(u64, PathBuf)> = None;
@@ -294,16 +292,18 @@ fn perform(task: Task, lock: &Mutex<Queue>, send: &mpsc::UnboundedSender<Output>
             *warmed = Some((generation, path));
         }
         Ok(job) => {
+            #[cfg(not(target_family = "wasm"))]
             let started = web_time::Instant::now();
             let developed = render_tile(&job);
-            if std::env::var_os("LAIKA_TRACE_TILES").is_some() {
-                eprintln!(
+            #[cfg(not(target_family = "wasm"))]
+            crate::diagnostics::trace_tile(|| {
+                format!(
                     "tile {:?}: rendered in {:?}, {:?} after it was asked for",
                     job.key,
                     started.elapsed(),
                     job.asked.elapsed()
-                );
-            }
+                )
+            });
             let key = job.key;
             lock.lock().unwrap().in_flight.remove(&key);
             let _ = send.unbounded_send(Output::Tile { generation: job.generation, key, developed });
@@ -314,25 +314,34 @@ fn perform(task: Task, lock: &Mutex<Queue>, send: &mpsc::UnboundedSender<Output>
 fn render_tile(job: &Job) -> Result<Developed, String> {
     let (level, col, row) = job.key;
     let (lw, lh) = crate::imaging::tiles::level_size(&job.path, level)?;
+    let orientation = job.settings.orientation;
+    let (vw, vh) = orientation.size(lw, lh);
     let (x0, y0) = (col * TILE, row * TILE);
-    if x0 >= lw || y0 >= lh {
+    if x0 >= vw || y0 >= vh {
         return Err("tile outside the image".into());
     }
     // One texel more than the tile on the right and bottom (where the image goes on), for the
     // next tile to overlap: see `TileLayer::paint`.
-    let (w, h) = ((TILE + 1).min(lw - x0), (TILE + 1).min(lh - y0));
+    let (w, h) = ((TILE + 1).min(vw - x0), (TILE + 1).min(vh - y0));
+    let (x, y, w, h) = orientation.inverse().rect((vw, vh), (x0, y0, w, h));
     let apron = region_apron(lw);
-    let (rx, ry) = (x0 as i64 - apron as i64, y0 as i64 - apron as i64);
-    let region = crate::imaging::tiles::render_region(&job.path, level, rx, ry, w + 2 * apron, h + 2 * apron)?;
+    let (rx, ry) = (x as i64 - apron as i64, y as i64 - apron as i64);
+    let mut region = crate::imaging::tiles::render_region(&job.path, level, rx, ry, w + 2 * apron, h + 2 * apron)?;
+    let edits = job.settings.retouches;
+    if !edits.is_empty() {
+        crate::imaging::tiles::retouch_region(&mut region.source, &job.path, level, (rx, ry), (lw, lh), &job.preview, edits)?;
+    }
+    let corrected = job.preview.retouched(edits);
+    let preview = corrected.as_deref().unwrap_or(&job.preview);
     let mut tile =
-        develop_region_to(&region.source, apron, (rx, ry), (lw, lh), &job.preview, &job.settings, job.white, job.show, &job.space);
+        develop_region_to(&region.source, apron, (rx, ry), (lw, lh), preview, &job.settings, job.white, job.show, &job.space);
     match &job.proof {
         Some(pass) => {
             pass.finish(&mut tile, job.clip, || {
-                develop_region_to(&region.source, apron, (rx, ry), (lw, lh), &job.preview, &job.settings, job.white, job.show, &pass.gamut())
+                develop_region_to(&region.source, apron, (rx, ry), (lw, lh), preview, &job.settings, job.white, job.show, &pass.gamut())
             });
         }
-        None => crate::imaging::mark_clipping(&mut tile, job.clip),
+        None => crate::imaging::mark_clipping(&mut tile, job.clip.for_display(&job.space)),
     }
     Ok(tile)
 }
@@ -340,6 +349,9 @@ fn render_tile(job: &Job) -> Result<Developed, String> {
 impl Laika {
     /// Bring the tiles in line with what Develop's loupe shows. Called every frame.
     pub fn request_tiles(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.hdr_preview_mode() != crate::hdr_preview::Mode::Standard {
+            return;
+        }
         let Some(workers) = &self.tile_workers else { return };
         let id = self.selected;
         let ready = self.module == crate::app::Module::Develop && self.has_photos() && self.preview.photo == Some(id);
@@ -353,7 +365,9 @@ impl Laika {
         // With the original offline (the photo is being edited from its smart preview) there
         // is nothing to cut tiles from: forget what was known of the file, so the preview
         // shows enlarged, and start afresh if it comes back.
-        if self.original_offline() {
+        if self.original_offline() || !self.photo().settings.annotations.is_empty()
+            || crate::imaging::cutout::active(&self.photo().settings)
+        {
             let mut layer = self.loupe.layer.borrow_mut();
             if layer.photo.take().is_some() {
                 layer.generation += 1;
@@ -372,7 +386,7 @@ impl Laika {
         }
         let photo = self.catalog.photo(id);
         // (A profile pointed at in the browser shows in the tiles too.)
-        let settings = crate::look_panels::with_hovered_profile(photo.settings, self.look.hover);
+        let settings = self.view_settings(photo.settings);
         let white = preview.source.as_shot.unwrap_or(photo.white());
         let mut layer = self.loupe.layer.borrow_mut();
         // A new photo opens its original ahead of time; new settings start the tiles again.
@@ -409,10 +423,15 @@ impl Laika {
         // tiles don't cover; a straightened crop isn't tiled either.
         // Nor is a photo bent by a lens correction or a transform: its pixels no longer sit
         // on the original's grid, and the loupe shows the preview enlarged.
-        let bent = !preview.warp(&settings).is_plain();
-        layer.shown = if self.crop_tool.is_some() || bent { None } else { Shown::of(&settings.crop, full, self.loupe.content.get()) };
-        let Some(shown) = layer.shown.filter(|_| !self.before) else { return };
+        let full = settings.orientation.size(full.0, full.1);
+        let bent = !preview.warp(&settings).is_unwarped();
+        layer.shown = if self.crop_tool.is_some() || bent || matches!(show, Show::Spots(_)) { None } else { Shown::of(&settings.crop, full, self.loupe.content.get()) };
+        let Some(shown) = layer.shown.filter(|_| !self.loupe.show_before.get()) else { return };
         let t = self.loupe.live_transform(bounds.size).unwrap_or_else(|| self.viewport.read(cx).transform());
+        let (bounds, t) = self.loupe.comparison.get().map_or((bounds, t), |layout| {
+            let after = layout.panes(bounds)[1];
+            (after, layout.pane_transform(bounds, after, t))
+        });
         let needed = visible_tiles(t, bounds, shown, full, window.scale_factor());
         if needed == layer.needed {
             return;
@@ -486,12 +505,16 @@ impl Laika {
         cx.notify();
     }
 
-    /// Z, space or a click on the loupe: from Fit (or Fill) to the last ratio at `at` (a window
-    /// position), and back to Fit.
+    /// Toggle between Fit and the configured click or keyboard zoom, anchored at the click.
     pub fn toggle_develop_zoom(&mut self, at: Option<gpui_pre::Point<Pixels>>, cx: &mut Context<Self>) {
-        if matches!(self.zoom, Zoom::Fit | Zoom::Fill) {
-            let local = at.zip(self.loupe.bounds.get()).map(|(p, b)| point(f32::from(p.x - b.origin.x), f32::from(p.y - b.origin.y)));
-            self.set_zoom_at(Zoom::Ratio(self.last_ratio), local, cx);
+        let setting = if at.is_some() { &crate::settings::CLICK_ZOOM } else { &crate::settings::SPACE_ZOOM };
+        let target = self.prefs.value(setting).zoom(self.last_ratio);
+        if matches!(self.zoom, Zoom::Fit | Zoom::Fill) && self.zoom != target {
+            let local = at.zip(self.loupe.bounds.get()).map(|(p, b)| {
+                let at = point((p.x - b.origin.x).as_f32(), (p.y - b.origin.y).as_f32());
+                self.loupe.comparison.get().map_or(at, |layout| layout.camera_anchor(b.size, at))
+            });
+            self.set_zoom_at(target, local, cx);
         } else {
             self.set_zoom(Zoom::Fit, cx);
         }
@@ -540,7 +563,9 @@ impl Laika {
     fn full_per_world(&self) -> Option<f32> {
         let layer = self.loupe.layer.borrow();
         let full = layer.full.filter(|_| layer.photo == Some(self.selected))?;
-        let crop = self.photo().settings.crop;
+        let settings = self.photo().settings;
+        let full = settings.orientation.size(full.0, full.1);
+        let crop = settings.crop;
         let width = if self.crop_tool.is_some() { 1.0 } else { crop.width() };
         Some(width * full.0 as f32 / self.loupe.content.get().0)
     }

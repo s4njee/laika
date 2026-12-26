@@ -120,6 +120,57 @@ pub fn describe(path: &Path) -> Option<ProfileInfo> {
     Some(ProfileInfo { path: path.to_path_buf(), name: device.name.unwrap_or_else(|| file_stem(path)), space: device.space })
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct PrintProfile {
+    device: Device,
+    to_pcs: Matrix,
+    to_srgb: Matrix,
+    black: f64,
+    intent: Intent,
+    pub(crate) icc: Vec<u8>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl PrintProfile {
+    pub(crate) fn load(path: &Path, intent: Intent, compensate: bool) -> Result<Self, String> {
+        if std::fs::metadata(path).map_err(|error| error.to_string())?.len() > LARGEST_PROFILE {
+            return Err("The ICC profile is too large.".into());
+        }
+        let icc = std::fs::read(path).map_err(|error| error.to_string())?;
+        let device = Device::read(&icc)?;
+        let black = if compensate {
+            match intent {
+                Intent::Perceptual => device.perceptual_black(),
+                Intent::Relative => device.black(),
+            }
+        } else {
+            0.0
+        };
+        let to_pcs = srgb_to_pcs();
+        let to_srgb = inverse(&to_pcs).unwrap_or(IDENTITY);
+        Ok(Self { device, to_pcs, to_srgb, black, intent, icc })
+    }
+
+    pub(crate) fn space(&self) -> Space {
+        self.device.space
+    }
+
+    /// Convert linear sRGB (including extended colours) into printer code values.
+    pub(crate) fn samples(&self, rgb: [f32; 3]) -> [u16; 4] {
+        let way = match self.intent {
+            Intent::Perceptual => self.device.perceptual.as_ref().unwrap_or(&self.device.colorimetric),
+            Intent::Relative => &self.device.colorimetric,
+        };
+        let pcs = lift_black(mul(&self.to_pcs, rgb.map(f64::from)), self.black);
+        way.to_device(pcs).map(|v| (unit(v) * 65535.0).round() as u16)
+    }
+
+    pub(crate) fn preview(&self, samples: [u16; 4]) -> [u8; 3] {
+        let pcs = self.device.back.to_pcs(samples.map(|v| f64::from(v) / 65535.0));
+        mul(&self.to_srgb, pcs).map(|v| (srgb_encode(unit(v)) * 255.0).round() as u8)
+    }
+}
+
 /// Every profile on this Mac that can be proofed to, sorted by name whatever its case, one
 /// per name: ColorSync's folders for the system, the machine and the user (display profiles
 /// sit in a `Displays` folder inside them), and `/Library/Printers`, where printer drivers
@@ -246,6 +297,10 @@ impl Exact {
 }
 
 impl Proof {
+    pub(crate) fn display_target(&self) -> Target {
+        self.screen.clone().unwrap_or(Target::SRGB)
+    }
+
     /// A proof through the profile in `icc`. The error is for the user to read.
     pub fn new(icc: &[u8], intent: Intent, simulate: bool) -> Result<Proof, String> {
         Proof::named(icc, intent, simulate, "Untitled profile".to_string())
@@ -261,19 +316,19 @@ impl Proof {
     /// A proof through a profile file of the pipeline's own values (which hold colours sRGB
     /// can't), shown for `screen`: what comes out is in the display's own space, ready to
     /// paint. Read it with [`Proof::shown`] and [`Proof::outside`].
-    pub fn load_for(path: &Path, intent: Intent, simulate: bool, screen: &Target) -> Result<Proof, String> {
+    pub fn load_for(path: &Path, intent: Intent, simulate: bool, black_point_compensation: bool, screen: &Target) -> Result<Proof, String> {
         let file = file_stem(path);
         let icc = std::fs::read(path).map_err(|error| format!("The profile “{file}” could not be opened: {error}."))?;
-        Proof::through(&icc, intent, simulate, file, Some(screen))
+        Proof::through(&icc, intent, simulate, black_point_compensation, file, Some(screen))
     }
 
     /// A proof that goes by `fallback` when the profile does not describe itself.
     fn named(icc: &[u8], intent: Intent, simulate: bool, fallback: String) -> Result<Proof, String> {
-        Proof::through(icc, intent, simulate, fallback, None)
+        Proof::through(icc, intent, simulate, true, fallback, None)
     }
 
     /// With a `screen`, from the pipeline's values to that display; without, sRGB to sRGB.
-    fn through(icc: &[u8], intent: Intent, simulate: bool, fallback: String, screen: Option<&Target>) -> Result<Proof, String> {
+    fn through(icc: &[u8], intent: Intent, simulate: bool, black_point_compensation: bool, fallback: String, screen: Option<&Target>) -> Result<Proof, String> {
         let device = Device::read(icc)?;
         let nodes = if screen.is_some() { WIDE_NODES } else { NODES };
         let exact = screen.and_then(|screen| {
@@ -287,7 +342,7 @@ impl Proof {
             Some(Exact { to: narrow(to), on: narrow(on) })
         });
         // (Such a destination has no paper of its own and needs no table.)
-        let (table, paper) = if exact.is_some() { (Vec::new(), [255; 3]) } else { device.table(intent, simulate, screen) };
+        let (table, paper) = if exact.is_some() { (Vec::new(), [255; 3]) } else { device.table(intent, simulate, black_point_compensation, screen) };
         Ok(Proof { table, screen: screen.cloned(), nodes, exact, paper, name: device.name.unwrap_or(fallback), space: device.space, intent, simulate })
     }
 
@@ -1012,7 +1067,7 @@ impl Device {
     }
 
     /// The proof table for an intent, and the paper's colour on screen.
-    fn table(&self, intent: Intent, simulate: bool, screen: Option<&Target>) -> (Vec<[f32; 4]>, [u8; 3]) {
+    fn table(&self, intent: Intent, simulate: bool, black_point_compensation: bool, screen: Option<&Target>) -> (Vec<[f32; 4]>, [u8; 3]) {
         // The pixels proofed are sRGB's; with a screen, over the wider range the pipeline's
         // values have (the curve mirrored below zero).
         let to_pcs = srgb_to_pcs();
@@ -1039,7 +1094,8 @@ impl Device {
             Intent::Perceptual => (self.perceptual.as_ref().unwrap_or(&self.colorimetric), self.perceptual_black()),
         };
         // The colorimetric trip is made anyway, for the gamut measure.
-        let reuse = intent == Intent::Relative || (self.perceptual.is_none() && way_black == black);
+        let way_black = if black_point_compensation { way_black } else { 0.0 };
+        let reuse = way_black == black && (intent == Intent::Relative || self.perceptual.is_none());
         // What the print makes of white and of black: the ends the display's range is fitted to.
         let (mut light, mut dark) = (self.print(way, way_black, D50), self.print(way, way_black, [0.0; 3]));
         if !(0..3).all(|i| light[i] - dark[i] > 0.05) {
@@ -1196,6 +1252,20 @@ mod tests {
     /// How far a colour's channels are from each other.
     fn spread(colour: [u8; 3]) -> i32 {
         colour.into_iter().max().unwrap_or(0) as i32 - colour.into_iter().min().unwrap_or(0) as i32
+    }
+
+    #[test]
+    fn proof_black_point_compensation_recovers_shadow_steps() {
+        let tone = Way::Tone { curve: Curve::Table(vec![0.025, 1.0]), lab: false };
+        let printer = Device { space: Space::Gray, name: None, colorimetric: tone.clone(),
+            perceptual: None, back: tone, paper: D50, modern: false };
+        let (compensated, _) = printer.table(Intent::Relative, false, true, None);
+        let (raw, _) = printer.table(Intent::Relative, false, false, None);
+        let gray = |step| (NODES * NODES + NODES + 1) * step;
+        let dark = gray(NODES / 8);
+        assert!(compensated[dark][0] > raw[dark][0] + 5.0);
+        assert_eq!(raw[dark][0], 0.0);
+        assert!((compensated[gray(NODES - 1)][0] - raw[gray(NODES - 1)][0]).abs() < 0.01);
     }
 
     #[test]

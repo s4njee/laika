@@ -30,8 +30,11 @@ fn to_photo(x: f32, y: f32) -> vec2<f32> {
     let size = G.f[1].xy;
     let rot = G.f[0].zw;
     let centre = size / 2.0;
-    let d = vec2<f32>(x, y) - centre;
-    let p = vec2<f32>(centre.x + d.x * rot.y + d.y * rot.x, centre.y - d.x * rot.x + d.y * rot.y);
+    let axes = G.f[15];
+    let view_centre = vec2<f32>(dot(abs(axes.xy), centre), dot(abs(axes.zw), centre));
+    let d = vec2<f32>(x, y) - view_centre;
+    let unturned = vec2<f32>(d.x * rot.y + d.y * rot.x, -d.x * rot.x + d.y * rot.y);
+    let p = centre + vec2<f32>(dot(axes.xy, unturned), dot(axes.zw, unturned));
     let flags = G.i[0].z;
     if (flags & PLAIN) != 0u {
         return p;

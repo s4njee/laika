@@ -23,6 +23,7 @@ use std::path::Path;
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
+use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{CFDictionary, CFDictionaryGetValue, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
@@ -59,8 +60,11 @@ pub struct CameraInfo {
     pub camera_model: Option<String>,
     /// EXIF DateTimeOriginal as written, e.g. "2026:09:28 19:00:12".
     pub date_time_original: Option<String>,
+    pub capture_time: Option<crate::capture_time::CaptureTime>,
     /// Latitude and longitude in degrees (south and west negative).
     pub gps: Option<(f64, f64)>,
+    pub gps_altitude: Option<f64>,
+    pub gps_direction: Option<f64>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -111,6 +115,7 @@ unsafe extern "C" {
     static kCGImagePropertyExifSubjectDistance: CFStringRef;
     static kCGImagePropertyExifLensModel: CFStringRef;
     static kCGImagePropertyExifDateTimeOriginal: CFStringRef;
+    static kCGImagePropertyExifOffsetTimeOriginal: CFStringRef;
     static kCGImagePropertyExifAuxDictionary: CFStringRef;
     static kCGImagePropertyExifAuxLensModel: CFStringRef;
     static kCGImagePropertyTIFFDictionary: CFStringRef;
@@ -121,6 +126,11 @@ unsafe extern "C" {
     static kCGImagePropertyGPSLatitudeRef: CFStringRef;
     static kCGImagePropertyGPSLongitude: CFStringRef;
     static kCGImagePropertyGPSLongitudeRef: CFStringRef;
+    static kCGImagePropertyGPSAltitude: CFStringRef;
+    static kCGImagePropertyGPSAltitudeRef: CFStringRef;
+    static kCGImagePropertyGPSImgDirection: CFStringRef;
+    static kCGImagePropertyGPSDateStamp: CFStringRef;
+    static kCGImagePropertyGPSTimeStamp: CFStringRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -268,6 +278,29 @@ fn open(path: &Path) -> Result<Source, String> {
     Ok(Source { src, index })
 }
 
+/// Display pixels and full dimensions for an encoded export held in memory.
+pub(crate) fn encoded_thumbnail(bytes: &[u8], edge: u32) -> Option<((u32, u32), Decoded)> {
+    let _pool = AutoreleasePool::new();
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
+    }
+    let data = CFData::from_buffer(bytes);
+    // SAFETY: the data is alive, and ImageIO's non-null result is owned.
+    let raw = unsafe { CGImageSourceCreateWithData(data.as_concrete_TypeRef(), std::ptr::null()) };
+    if raw.is_null() {
+        return None;
+    }
+    let source = Source { src: unsafe { CFType::wrap_under_create_rule(raw as CFTypeRef) }, index: 0 };
+    let (w, h, orientation) = raw_geometry(&source.properties()?)?;
+    let image = thumbnail(&source, Some(edge))?;
+    let (width, height) = (image.width(), image.height());
+    let rgb = render(&image, width, height).ok()?;
+    Some((oriented(w, h, orientation), Decoded {
+        width: width as u32, height: height as u32, rgb, linear: None,
+    }))
+}
+
 /// Look up `k` in `dict` (get rule).
 fn get(dict: &CFDictionary, k: CFStringRef) -> Option<CFType> {
     // SAFETY: valid dictionary and key; the value is borrowed, so retain it via the get rule.
@@ -393,6 +426,7 @@ pub fn camera_info(path: &Path) -> Option<CameraInfo> {
     let src = open(path).ok()?;
     let props = src.properties()?;
     let mut info = CameraInfo::default();
+    let mut offset_time = None;
     if let Some(exif) = get_dict(&props, unsafe { kCGImagePropertyExifDictionary }) {
         unsafe {
             info.iso = get_first_f64(&exif, kCGImagePropertyExifISOSpeedRatings);
@@ -403,6 +437,7 @@ pub fn camera_info(path: &Path) -> Option<CameraInfo> {
             info.subject_distance = get_f64(&exif, kCGImagePropertyExifSubjectDistance).filter(|d| d.is_finite() && *d > 0.0);
             info.lens_model = get_string(&exif, kCGImagePropertyExifLensModel);
             info.date_time_original = get_string(&exif, kCGImagePropertyExifDateTimeOriginal);
+            offset_time = get_string(&exif, kCGImagePropertyExifOffsetTimeOriginal);
         }
     }
     if info.lens_model.is_none() {
@@ -417,6 +452,7 @@ pub fn camera_info(path: &Path) -> Option<CameraInfo> {
             info.camera_model = get_string(&tiff, kCGImagePropertyTIFFModel);
         }
     }
+    let mut gps_utc = None;
     if let Some(gps) = get_dict(&props, unsafe { kCGImagePropertyGPSDictionary }) {
         unsafe {
             let signed = |value: Option<f64>, reference: Option<String>, negative: &str| {
@@ -425,8 +461,17 @@ pub fn camera_info(path: &Path) -> Option<CameraInfo> {
             let lat = signed(get_f64(&gps, kCGImagePropertyGPSLatitude), get_string(&gps, kCGImagePropertyGPSLatitudeRef), "S");
             let lon = signed(get_f64(&gps, kCGImagePropertyGPSLongitude), get_string(&gps, kCGImagePropertyGPSLongitudeRef), "W");
             info.gps = lat.zip(lon).filter(|(a, b)| a.abs() <= 90.0 && b.abs() <= 180.0 && (*a, *b) != (0.0, 0.0));
+            info.gps_altitude = get_f64(&gps, kCGImagePropertyGPSAltitude)
+                .map(|v| if get_f64(&gps, kCGImagePropertyGPSAltitudeRef) == Some(1.0) { -v } else { v });
+            info.gps_direction = get_f64(&gps, kCGImagePropertyGPSImgDirection);
+            gps_utc = get_string(&gps, kCGImagePropertyGPSDateStamp)
+                .zip(get_string(&gps, kCGImagePropertyGPSTimeStamp))
+                .and_then(|(date, time)| crate::capture_time::gps_utc(&date, &time));
         }
     }
+    info.capture_time = info.date_time_original.as_deref().and_then(|date| {
+        crate::capture_time::CaptureTime::from_exif(date, offset_time.as_deref(), gps_utc)
+    });
     Some(info)
 }
 

@@ -2,7 +2,7 @@
 //! Total Exposures.
 //!
 //! - **Copy Settings** (⌘⇧C) asks which groups to copy; **Paste** (⌘⇧V) applies only those.
-//! - **Sync Settings** (⌘⇧S) copies the chosen groups from the active photo to the rest of the
+//! - **Sync Settings** (⌥⌘⇧S) copies the chosen groups from the active photo to the rest of the
 //!   selection.
 //! - **Auto Sync** (⌥⌘⇧A) does that live: whatever changes on the active photo changes on every
 //!   selected photo.
@@ -28,6 +28,7 @@ use crate::ui::{self, palette, theme};
 /// The settings, grouped as the sync dialog offers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
+    Negative,
     WhiteBalance,
     Tone,
     ToneCurve,
@@ -45,11 +46,14 @@ pub enum Group {
     Profile,
     /// The masks and their local adjustments, as they lie on the photo they come from.
     Masks,
+    Annotations,
     Crop,
+    Location,
 }
 
 impl Group {
-    pub const ALL: [Group; 17] = [
+    pub const ALL: [Group; 20] = [
+        Group::Negative,
         Group::WhiteBalance,
         Group::Tone,
         Group::ToneCurve,
@@ -66,11 +70,14 @@ impl Group {
         Group::Calibration,
         Group::Profile,
         Group::Masks,
+        Group::Annotations,
         Group::Crop,
+        Group::Location,
     ];
 
     pub fn id(self) -> &'static str {
         match self {
+            Group::Negative => "film-negative",
             Group::WhiteBalance => "white-balance",
             Group::Tone => "tone",
             Group::ToneCurve => "tone-curve",
@@ -87,12 +94,15 @@ impl Group {
             Group::Calibration => "calibration",
             Group::Profile => "profile",
             Group::Masks => "masks",
+            Group::Annotations => "annotations",
             Group::Crop => "crop",
+            Group::Location => "location",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Group::Negative => "Film negative (stock, base and balance)",
             Group::WhiteBalance => "White balance",
             Group::Tone => "Basic tone (exposure, contrast, highlights, shadows, whites, blacks)",
             Group::ToneCurve => "Tone curve (parametric and point curves)",
@@ -109,7 +119,9 @@ impl Group {
             Group::Lens => "Lens corrections (profile, chromatic aberration, distortion, vignetting, defringe)",
             Group::Transform => "Transform (Upright as worked out, and the manual sliders)",
             Group::Masks => "Masks (brush, linear and radial, with their adjustments)",
+            Group::Annotations => "Annotations (text, shapes and placed images)",
             Group::Crop => "Crop and straighten",
+            Group::Location => "Photo location (GPS)",
         }
     }
 
@@ -129,7 +141,7 @@ impl Group {
             Group::Detail => &Param::DETAIL,
             Group::Lens => &Param::LENS,
             Group::Transform => &Param::TRANSFORM,
-            Group::Treatment | Group::Masks | Group::Crop => &[],
+            Group::Negative | Group::Treatment | Group::Masks | Group::Annotations | Group::Crop | Group::Location => &[],
         }
     }
 
@@ -142,12 +154,14 @@ impl Group {
         Group::ALL
             .into_iter()
             .filter(|g| match g {
+                Group::Negative => a.negative != b.negative,
                 Group::Treatment => a.bw != b.bw,
-                Group::Crop => a.crop != b.crop,
-                Group::Masks => a.masks != b.masks,
+                Group::Crop => a.crop != b.crop || a.orientation != b.orientation,
+                Group::Masks => a.masks != b.masks || a.cutout_background != b.cutout_background,
+                Group::Annotations => a.annotations != b.annotations,
                 Group::ToneCurve => a.curve != b.curve || g.params().iter().any(|&p| a.get(p) != b.get(p)),
                 // The panel's switch travels with the colour mix.
-                Group::ColorMixer => a.mixer_on != b.mixer_on || g.params().iter().any(|&p| a.get(p) != b.get(p)),
+                Group::ColorMixer => a.mixer_on != b.mixer_on || a.point_colours != b.point_colours || g.params().iter().any(|&p| a.get(p) != b.get(p)),
                 Group::ColorGrading => a.grade_on != b.grade_on || g.params().iter().any(|&p| a.get(p) != b.get(p)),
                 Group::Detail => a.detail_on != b.detail_on || g.params().iter().any(|&p| a.get(p) != b.get(p)),
                 Group::Lens => a.lens != b.lens || g.params().iter().any(|&p| a.get(p) != b.get(p)),
@@ -169,11 +183,12 @@ pub struct Copied {
     pub settings: Settings,
     /// The source's As-shot white (RAW), for absolute white balance.
     pub as_shot: Option<(f32, f32)>,
+    pub gps: Option<crate::geo::Gps>,
 }
 
 impl Copied {
     pub fn of(photo: &Photo) -> Self {
-        Copied { settings: photo.settings, as_shot: photo.as_shot }
+        Copied { settings: photo.settings, as_shot: photo.as_shot, gps: photo.gps() }
     }
 }
 
@@ -204,13 +219,19 @@ pub fn merge(target: &Photo, source: &Copied, groups: &[Group]) -> Settings {
                     }
                 }
             }
+            Group::Negative => out.negative = from.negative,
             Group::Treatment => out.bw = from.bw,
             // The same places on this photo, as fractions of it.
-            Group::Masks => out.masks = from.masks,
+            Group::Masks => {
+                out.masks = from.masks;
+                out.cutout_background = from.cutout_background;
+            }
+            Group::Annotations => out.annotations = from.annotations,
             Group::Crop => {
                 // The same frame, kept on this photo whatever its shape.
-                let aspect = target.photo_aspect();
-                out.crop = from.crop.fit(&crate::imaging::geometry::Warp::plain(aspect, 1.0));
+                out.orientation = from.orientation;
+                let (w, h) = from.orientation.size(target.photo_aspect(), 1.0);
+                out.crop = from.crop.fit(&crate::imaging::geometry::Warp::plain(w, h));
             }
             other => {
                 for &p in other.params() {
@@ -221,6 +242,7 @@ pub fn merge(target: &Photo, source: &Copied, groups: &[Group]) -> Settings {
                 }
                 if *other == Group::ColorMixer {
                     out.mixer_on = from.mixer_on;
+                    out.point_colours = from.point_colours;
                 }
                 if *other == Group::ColorGrading {
                     out.grade_on = from.grade_on;
@@ -349,20 +371,26 @@ impl Render for SyncPanel {
                             .id(ui::id("sync-cancel"))
                             .variant(ButtonVariant::Ghost)
                             .size(ButtonSize::Small)
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.app.update(cx, |app, cx| app.close_sync_dialog(cx)).ok();
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.app.update(cx, |app, cx| {
+                                    app.close_sync_dialog(cx);
+                                    window.focus(&app.focus, cx);
+                                }).ok();
                             })),
                     )
                     .child(
-                        Button::new(action)
+                        div().debug_selector(|| "sync-confirm".into()).child(Button::new(action)
                             .id(ui::id("sync-confirm"))
                             .variant(ButtonVariant::Default)
                             .size(ButtonSize::Small)
                             .disabled(!any)
-                            .on_click(cx.listener(|panel, _, _, cx| {
+                            .on_click(cx.listener(|panel, _, window, cx| {
                                 let (mode, groups) = (panel.mode, panel.chosen(cx));
-                                panel.app.update(cx, |app, cx| app.finish_sync_dialog(mode, groups, cx)).ok();
-                            })),
+                                panel.app.update(cx, |app, cx| {
+                                    app.finish_sync_dialog(mode, groups, cx);
+                                    window.focus(&app.focus, cx);
+                                }).ok();
+                            }))),
                     ),
             )
     }
@@ -376,7 +404,7 @@ impl Laika {
         let saved = self.db.as_ref().and_then(|db| crate::save::lock(db).meta(REMEMBERED));
         match saved {
             Some(text) => text.split(',').filter_map(Group::from_id).collect(),
-            None => Group::ALL.to_vec(),
+            None => Group::ALL.into_iter().filter(|&g| g != Group::Location).collect(),
         }
     }
 
@@ -392,9 +420,9 @@ impl Laika {
         self.open_sync_dialog(Mode::Copy, cx);
     }
 
-    /// ⌘⇧S: choose what to copy from the active photo to the rest of the selection.
+    /// ⌥⌘⇧S: choose what to copy from the active photo to the rest of the selection.
     pub fn open_sync_settings(&mut self, cx: &mut Context<Self>) {
-        if self.selected_photos().len() < 2 {
+        if self.selected_count() < 2 {
             self.show_notice("Select more than one photo to sync settings", cx);
             return;
         }
@@ -402,15 +430,16 @@ impl Laika {
     }
 
     fn open_sync_dialog(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        if self.sync_dialog.is_some() || !self.has_photos() {
+        if self.sync_dialog.is_some() || !self.has_photos() || self.photo().exif.video.is_some() {
             return;
         }
         let remembered = self.remembered_groups();
-        let count = self.selected_photos().len().saturating_sub(1);
+        let count = self.selected_count().saturating_sub(1);
         let app = cx.entity().downgrade();
         let panel = cx.new(|cx| {
             let boxes: Vec<(Group, Entity<Checkbox>)> = Group::ALL
                 .into_iter()
+                .filter(|&g| g != Group::Location || crate::map::SUPPORTED)
                 .map(|g| (g, cx.new(|_| Checkbox::new(g.label(), remembered.contains(&g)))))
                 .collect();
             let subscriptions =
@@ -460,19 +489,48 @@ impl Laika {
         self.notice_batch(n, |n| format!("Pasted settings onto {n} photos"), cx);
     }
 
+    /// Copy just the calibration, leaving each frame's develop edits in place.
+    pub(crate) fn sync_film_negative(&mut self, cx: &mut Context<Self>) {
+        if !self.has_photos() { return; }
+        let source = Copied::of(self.photo());
+        if source.settings.negative.and_then(|negative| negative.base()).is_none() {
+            return;
+        }
+        let targets: Vec<_> = self.selected_photos().into_iter().filter(|&id| id != self.selected).collect();
+        let count = self.apply_groups(&targets, &source, &[Group::Negative], "Sync film negative", cx);
+        self.show_notice(format!("Synchronized film calibration to {count} photo{}", if count == 1 { "" } else { "s" }), cx);
+    }
+
     /// Apply `groups` from `source` to `targets`, one history step each. Returns how many.
-    fn apply_groups(&mut self, targets: &[PhotoId], source: &Copied, groups: &[Group], label: &str, cx: &mut Context<Self>) -> usize {
+    fn apply_groups(&mut self, targets: &[PhotoId], source: &Copied, groups: &[Group], label: &'static str, cx: &mut Context<Self>) -> usize {
+        let before = self.capture_photos(targets, true);
+        let mut changed = Vec::new();
         for &id in targets {
+            if !self.catalog.contains(id) || self.catalog.photo(id).exif.video.is_some() {
+                continue;
+            }
             let merged = merge(self.catalog.photo(id), source, groups);
             let photo = self.catalog.photo_mut(id);
-            photo.settings = merged;
-            let key = format!("{}-{}", label.to_lowercase().replace(' ', "-"), photo.history.len());
-            photo.record(key, label, "");
+            let gps_changed = groups.contains(&Group::Location) && photo.gps() != source.gps;
+            if photo.settings == merged && !gps_changed { continue; }
+            if gps_changed {
+                photo.set_location(Some(crate::geo::Location { gps: source.gps, source: crate::geo::Provenance::Copied }));
+                photo.place_suggestion = None;
+            }
+            if photo.settings != merged {
+                photo.settings = merged;
+                let key = format!("{}-{}", label.to_lowercase().replace(' ', "-"), photo.history.len());
+                photo.record(key, label, "");
+            }
             self.dirty.insert(id);
+            changed.push(id);
         }
+        let description = if label == "Sync settings" { "sync settings" } else { "paste settings" };
+        self.record_catalog_and_photos(None, description, before, None);
+        self.auto_sync_base = self.has_photos().then(|| (self.selected, self.photo().settings));
         // Masks that find something (a sky, a subject) find it again in each photo they land on.
         if groups.contains(&Group::Masks) {
-            for &id in targets {
+            for &id in &changed {
                 self.ensure_found(id, cx);
             }
         }
@@ -480,22 +538,25 @@ impl Laika {
         self.sync_controls(cx);
         self.request_develop(cx);
         cx.notify();
-        targets.len()
+        changed.len()
     }
 
     /// ⌥⌘⇧A: Auto Sync on or off.
     pub fn toggle_auto_sync(&mut self, cx: &mut Context<Self>) {
         self.auto_sync = !self.auto_sync;
         self.auto_sync_base = None;
+        self.take_auto_sync_before();
+        self.undo_log.end_text_edit();
         let text = if self.auto_sync { "Auto Sync on: edits go to every selected photo" } else { "Auto Sync off" };
         self.show_notice(text, cx);
     }
 
     /// With Auto Sync on, copy whatever changed on the active photo since last time to the rest
     /// of the selection. Called every frame, so every way of editing (sliders, the white balance
-    /// menu, presets, the crop tool, undo) is covered.
+    /// menu, presets and the crop tool) is covered.
     pub fn run_auto_sync(&mut self, cx: &mut Context<Self>) {
-        if !self.auto_sync || !self.has_photos() || self.selection.len() < 2 {
+        let undo = self.take_auto_sync_before();
+        if !self.auto_sync || !self.has_photos() || self.photo().exif.video.is_some() || self.selection.len() < 2 {
             self.auto_sync_base = None;
             return;
         }
@@ -506,14 +567,27 @@ impl Laika {
         }
         let groups = Group::changed(&base, &now);
         let source = Copied::of(self.photo());
-        let targets: Vec<PhotoId> = self.selected_photos().into_iter().filter(|&t| t != id).collect();
-        for t in targets {
+        let targets: Vec<PhotoId> = self.selected_photos().into_iter()
+            .filter(|&t| t != id && self.catalog.photo(t).exif.video.is_none()).collect();
+        let key = self.photo().history.first().map_or_else(String::new, |step| step.key.clone());
+        let mut before = if undo.is_some() { self.capture_photos(&targets, true) } else { Vec::new() };
+        let mut changed = false;
+        for &t in &targets {
             let merged = merge(self.catalog.photo(t), &source, &groups);
             let photo = self.catalog.photo_mut(t);
             if photo.settings != merged {
                 photo.settings = merged;
-                photo.record("auto-sync", "Auto Sync", "");
+                photo.record(format!("auto-sync-{key}"), "Auto Sync", "");
                 self.dirty.insert(t);
+                changed = true;
+            }
+        }
+        if let Some((active, snapshot)) = undo.filter(|(active, _)| *active == id) {
+            if changed {
+                before.push((active, snapshot));
+                self.record_catalog_and_photos(None, "auto sync", before, Some(crate::undo::Group::AutoSync(id, key, targets)));
+            } else {
+                self.undo_log.develop_touched();
             }
         }
         cx.notify();
@@ -521,12 +595,17 @@ impl Laika {
 
     /// ⌥⇧⌘M: match the selected photos' brightness to the active one's.
     pub fn match_total_exposures(&mut self, cx: &mut Context<Self>) {
+        if !self.has_photos() || self.photo().exif.video.is_some() {
+            return;
+        }
         let reference = self.selected;
-        let targets: Vec<PhotoId> = self.selected_photos().into_iter().filter(|&t| t != reference).collect();
+        let targets: Vec<PhotoId> = self.selected_photos().into_iter()
+            .filter(|&t| t != reference && self.catalog.photo(t).exif.video.is_none()).collect();
         if targets.is_empty() {
             self.show_notice("Select the photos to match, with the one to match to active", cx);
             return;
         }
+        let before = self.capture_photos(&targets, true);
         let (mut matched, mut skipped) = (0, 0);
         for t in targets {
             match matched_exposure(self.catalog.photo(reference), self.catalog.photo(t)) {
@@ -539,6 +618,7 @@ impl Laika {
                 None => skipped += 1,
             }
         }
+        self.record_catalog_and_photos(None, "match exposures", before, None);
         self.save_now(cx);
         let note = if skipped > 0 { format!("; {skipped} without shutter, aperture and ISO left alone") } else { String::new() };
         self.show_notice(format!("Matched the exposure of {matched} photo{}{note}", if matched == 1 { "" } else { "s" }), cx);

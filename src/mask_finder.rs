@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}};
 
 use gpui_pre::Context;
 
@@ -66,6 +67,12 @@ impl Default for Finder {
 }
 
 impl Finder {
+    pub(crate) fn clear_catalog(&mut self) {
+        self.running.clear();
+        self.failed.clear();
+        self.checked = None;
+    }
+
     pub fn error(&self, stamp: &str, key: &str) -> Option<&str> {
         self.failed.get(&(stamp.to_string(), key.to_string())).map(String::as_str)
     }
@@ -155,6 +162,7 @@ impl Laika {
             Origin::Sample(_) => None,
         };
         let origin = photo.origin.clone();
+        let name = photo.name.clone();
         let mut masks = (*before.get()).clone();
         let wanted = settle(&mut masks, &stamp, file.as_deref());
         let after = MaskSet::of(masks);
@@ -174,10 +182,14 @@ impl Laika {
             }
             let (detector, depth, origin) = (self.finder.detector, self.finder.depth, origin.clone());
             let generation = self.generation;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let activity = self.start_activity("Find mask", crate::activity::Meter::Unknown(cancel.clone()), cx);
+            let name = name.clone();
             let job = cx.background_executor().spawn(async move {
                 match want {
                     Wanted::Thing(what) => {
-                        let source = load_source(&origin, Some(DETECT_EDGE))?;
+                        let edge = if what == Detect::CutoutSubject { detect::CUTOUT_EDGE } else { DETECT_EDGE };
+                        let source = load_source(&origin, Some(edge))?;
                         detector(&what, &source)
                     }
                     Wanted::Depth(path) => depth(&path).ok_or_else(|| "This photo's file has no depth map".to_string()),
@@ -186,9 +198,17 @@ impl Laika {
             cx.spawn(async move |this, cx| {
                 let result = job.await;
                 this.update(cx, |this, cx| {
-                    this.finder.running.remove(&key);
+                    let cancelled = cancel.load(Relaxed);
+                    let failures = result.as_ref().err().filter(|_| !cancelled).map(|why| {
+                        crate::activity::Failure::new(Some(id), name, why.clone())
+                    }).into_iter().collect();
+                    let summary = if cancelled { "Mask search cancelled" } else if result.is_ok() { "Mask found" } else { "Mask search failed" };
+                    this.finish_activity(activity, summary, failures, None, cx);
                     if this.generation == generation {
-                        this.found(id, key, result, cx);
+                        this.finder.running.remove(&key);
+                        if cancelled {
+                            this.finder.failed.insert(key, "Search cancelled. Use Find Again to retry.".into());
+                        } else { this.found(id, key, result, cx); }
                     }
                 })
                 .ok();
@@ -231,6 +251,11 @@ impl Laika {
         let photo = self.catalog.photo_mut(id);
         if photo.settings.masks == old {
             photo.settings.masks = new;
+        }
+        if let Some(before) = &mut photo.before_settings
+            && before.masks == old
+        {
+            Arc::make_mut(before).masks = new;
         }
         for step in &mut photo.history {
             if step.settings.masks == old {

@@ -5,7 +5,7 @@
 //! [`Warp`] says where on the photo as shot it comes from. Going from the output back to the
 //! photo, the steps are:
 //!
-//! 1. the straighten angle, about the centre of the canvas (the canvas is the photo's size);
+//! 1. the straighten angle about the canvas centre, followed by the inverse quarter turn or flip;
 //! 2. the manual transform (offset, scale, aspect, rotate, vertical and horizontal) and
 //!    Upright, as one homography;
 //! 3. lens distortion, the manual amount and then the profile's, each a change of radius
@@ -23,6 +23,7 @@
 use super::develop::{Developed, HISTOGRAM_BINS, Histogram, Param, Settings};
 use super::lensfun::Correction;
 use super::par_rows;
+use super::orientation::Orientation;
 use super::perspective::{self, IDENTITY, Mat3, Rectify};
 
 /// The largest straightening angle, either way.
@@ -44,14 +45,6 @@ impl Default for Crop {
     }
 }
 
-/// Where a point of the canvas comes from on the photo (both in pixels), for a turn alone.
-fn to_photo(x: f32, y: f32, w: f32, h: f32, (sin, cos): (f32, f32)) -> (f32, f32) {
-    let (cx, cy) = (w / 2.0, h / 2.0);
-    let (dx, dy) = (x - cx, y - cy);
-    // The inverse of a clockwise turn (y points down).
-    (cx + dx * cos + dy * sin, cy - dx * sin + dy * cos)
-}
-
 /// The focal length the manual Vertical and Horizontal sliders assume, in half-diagonals
 /// (about a 35 mm lens on full frame). It is fixed so the same slider value does the same to
 /// every photo.
@@ -70,6 +63,7 @@ const RADIUS_STEPS: usize = 3072;
 pub struct Warp {
     pub(crate) w: f32,
     pub(crate) h: f32,
+    pub(crate) orientation: Orientation,
     /// Half the diagonal, in pixels: the unit the lens and perspective maths work in.
     pub(crate) norm: f32,
     /// Corrected to uncorrected (the manual transform undone, then Upright), and back.
@@ -85,7 +79,7 @@ pub struct Warp {
     pub(crate) unradial: Vec<f32>,
     /// Red and blue against green.
     pub(crate) tca: Option<[[f32; 5]; 2]>,
-    /// Nothing but the straighten angle moves a pixel.
+    /// No lens or perspective correction moves a pixel.
     pub(crate) plain: bool,
     /// Constrain Crop, or nothing that could leave the canvas empty beyond a plain turn.
     constrain: bool,
@@ -136,6 +130,7 @@ impl Warp {
         Warp {
             w,
             h,
+            orientation: Orientation::Normal,
             norm: (w * w + h * h).sqrt().max(1.0) / 2.0,
             back: IDENTITY,
             forward: IDENTITY,
@@ -155,6 +150,7 @@ impl Warp {
     /// photo itself, used when the profile has none.
     pub fn new(settings: &Settings, correction: Option<&Correction>, fringe: Option<[[f32; 5]; 2]>, w: f32, h: f32) -> Warp {
         let mut warp = Warp::plain(w, h);
+        warp.orientation = settings.orientation;
         let (a, b) = (w / 2.0 / warp.norm, h / 2.0 / warp.norm);
         let lens = &settings.lens;
         if lens.on {
@@ -207,11 +203,35 @@ impl Warp {
     }
 
     pub fn is_plain(&self) -> bool {
+        self.plain && self.orientation == Orientation::Normal
+    }
+
+    /// Whether the image can still be tiled on its pixel grid.
+    pub fn is_unwarped(&self) -> bool {
         self.plain
     }
 
     pub fn size(&self) -> (f32, f32) {
+        self.orientation.size(self.w, self.h)
+    }
+
+    pub fn source_size(&self) -> (f32, f32) {
         (self.w, self.h)
+    }
+
+    #[inline]
+    fn unturn_canvas(&self, x: f32, y: f32, (sin, cos): (f32, f32)) -> (f32, f32) {
+        let (w, h) = self.size();
+        let (x, y) = (x - w / 2.0, y - h / 2.0);
+        let (x, y) = self.orientation.inverse().centered(x * cos + y * sin, -x * sin + y * cos);
+        (self.w / 2.0 + x, self.h / 2.0 + y)
+    }
+
+    #[inline]
+    fn turn_canvas(&self, x: f32, y: f32, (sin, cos): (f32, f32)) -> (f32, f32) {
+        let (w, h) = self.size();
+        let (x, y) = self.orientation.centered(x - self.w / 2.0, y - self.h / 2.0);
+        (w / 2.0 + x * cos - y * sin, h / 2.0 + x * sin + y * cos)
     }
 
     /// The radius as shot for a corrected radius, as a factor on it.
@@ -267,7 +287,7 @@ impl Warp {
     /// turn given as its sine and cosine.
     #[inline]
     pub fn to_photo(&self, x: f32, y: f32, rot: (f32, f32)) -> (f32, f32) {
-        let (px, py) = to_photo(x, y, self.w, self.h, rot);
+        let (px, py) = self.unturn_canvas(x, y, rot);
         if self.plain {
             return (px, py);
         }
@@ -309,7 +329,7 @@ impl Warp {
     }
 
     #[inline]
-    pub fn to_canvas_turned(&self, px: f32, py: f32, (sin, cos): (f32, f32)) -> (f32, f32) {
+    pub fn to_canvas_turned(&self, px: f32, py: f32, rot: (f32, f32)) -> (f32, f32) {
         let (cx, cy) = (self.w / 2.0, self.h / 2.0);
         let (mut x, mut y) = (px, py);
         if !self.plain {
@@ -321,14 +341,13 @@ impl Warp {
             }
             (x, y) = (cx + nx * self.norm, cy + ny * self.norm);
         }
-        let (dx, dy) = (x - cx, y - cy);
-        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+        self.turn_canvas(x, y, rot)
     }
 
     /// A canvas point (upright canvas, pixels) in the coordinates Guided Upright's lines are
     /// kept in: the photo before Upright, from its centre, in half-diagonals.
     pub fn canvas_to_guide(&self, x: f32, y: f32, angle: f32) -> (f32, f32) {
-        let (px, py) = to_photo(x, y, self.w, self.h, angle.to_radians().sin_cos());
+        let (px, py) = self.unturn_canvas(x, y, angle.to_radians().sin_cos());
         let (nx, ny) = ((px - self.w / 2.0) / self.norm, (py - self.h / 2.0) / self.norm);
         if self.projective { perspective::apply(&self.back, nx, ny) } else { (nx, ny) }
     }
@@ -337,9 +356,7 @@ impl Warp {
     pub fn guide_to_canvas(&self, gx: f32, gy: f32, angle: f32) -> (f32, f32) {
         let (nx, ny) = if self.projective { perspective::apply(&self.forward, gx, gy) } else { (gx, gy) };
         let (cx, cy) = (self.w / 2.0, self.h / 2.0);
-        let (sin, cos) = angle.to_radians().sin_cos();
-        let (dx, dy) = (nx * self.norm, ny * self.norm);
-        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+        self.turn_canvas(cx + nx * self.norm, cy + ny * self.norm, angle.to_radians().sin_cos())
     }
 
     /// The canvas point `(x, y)` shows part of the photo, rather than the empty space a turn
@@ -348,7 +365,7 @@ impl Warp {
         // Room for rounding only, whatever units the canvas is measured in: a fifth of a pixel
         // on a photo a thousand wide.
         let slack = self.w.max(self.h) * 2e-4;
-        let (px, py) = if self.constrain { self.to_photo(x, y, rot) } else { to_photo(x, y, self.w, self.h, rot) };
+        let (px, py) = if self.constrain { self.to_photo(x, y, rot) } else { self.unturn_canvas(x, y, rot) };
         px.is_finite() && py.is_finite() && px >= -slack && py >= -slack && px <= self.w + slack && py <= self.h + slack
     }
 }
@@ -595,12 +612,13 @@ fn resample<T: Copy + Into<f32>>(
     out
 }
 
-/// Where the centre of pixel `(x, y)` of a `w` × `h` photo, as `crop` and `warp` leave it,
-/// comes from on the photo itself (in pixels, a pixel's centre at its index plus a half).
+/// The source point for output pixel `(x, y)` after cropping and warping. A pixel's
+/// centre is at its index plus a half.
 /// It is the green channel's place: a chromatic aberration fix moves red and blue by less
 /// than a pixel around it.
-pub fn source_point(crop: &Crop, warp: &Warp, (w, h): (u32, u32), x: f32, y: f32) -> (f32, f32) {
-    warp.to_photo_at(crop.left * w as f32 + x + 0.5, crop.top * h as f32 + y + 0.5, crop.angle)
+pub fn source_point(crop: &Crop, warp: &Warp, x: f32, y: f32) -> (f32, f32) {
+    let (w, h) = warp.size();
+    warp.to_photo_at(crop.left * w + x + 0.5, crop.top * h + y + 0.5, crop.angle)
 }
 
 /// The photo's own light at a place on it (see [`source_point`]): `rgb` holds three values a
@@ -618,13 +636,14 @@ pub fn light_at<T: Copy + Into<f32>>(rgb: &[T], (w, h): (u32, u32), (x, y): (f32
 
 /// A brightness map as `warp` leaves it, uncropped and unturned: the photo Upright looks at.
 pub fn bend(luma: &[f32], w: usize, h: usize, warp: &Warp) -> Vec<f32> {
-    let mut out = vec![0.0f32; w * h];
-    let threads = super::cores().min(h.max(1));
-    let band = h.div_ceil(threads).max(1);
+    let (ow, oh) = warp.orientation.size(w, h);
+    let mut out = vec![0.0f32; ow * oh];
+    let threads = super::cores().min(oh.max(1));
+    let band = oh.div_ceil(threads).max(1);
     super::scope(|scope| {
-        for (i, rows) in out.chunks_mut(band * w).enumerate() {
+        for (i, rows) in out.chunks_mut(band * ow).enumerate() {
             scope.spawn(move || {
-                for (j, row) in rows.chunks_mut(w).enumerate() {
+                for (j, row) in rows.chunks_mut(ow).enumerate() {
                     let y = (i * band + j) as f32 + 0.5;
                     for (x, value) in row.iter_mut().enumerate() {
                         let (px, py) = warp.to_photo(x as f32 + 0.5, y, (0.0, 1.0));
@@ -640,8 +659,8 @@ pub fn bend(luma: &[f32], w: usize, h: usize, warp: &Warp) -> Vec<f32> {
 /// Apply the geometry to a developed photo: bend, turn and cut out the crop's rectangle.
 /// The histogram is counted again over what's left.
 pub fn apply(developed: &Developed, crop: &Crop, warp: &Warp) -> Developed {
-    let (w, h) = (developed.width as f32, developed.height as f32);
-    let (ow, oh) = crop.output_size(developed.width, developed.height);
+    let (w, h) = warp.size();
+    let (ow, oh) = crop.output_size(w as u32, h as u32);
     let rot = crop.angle.to_radians().sin_cos();
     let src = &developed.bgra;
     let size = (developed.width as usize, developed.height as usize);
@@ -710,8 +729,8 @@ pub(crate) fn histogram_of(bgra: &[u8]) -> Histogram {
 
 /// [`apply`] for a 16-bit RGB photo (export).
 pub fn apply16(developed: &super::develop::Developed16, crop: &Crop, warp: &Warp) -> super::develop::Developed16 {
-    let (w, h) = (developed.width as f32, developed.height as f32);
-    let (ow, oh) = crop.output_size(developed.width, developed.height);
+    let (w, h) = warp.size();
+    let (ow, oh) = crop.output_size(w as u32, h as u32);
     let rot = crop.angle.to_radians().sin_cos();
     let size = (developed.width as usize, developed.height as usize);
     let src = &developed.rgb;
@@ -746,62 +765,9 @@ pub fn apply16(developed: &super::develop::Developed16, crop: &Crop, warp: &Warp
     super::develop::Developed16 { width: ow, height: oh, rgb: out }
 }
 
-/// Auto straighten: the angle that levels the photo's dominant near-horizontal or near-vertical
-/// lines (a horizon, buildings), or `None` when there's no clear one. Looks within ±15°.
+/// The clockwise correction that levels the lines visible after lens and perspective edits.
 pub fn auto_straighten(luma: &[f32], w: usize, h: usize) -> Option<f32> {
-    const RANGE: f32 = 15.0;
-    const BINS: usize = 301; // 0.1° steps
-    // A light blur first: an edge only a pixel or two wide otherwise reads as a staircase.
-    let smooth = super::blur(luma, w, h, 2);
-    let at = |x: usize, y: usize| smooth[y * w + x];
-    // Sobel gradients, and the direction of the edge each runs across, as a tilt from level or
-    // plumb.
-    let mut edges = Vec::new();
-    let mut strongest = 0.0f32;
-    for y in 1..h.saturating_sub(1) {
-        for x in 1..w.saturating_sub(1) {
-            let gx = (at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1))
-                - (at(x - 1, y - 1) + 2.0 * at(x - 1, y) + at(x - 1, y + 1));
-            let gy = (at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1))
-                - (at(x - 1, y - 1) + 2.0 * at(x, y - 1) + at(x + 1, y - 1));
-            let m = gx * gx + gy * gy;
-            if m < 0.01 {
-                continue;
-            }
-            let edge = gy.atan2(gx).to_degrees() + 90.0;
-            let tilt = (edge + 45.0).rem_euclid(90.0) - 45.0;
-            if tilt.abs() <= RANGE {
-                strongest = strongest.max(m);
-                edges.push((tilt, m));
-            }
-        }
-    }
-    // Only strong edges vote: where an edge fades into flat tone the stencil reads it as more
-    // level than it is.
-    let floor = strongest * 0.25;
-    let mut votes = vec![0.0f32; BINS];
-    for &(tilt, m) in edges.iter().filter(|e| e.1 >= floor) {
-        votes[(((tilt + RANGE) * 10.0).round() as usize).min(BINS - 1)] += m;
-    }
-    let total: f32 = votes.iter().sum();
-    if total <= 0.0 {
-        return None;
-    }
-    // Smooth over ±0.3°, take the strongest direction, then refine it with the weighted mean
-    // of the votes within a degree of it.
-    let smoothed: Vec<f32> = (0..BINS)
-        .map(|i| (i.saturating_sub(3)..(i + 4).min(BINS)).map(|j| votes[j]).sum())
-        .collect();
-    let (best, &peak) = smoothed.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
-    let mean = smoothed.iter().sum::<f32>() / BINS as f32;
-    if peak < mean * 4.0 {
-        return None;
-    }
-    let window = best.saturating_sub(10)..(best + 11).min(BINS);
-    let weight: f32 = votes[window.clone()].iter().sum();
-    let tilt = window.map(|i| (i as f32 / 10.0 - RANGE) * votes[i]).sum::<f32>() / weight.max(1e-6);
-    // An edge tilted clockwise (down to the right) is levelled by turning anticlockwise.
-    Some(-tilt)
+    perspective::upright(perspective::Mode::Level, luma, w, h, None).map(|fit| fit.roll)
 }
 
 #[cfg(test)]

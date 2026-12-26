@@ -1,10 +1,10 @@
-//! Exported files through ImageIO, and watermark text through Core Text.
+//! Exported files through ImageIO.
 
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
 
-use core_foundation::array::CFArray;
+use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::data::{CFData, CFDataRef};
 use core_foundation::dictionary::{
@@ -16,6 +16,7 @@ use core_foundation::string::{CFString, CFStringRef};
 use core_foundation::url::{CFURL, CFURLRef};
 use core_graphics::color_space::{CGColorSpace, kCGColorSpaceAdobeRGB1998, kCGColorSpaceDisplayP3, kCGColorSpaceROMMRGB, kCGColorSpaceSRGB};
 use core_graphics::data_provider::CGDataProvider;
+use core_graphics::base::kCGImageAlphaPremultipliedLast;
 use core_graphics::image::CGImage;
 
 use super::{CatalogFields, Encoding, Format, MetadataOptions, MetadataScope, embed_jpeg_icc};
@@ -30,8 +31,10 @@ unsafe extern "C" {
     fn CGImageSourceGetPrimaryImageIndex(source: SourceRef) -> usize;
     fn CGImageSourceCopyPropertiesAtIndex(source: SourceRef, index: usize, options: CFDictionaryRef) -> CFDictionaryRef;
     fn CGImageDestinationCreateWithData(data: CFTypeRef, kind: CFStringRef, count: usize, options: CFDictionaryRef) -> DestinationRef;
+    fn CGImageDestinationAddImageAndMetadata(dest: DestinationRef, image: *const c_void, metadata: *const c_void, options: CFDictionaryRef);
     fn CGImageDestinationAddImage(dest: DestinationRef, image: *const c_void, properties: CFDictionaryRef);
     fn CGImageDestinationFinalize(dest: DestinationRef) -> bool;
+    fn CGImageDestinationCopyTypeIdentifiers() -> CFArrayRef;
 
     static kCGImageDestinationLossyCompressionQuality: CFStringRef;
     static kCGImagePropertyOrientation: CFStringRef;
@@ -39,6 +42,14 @@ unsafe extern "C" {
     static kCGImagePropertyExifAuxDictionary: CFStringRef;
     static kCGImagePropertyTIFFDictionary: CFStringRef;
     static kCGImagePropertyGPSDictionary: CFStringRef;
+    static kCGImagePropertyGPSLatitude: CFStringRef;
+    static kCGImagePropertyGPSLatitudeRef: CFStringRef;
+    static kCGImagePropertyGPSLongitude: CFStringRef;
+    static kCGImagePropertyGPSLongitudeRef: CFStringRef;
+    static kCGImagePropertyGPSAltitude: CFStringRef;
+    static kCGImagePropertyGPSAltitudeRef: CFStringRef;
+    static kCGImagePropertyGPSImgDirection: CFStringRef;
+    static kCGImagePropertyGPSImgDirectionRef: CFStringRef;
     static kCGImagePropertyIPTCDictionary: CFStringRef;
     static kCGImagePropertyTIFFOrientation: CFStringRef;
     static kCGImagePropertyTIFFMake: CFStringRef;
@@ -57,6 +68,14 @@ unsafe extern "C" {
     static kCGImagePropertyIPTCStarRating: CFStringRef;
     static kCGImagePropertyIPTCCopyrightNotice: CFStringRef;
     static kCGImagePropertyIPTCByline: CFStringRef;
+    static kCGImagePropertyIPTCBylineTitle: CFStringRef;
+    static kCGImagePropertyIPTCCreatorContactInfo: CFStringRef;
+    static kCGImagePropertyIPTCHeadline: CFStringRef;
+    static kCGImagePropertyIPTCCredit: CFStringRef;
+    static kCGImagePropertyIPTCSource: CFStringRef;
+    static kCGImagePropertyIPTCWriterEditor: CFStringRef;
+    static kCGImagePropertyIPTCOriginalTransmissionReference: CFStringRef;
+    static kCGImagePropertyIPTCSpecialInstructions: CFStringRef;
     static kCGImagePropertyIPTCCity: CFStringRef;
     static kCGImagePropertyIPTCSubLocation: CFStringRef;
     static kCGImagePropertyIPTCProvinceState: CFStringRef;
@@ -74,7 +93,35 @@ fn uti(format: Format) -> &'static str {
         Format::Jpeg => "public.jpeg",
         Format::Png => "public.png",
         Format::Tiff => "public.tiff",
+        Format::Heic => "public.heic",
+        Format::WebP | Format::Avif | Format::Jxl => unreachable!("format uses a separate encoder"),
     }
+}
+
+pub(super) fn heic_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // SAFETY: ImageIO returns an owned array of CFStrings.
+        let types = unsafe {
+            let list = CGImageDestinationCopyTypeIdentifiers();
+            if list.is_null() {
+                return false;
+            }
+            CFArray::<CFString>::wrap_under_create_rule(list)
+        };
+        let heic = CFString::new(uti(Format::Heic));
+        if !types.iter().any(|kind| *kind == heic) {
+            return false;
+        }
+        // Some systems identify the destination but cannot start an HEVC encoder.
+        let options = Encoding {
+            format: Format::Heic, quality: 0.75, lossless: false, sixteen_bit: false,
+            space: ColorSpace::Srgb, source: None,
+            metadata: MetadataOptions { scope: MetadataScope::None, strip_location: false, strip_personal: false },
+            fields: CatalogFields::default(),
+        };
+        objc2::rc::autoreleasepool(|_| encode(&Rgb16::new(128, 128), &options).is_ok())
+    })
 }
 
 fn get(dict: CFDictionaryRef, k: CFStringRef) -> Option<CFType> {
@@ -133,6 +180,12 @@ fn source_properties(path: &Path) -> Option<CFDictionary> {
 /// already turned).
 fn export_properties(source: Option<&Path>, options: &MetadataOptions, fields: &CatalogFields, quality: Option<f32>) -> CFDictionary {
     let out = Mutable::empty();
+    if let Some(q) = quality {
+        out.set(unsafe { kCGImageDestinationLossyCompressionQuality }, CFNumber::from(q as f64).as_CFTypeRef());
+    }
+    if options.scope == MetadataScope::None {
+        return out.into_dictionary();
+    }
     let props = source.and_then(source_properties);
     let sub = |k: CFStringRef| -> Option<Mutable> {
         let props = props.as_ref()?;
@@ -151,6 +204,36 @@ fn export_properties(source: Option<&Path>, options: &MetadataOptions, fields: &
         let one = CFNumber::from(1i32);
         tiff.set(kCGImagePropertyTIFFOrientation, one.as_CFTypeRef());
         tiff.set(kCGImagePropertyTIFFSoftware, CFString::new("Laika").as_CFTypeRef());
+        // ImageIO also carries legacy IPTC and TIFF properties. Update their values with
+        // catalog overrides so an old property cannot revive a cleared XMP field.
+        use crate::photo_metadata::Field;
+        for (field, key) in [
+            (Field::Copyright, kCGImagePropertyIPTCCopyrightNotice),
+            (Field::Headline, kCGImagePropertyIPTCHeadline),
+            (Field::CreatorJobTitle, kCGImagePropertyIPTCBylineTitle),
+            (Field::DescriptionWriter, kCGImagePropertyIPTCWriterEditor),
+            (Field::Credit, kCGImagePropertyIPTCCredit),
+            (Field::Source, kCGImagePropertyIPTCSource),
+            (Field::Sublocation, kCGImagePropertyIPTCSubLocation),
+            (Field::City, kCGImagePropertyIPTCCity),
+            (Field::Region, kCGImagePropertyIPTCProvinceState),
+            (Field::Country, kCGImagePropertyIPTCCountryPrimaryLocationName),
+            (Field::CountryCode, kCGImagePropertyIPTCCountryPrimaryLocationCode),
+            (Field::JobId, kCGImagePropertyIPTCOriginalTransmissionReference),
+            (Field::Instructions, kCGImagePropertyIPTCSpecialInstructions),
+        ] {
+            if let Some(value) = fields.details.get(field) {
+                iptc.set(key, CFString::new(value).as_CFTypeRef());
+            }
+        }
+        if let Some(value) = fields.details.get(Field::Copyright) {
+            tiff.set(kCGImagePropertyTIFFCopyright, CFString::new(value).as_CFTypeRef());
+        }
+        if let Some(value) = fields.details.get(Field::Creator) {
+            let names: Vec<_> = value.lines().map(CFString::new).collect();
+            iptc.set(kCGImagePropertyIPTCByline, CFArray::from_CFTypes(&names).as_CFTypeRef());
+            tiff.set(kCGImagePropertyTIFFArtist, CFString::new(value.lines().next().unwrap_or_default()).as_CFTypeRef());
+        }
         match options.scope {
             MetadataScope::All => {
                 if let Some(exif) = &exif {
@@ -172,7 +255,7 @@ fn export_properties(source: Option<&Path>, options: &MetadataOptions, fields: &
                 tiff.remove(kCGImagePropertyTIFFMake);
                 tiff.remove(kCGImagePropertyTIFFModel);
             }
-            MetadataScope::CopyrightOnly => {}
+            MetadataScope::CopyrightOnly | MetadataScope::None => {}
         }
         if options.scope == MetadataScope::CopyrightOnly {
             let copyright = Mutable::empty();
@@ -187,10 +270,27 @@ fn export_properties(source: Option<&Path>, options: &MetadataOptions, fields: &
             }
             out.set(kCGImagePropertyIPTCDictionary, notice.0 as CFTypeRef);
         } else {
-            if !options.strip_location
-                && let Some(gps) = &gps
-            {
-                out.set(kCGImagePropertyGPSDictionary, gps.0 as CFTypeRef);
+            if !options.strip_location {
+                if let Some(edit) = fields.location {
+                    if let Some(at) = edit.gps {
+                        let gps = Mutable::empty();
+                        gps.set(kCGImagePropertyGPSLatitude, CFNumber::from(at.lat.abs()).as_CFTypeRef());
+                        gps.set(kCGImagePropertyGPSLongitude, CFNumber::from(at.lon.abs()).as_CFTypeRef());
+                        gps.set(kCGImagePropertyGPSLatitudeRef, CFString::new(if at.lat < 0.0 { "S" } else { "N" }).as_CFTypeRef());
+                        gps.set(kCGImagePropertyGPSLongitudeRef, CFString::new(if at.lon < 0.0 { "W" } else { "E" }).as_CFTypeRef());
+                        if let Some(alt) = at.altitude {
+                            gps.set(kCGImagePropertyGPSAltitude, CFNumber::from(alt.abs()).as_CFTypeRef());
+                            gps.set(kCGImagePropertyGPSAltitudeRef, CFNumber::from(i32::from(alt < 0.0)).as_CFTypeRef());
+                        }
+                        if let Some(direction) = at.direction {
+                            gps.set(kCGImagePropertyGPSImgDirection, CFNumber::from(direction).as_CFTypeRef());
+                            gps.set(kCGImagePropertyGPSImgDirectionRef, CFString::new("T").as_CFTypeRef());
+                        }
+                        out.set(kCGImagePropertyGPSDictionary, gps.0 as CFTypeRef);
+                    }
+                } else if let Some(gps) = &gps {
+                    out.set(kCGImagePropertyGPSDictionary, gps.0 as CFTypeRef);
+                }
             }
             if options.strip_location {
                 for k in [
@@ -214,6 +314,9 @@ fn export_properties(source: Option<&Path>, options: &MetadataOptions, fields: &
                 out.remove(kCGImagePropertyExifAuxDictionary);
                 tiff.remove(kCGImagePropertyTIFFArtist);
                 iptc.remove(kCGImagePropertyIPTCByline);
+                iptc.remove(kCGImagePropertyIPTCBylineTitle);
+                iptc.remove(kCGImagePropertyIPTCWriterEditor);
+                iptc.remove(kCGImagePropertyIPTCCreatorContactInfo);
             }
             // The catalog's own description of the photo.
             if !fields.title.is_empty() {
@@ -222,8 +325,11 @@ fn export_properties(source: Option<&Path>, options: &MetadataOptions, fields: &
             if !fields.caption.is_empty() {
                 iptc.set(kCGImagePropertyIPTCCaptionAbstract, CFString::new(&fields.caption).as_CFTypeRef());
             }
-            if !fields.keywords.is_empty() {
-                let words: Vec<CFString> = fields.keywords.iter().map(|k| CFString::new(k)).collect();
+            if fields.keywords.is_empty() && fields.keywords_authoritative {
+                iptc.remove(kCGImagePropertyIPTCKeywords);
+            } else if !fields.keywords.is_empty() {
+                let words: Vec<CFString> = crate::keywords::metadata_terms(&fields.keywords, fields.keyword_style)
+                    .iter().map(|k| CFString::new(k)).collect();
                 iptc.set(kCGImagePropertyIPTCKeywords, CFArray::from_CFTypes(&words).as_CFTypeRef());
             }
             if fields.rating > 0 {
@@ -233,9 +339,6 @@ fn export_properties(source: Option<&Path>, options: &MetadataOptions, fields: &
             out.set(kCGImagePropertyIPTCDictionary, iptc.0 as CFTypeRef);
         }
         out.set(kCGImagePropertyOrientation, one.as_CFTypeRef());
-        if let Some(q) = quality {
-            out.set(kCGImageDestinationLossyCompressionQuality, CFNumber::from(q as f64).as_CFTypeRef());
-        }
         // The sub-dictionaries were copied in (retained); release ours.
         for m in [exif, gps, aux].into_iter().flatten().chain([iptc, tiff]) {
             drop(m.into_dictionary());
@@ -257,20 +360,23 @@ fn color_space(space: ColorSpace) -> Result<CGColorSpace, String> {
 }
 
 pub fn encode(image: &Rgb16, e: &Encoding) -> Result<Vec<u8>, String> {
+    encode_with_alpha(image, e, None)
+}
+
+pub(super) fn encode_with_alpha(image: &Rgb16, e: &Encoding, alpha: Option<&[u16]>) -> Result<Vec<u8>, String> {
     let (w, h) = image.dimensions();
     let deep = e.sixteen_bit && e.format.allows_16_bit();
-    let bytes: Vec<u8> = if deep {
-        image.as_raw().iter().flat_map(|v| v.to_le_bytes()).collect()
-    } else {
-        image.as_raw().iter().map(|&v| ((v as u32 * 255 + 32767) / 65535) as u8).collect()
-    };
-    let (bpc, bpp, row) = if deep { (16, 48, w as usize * 6) } else { (8, 24, w as usize * 3) };
+    let bytes = super::samples(image, alpha, deep, true, u16::to_le_bytes);
+    let channels = if alpha.is_some() { 4 } else { 3 };
+    let bpc = if deep { 16 } else { 8 };
+    let bpp = bpc * channels;
     // 16-bit samples are little-endian; 8-bit need no order.
-    let info = if deep { 1 << 12 } else { 0 };
+    let order = if deep { 1 << 12 } else { 0 };
+    let info = order | if alpha.is_some() { kCGImageAlphaPremultipliedLast } else { 0 };
     let provider = CGDataProvider::from_buffer(Arc::new(bytes));
     let space = color_space(e.space)?;
-    let cg = CGImage::new(w as usize, h as usize, bpc, bpp, row, &space, info, &provider, false, 0);
-    let quality = (e.format == Format::Jpeg).then_some(e.quality.clamp(0.0, 1.0));
+    let cg = CGImage::new(w as usize, h as usize, bpc, bpp, w as usize * bpp / 8, &space, info, &provider, false, 0);
+    let quality = matches!(e.format, Format::Jpeg | Format::Heic).then_some(e.quality.clamp(0.0, 1.0));
     let properties = export_properties(e.source, &e.metadata, &e.fields, quality);
     unsafe {
         let data = CFType::wrap_under_create_rule(core_foundation::data::CFDataCreateMutable(std::ptr::null(), 0) as CFTypeRef);
@@ -284,7 +390,31 @@ pub fn encode(image: &Rgb16, e: &Encoding) -> Result<Vec<u8>, String> {
             return Err("ImageIO can't write this format".into());
         }
         let dest = CFType::wrap_under_create_rule(dest as CFTypeRef);
-        CGImageDestinationAddImage(dest.as_CFTypeRef(), foreign_types::ForeignType::as_ptr(&cg) as *const c_void, properties.as_concrete_TypeRef());
+        let image = foreign_types::ForeignType::as_ptr(&cg) as *const c_void;
+        let source = e.source.filter(|_| e.metadata.scope != MetadataScope::None)
+            .and_then(|path| crate::metadata::read_packet(path).ok()).unwrap_or_default();
+        let details = e.fields.details.for_export(&source, &e.metadata);
+        let include_description = matches!(e.metadata.scope, MetadataScope::All | MetadataScope::AllExceptCamera);
+        let hierarchical = include_description && e.fields.keywords.iter().any(|word| word.contains('|'));
+        if hierarchical || !details.is_empty() {
+            let mut packet = crate::imaging::xmp::Xmp::new();
+            details.write_xmp(&mut packet);
+            if include_description {
+                super::set_keyword_metadata(&mut packet, &e.fields.keywords, e.fields.keyword_style);
+                if !e.fields.title.is_empty() {
+                    packet.set_text("dc:title", &e.fields.title);
+                }
+                if !e.fields.caption.is_empty() {
+                    packet.set_text("dc:description", &e.fields.caption);
+                }
+                if e.fields.rating > 0 {
+                    packet.set("xmp:Rating", &e.fields.rating.to_string());
+                }
+            }
+            CGImageDestinationAddImageAndMetadata(dest.as_CFTypeRef(), image, packet.ptr(), properties.as_concrete_TypeRef());
+        } else {
+            CGImageDestinationAddImage(dest.as_CFTypeRef(), image, properties.as_concrete_TypeRef());
+        }
         if !CGImageDestinationFinalize(dest.as_CFTypeRef()) {
             return Err("ImageIO couldn't finish the file".into());
         }
@@ -301,41 +431,6 @@ pub fn encode(image: &Rgb16, e: &Encoding) -> Result<Vec<u8>, String> {
         }
         Ok(bytes)
     }
-}
-
-pub fn render_text(text: &str, size: f32) -> image::RgbaImage {
-    use core_foundation::attributed_string::CFMutableAttributedString;
-    use core_foundation::base::CFRange;
-    use core_graphics::base::kCGImageAlphaPremultipliedLast;
-    use core_graphics::context::CGContext;
-    use core_text::line::CTLine;
-    use core_text::string_attributes::{kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
-
-    let font = core_text::font::new_from_name("Helvetica Neue", size as f64)
-        .or_else(|_| core_text::font::new_from_name("Helvetica", size as f64))
-        .expect("a system font");
-    let mut string = CFMutableAttributedString::new();
-    string.replace_str(&CFString::new(text), CFRange::init(0, 0));
-    let range = CFRange::init(0, string.char_len());
-    unsafe {
-        string.set_attribute(range, kCTFontAttributeName, &font);
-        string.set_attribute(range, kCTForegroundColorFromContextAttributeName, &core_foundation::boolean::CFBoolean::true_value());
-    }
-    let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
-    let bounds = line.get_typographic_bounds();
-    let (w, h) = ((bounds.width.ceil() as usize + 4).max(1), ((bounds.ascent + bounds.descent).ceil() as usize + 4).max(1));
-    let space = CGColorSpace::create_device_rgb();
-    let mut context = CGContext::create_bitmap_context(None, w, h, 8, w * 4, &space, kCGImageAlphaPremultipliedLast);
-    context.set_rgb_fill_color(1.0, 1.0, 1.0, 1.0);
-    context.set_should_antialias(true);
-    context.set_text_position(2.0, bounds.descent + 2.0);
-    line.draw(&context);
-    // Premultiplied white: alpha equals each colour channel, so un-premultiply to white.
-    let pixels = context.data().to_vec();
-    image::RgbaImage::from_fn(w as u32, h as u32, |x, y| {
-        let a = pixels[(y as usize * w + x as usize) * 4 + 3];
-        image::Rgba([255, 255, 255, a])
-    })
 }
 
 #[cfg(test)]
@@ -364,7 +459,7 @@ mod tests {
         assert!(ok.success());
         let img = Rgb16::from_pixel(64, 48, Rgb([40000, 30000, 20000]));
         let fields = CatalogFields { title: "Lagoon".into(), keywords: vec!["ice".into()], rating: 4, ..Default::default() };
-        let jpeg = encode(&img, &Encoding { format: Format::Jpeg, quality: 0.8, sixteen_bit: false, space: ColorSpace::Srgb, source: Some(&source), metadata: options(), fields: fields.clone() }).unwrap();
+        let jpeg = encode(&img, &Encoding { format: Format::Jpeg, quality: 0.8, lossless: false, sixteen_bit: false, space: ColorSpace::Srgb, source: Some(&source), metadata: options(), fields: fields.clone() }).unwrap();
         let out = dir.join("out.jpg");
         std::fs::write(&out, jpeg).unwrap();
         let tags = String::from_utf8(
@@ -374,7 +469,7 @@ mod tests {
         println!("{tags}");
         assert!(!tags.contains("GPSLatitude") && !tags.contains("12345"), "{tags}");
         assert!(tags.contains("2026:09:28") && tags.contains("Lagoon") && tags.contains("sRGB"), "{tags}");
-        let tiff = encode(&img, &Encoding { format: Format::Tiff, quality: 1.0, sixteen_bit: true, space: ColorSpace::AdobeRgb, source: Some(&source), metadata: options(), fields }).unwrap();
+        let tiff = encode(&img, &Encoding { format: Format::Tiff, quality: 1.0, lossless: false, sixteen_bit: true, space: ColorSpace::AdobeRgb, source: Some(&source), metadata: options(), fields }).unwrap();
         let out = dir.join("out.tif");
         std::fs::write(&out, tiff).unwrap();
         let tags = String::from_utf8(std::process::Command::new("exiftool").args(["-s", "-BitsPerSample", "-ProfileDescription"]).arg(&out).output().unwrap().stdout).unwrap();
@@ -385,7 +480,7 @@ mod tests {
 
     #[test]
     fn text_renders() {
-        let mark = render_text("© Laika", 40.0);
+        let mark = super::super::render_text("© Laika", 40.0).unwrap();
         assert!(mark.width() > 100 && mark.height() >= 40);
         assert!(mark.pixels().any(|p| p[3] > 200) && mark.pixels().any(|p| p[3] == 0));
     }

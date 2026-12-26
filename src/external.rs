@@ -50,7 +50,7 @@ impl Editor {
     /// The program and arguments that open `files` in this editor.
     pub fn command_line(&self, files: &[PathBuf]) -> (PathBuf, Vec<OsString>) {
         let files = files.iter().map(|f| f.clone().into_os_string());
-        if self.is_app() {
+        if cfg!(target_os = "macos") && self.is_app() {
             let args = [OsString::from("-a"), self.path.clone().into_os_string()].into_iter().chain(files).collect();
             (PathBuf::from("/usr/bin/open"), args)
         } else {
@@ -66,7 +66,10 @@ impl Editor {
             .args(args)
             .stdin(std::process::Stdio::null())
             .spawn()
-            .map_err(|e| format!("Couldn't open {}: {e}", self.name))?;
+            .map_err(|error| {
+                log::warn!("Couldn't launch {}: {error}", program.display());
+                error.to_string()
+            })?;
         // Collect it when it ends, so it doesn't linger as a zombie.
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -113,13 +116,102 @@ pub fn installed() -> Vec<Editor> {
     let mut folders = vec![PathBuf::from("/Applications")];
     folders.extend(home.map(|h| h.join("Applications")));
     folders.push(PathBuf::from("/System/Applications"));
-    let mut editors: Vec<Editor> = std::env::var_os("LAIKA_EDITOR").and_then(|p| Editor::at(Path::new(&p))).into_iter().collect();
+    let mut editors: Vec<Editor> = override_editor().into_iter().collect();
     for editor in known_in(&folders) {
         if !editors.iter().any(|e| e.path == editor.path) {
             editors.push(editor);
         }
     }
     editors
+}
+
+pub(crate) fn override_editor() -> Option<Editor> {
+    let path = crate::runtime_options::EnvSwitch::Editor.path()?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !launchable(&path) {
+        return None;
+    }
+    Editor::at(&path)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn launchable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if cfg!(target_os = "macos") && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("app")) {
+        return path.is_dir();
+    }
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// A named, reusable rendering and handoff to an external application.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EditorPreset {
+    pub id: u64,
+    pub name: String,
+    pub application: PathBuf,
+    pub format: HandoffFormat,
+    pub sixteen_bit: bool,
+    pub space: ColorSpace,
+    pub long_edge: Option<u32>,
+    pub suffix: String,
+    pub stack: bool,
+    pub shortcut: Option<crate::shortcuts::Binding>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HandoffFormat {
+    Tiff,
+    Png,
+    Jpeg,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl HandoffFormat {
+    pub const ALL: [Self; 3] = [Self::Tiff, Self::Png, Self::Jpeg];
+
+    pub fn file_type(self) -> crate::export::FileType {
+        use crate::export::FileType;
+        match self {
+            Self::Tiff => FileType::Tiff,
+            Self::Png => FileType::Png,
+            Self::Jpeg => FileType::Jpeg,
+        }
+    }
+
+    pub fn supports_sixteen_bit(self) -> bool {
+        self != Self::Jpeg
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) const MAX_HANDOFF_EDGE: u32 = 65_535;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl EditorPreset {
+    pub fn valid(&self) -> bool {
+        self.id > 0
+            && !self.name.trim().is_empty()
+            && !self.name.chars().any(char::is_control)
+            && self.application.is_absolute()
+            && (!self.sixteen_bit || self.format.supports_sixteen_bit())
+            && self.long_edge.is_none_or(|px| (1..=MAX_HANDOFF_EDGE).contains(&px))
+            && !self.suffix.chars().any(|c| c.is_control() || matches!(c, '/' | ':' | '\\'))
+            && self.shortcut.as_ref().is_none_or(crate::shortcuts::Binding::valid)
+    }
+
+    pub fn settings(&self) -> crate::export::ExportSettings {
+        crate::export::ExportSettings {
+            file_type: self.format.file_type(),
+            color_space: self.space,
+            sixteen_bit: self.sixteen_bit,
+            resize: self.long_edge.map(crate::imaging::output::Resize::LongEdge),
+            ..Default::default()
+        }
+    }
 }
 
 /// What of a photo goes to the editor.
@@ -191,9 +283,9 @@ impl Options {
 /// A photo's own file can be opened (or copied) for editing unless it is a RAW, which no
 /// editor saves back.
 pub fn file_is_editable(path: &Path) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_family = "wasm"))]
     let raw = crate::imaging::raw::is_raw(path);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_family = "wasm")]
     let raw = false;
     !raw
 }
@@ -201,15 +293,19 @@ pub fn file_is_editable(path: &Path) -> bool {
 /// Where the edit of `original` goes: beside it as `name-Edit.ext`, then `name-Edit-2.ext`
 /// and so on (Lightroom's names), skipping every name `taken` says is in use.
 pub fn edit_path(original: &Path, extension: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    handoff_path(original, extension, "-Edit", taken)
+}
+
+pub(crate) fn handoff_path(original: &Path, extension: &str, suffix: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let stem = original.file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
     // An edit of an edit is the next edit of the same photo, not "-Edit-Edit".
-    let base = match stem.rsplit_once("-Edit") {
-        Some((base, rest)) if !base.is_empty() && (rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| n.parse::<u32>().is_ok())) => base.to_string(),
+    let base = match stem.rsplit_once(suffix) {
+        Some((base, rest)) if !suffix.is_empty() && !base.is_empty() && (rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| n.parse::<u32>().is_ok())) => base.to_string(),
         _ => stem,
     };
     let dir = original.parent().unwrap_or(Path::new("."));
     (1u32..)
-        .map(|n| if n == 1 { format!("{base}-Edit.{extension}") } else { format!("{base}-Edit-{n}.{extension}") })
+        .map(|n| if n == 1 { format!("{base}{suffix}.{extension}") } else { format!("{base}{suffix}-{n}.{extension}") })
         .map(|name| dir.join(name))
         .find(|path| !taken(path))
         .expect("a free name")
@@ -457,8 +553,13 @@ mod tests {
         let editor = Editor::at(&app).unwrap();
         assert_eq!(editor.name, "Pixelmator Pro");
         let (program, args) = editor.command_line(&files);
-        assert_eq!(program, Path::new("/usr/bin/open"));
-        assert_eq!(args, ["-a".into(), app.clone().into_os_string(), "/p/a-Edit.tif".into(), "/p/b-Edit.tif".into()] as [OsString; 4]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(program, Path::new("/usr/bin/open"));
+            assert_eq!(args, ["-a".into(), app.clone().into_os_string(), "/p/a-Edit.tif".into(), "/p/b-Edit.tif".into()] as [OsString; 4]);
+        } else {
+            assert_eq!(program, app);
+            assert_eq!(args, files.iter().map(|file| file.as_os_str()).collect::<Vec<_>>());
+        }
 
         let command = Editor::at(&script).unwrap();
         assert!(!command.is_app() && command.name == "retouch");

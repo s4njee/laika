@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use gpui_pre::Context;
 use sha2::{Digest, Sha256};
 
-use crate::app::{Laika, format_unix, today};
+use crate::app::{Laika, today};
+use crate::capture_time::CaptureTime;
 use crate::catalog::{Flag, Origin, Photo, PhotoId, Source};
 use crate::imaging::exif::{self, Shot};
 use crate::imaging::{Settings, decode};
@@ -32,6 +33,7 @@ struct Taken {
     full: (u32, u32),
     size: u64,
     hash: String,
+    as_shot: Option<(f32, f32)>,
     /// What its EXIF says of the shot, when it has any.
     shot: Option<Shot>,
 }
@@ -47,8 +49,9 @@ fn take(file: &Handed, proxies: &Proxies) -> Result<Taken, String> {
     // There is no folder it came from: its hash keeps two files of one name apart.
     let origin = Origin::File { path: PathBuf::from(format!("handed/{}/{}", &hash[..16], file.name)) };
     let (preview, full) = decode::decode_named(&file.name, &file.bytes, Some(EDGE))?;
+    let as_shot = preview.as_shot;
     proxies.put(&origin, preview)?;
-    Ok(Taken { name: file.name.clone(), origin, full, size: file.bytes.len() as u64, hash, shot: exif::read(&file.bytes) })
+    Ok(Taken { name: file.name.clone(), origin, full, size: file.bytes.len() as u64, hash, as_shot, shot: exif::read(&file.bytes) })
 }
 
 fn photos(count: usize) -> String {
@@ -99,12 +102,8 @@ impl Laika {
                 continue;
             }
             let shot = file.shot.unwrap_or_default();
-            // The camera's own clock says when it was taken. Without one, when it was handed
-            // over stands in.
-            let (captured, captured_at) = match shot.date_time_original.as_deref().and_then(crate::ingest::parse_exif_time) {
-                Some(taken) => (format_unix(taken), taken),
-                None => (format_unix(now.timestamp() + i64::from(now.offset().local_minus_utc())), now.timestamp()),
-            };
+            let capture_time = shot.capture_time;
+            let (captured, captured_at) = CaptureTime::display_fields(capture_time);
             let lens = shot.lens_model.clone().unwrap_or_else(|| "Unknown".into());
             let mut exif = crate::ingest::exif_strings(shot.iso, shot.f_number, shot.exposure_time, shot.focal_length, lens, file.full.0, file.full.1);
             exif.camera = crate::ingest::camera_name(shot.camera_make.as_deref(), shot.camera_model.as_deref());
@@ -115,9 +114,11 @@ impl Laika {
                 folder: folder.clone(),
                 captured,
                 captured_at,
+                capture_time,
                 exif,
                 origin: file.origin,
                 settings: Settings::default(),
+                before_settings: None,
                 rating: 0,
                 flag: Flag::Unflagged,
                 label: String::new(),
@@ -125,8 +126,12 @@ impl Laika {
                 keywords: Vec::new(),
                 title: String::new(),
                 caption: String::new(),
+                details: Default::default(),
+                plugin_fields: Default::default(),
+                clip_edit: Default::default(),
                 history: vec![crate::importer::import_entry(day.clone())],
                 history_cursor: 0,
+                history_limit: 0,
                 snapshots: Vec::new(),
                 copy_of: None,
                 copy_name: String::new(),
@@ -135,7 +140,10 @@ impl Laika {
                 import_batch: batch,
                 file_size: Some(file.size),
                 content_hash: Some(file.hash),
-                as_shot: None,
+                as_shot: file.as_shot,
+                people: Vec::new(),
+                location_edit: None,
+                place_suggestion: None,
                 xmp: Default::default(),
             });
         }

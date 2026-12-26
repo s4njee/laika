@@ -2,7 +2,9 @@ name: Desktop binaries
 
 on:
   push:
+    branches: [laika-v2]
     tags: ['v*.*.*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -13,7 +15,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  download-notes:
+    name: Verify download tables
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          rustc --edition=2024 scripts/release-downloads.rs -o "$RUNNER_TEMP/release-downloads"
+          "$RUNNER_TEMP/release-downloads" --check
+
   package:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: download-notes
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -54,15 +70,16 @@ jobs:
             [[ "$LAIKA_REF_NAME" = "v$version" || "$LAIKA_REF_NAME" = "v$version-"* ]]
             version=${LAIKA_REF_NAME#v}
           fi
+          printf 'LAIKA_RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
           printf 'LAIKA_ASSET=Laika-%s-%s\n' "$version" "$LAIKA_PLATFORM" >> "$GITHUB_ENV"
 
       - name: Install Linux build libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libclang-dev libfontconfig1-dev libxkbcommon-dev \
+          sudo apt-get install -y cmake pkg-config libclang-dev libfontconfig1-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libx11-dev libx11-xcb-dev libwayland-dev libegl1-mesa-dev libvulkan-dev \
+            libx11-dev libx11-xcb-dev libwayland-dev libegl1-mesa-dev libvulkan-dev libdav1d-dev libglib2.0-dev \
             desktop-file-utils
 
       - name: Build locked release binary
@@ -214,12 +231,10 @@ jobs:
         run: |
           set -euo pipefail
           version=${LAIKA_TAG#v}
-          packages=(
-            "Laika-$version-macos-universal.dmg"
-            "Laika-$version-linux-x64.AppImage"
-            "Laika-$version-linux-x64.tar.gz"
-            "Laika-$version-windows-x64.zip"
-          )
+          downloads="$RUNNER_TEMP/release-downloads"
+          rustc --edition=2024 scripts/release-downloads.rs -o "$downloads"
+          package_list=$("$downloads" --packages "$LAIKA_TAG")
+          mapfile -t packages <<< "$package_list"
           (
             cd release-assets
             for package in "${packages[@]}"; do test -s "$package"; done
@@ -236,6 +251,6 @@ jobs:
           else
             printf '%s\n\n' 'The macOS disk images contain ad hoc signed preview builds. Follow the macOS first-launch steps below.' > "$notes"
           fi
-          cat docs/release-notes.md >> "$notes"
+          "$downloads" --notes "$LAIKA_TAG" >> "$notes"
           gh release create "$LAIKA_TAG" "${assets[@]}" release-assets/SHA256SUMS.txt \
             --verify-tag --title "Laika $version" --notes-file "$notes" "${prerelease[@]}"

@@ -1,8 +1,10 @@
 //! The photo catalog: photos, their develop settings and edit history, presets and collections.
 
 use crate::smart::Smart;
-use std::collections::{HashMap, HashSet};
+use crate::capture_time::CaptureTime;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::imaging::color::temp_offset;
 use crate::imaging::{DEFAULT_WHITE, Param, Settings, SourceImage, decode, scene};
@@ -10,7 +12,7 @@ use crate::imaging::{DEFAULT_WHITE, Param, Settings, SourceImage, decode, scene}
 pub type PhotoId = usize;
 
 /// Where a photo's pixels come from.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Origin {
     /// A procedural scene from the bundled sample shoot.
     Sample(usize),
@@ -21,6 +23,13 @@ pub enum Origin {
 }
 
 impl Origin {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::File { path } | Self::ApplePhotos { path, .. } => Some(path),
+            Self::Sample(_) => None,
+        }
+    }
+
     /// A stable key for caches derived from this photo's pixels.
     pub fn cache_key(&self) -> String {
         match self {
@@ -53,6 +62,10 @@ pub struct Exif {
     pub camera: String,
     /// Latitude and longitude in degrees, from GPS.
     pub location: Option<(f64, f64)>,
+    pub gps_altitude: Option<f64>,
+    pub gps_direction: Option<f64>,
+    /// The file's video stream, when this catalog item is a clip.
+    pub video: Option<crate::video::Info>,
 }
 
 /// A named copy of a photo's develop settings, kept until it's deleted.
@@ -62,7 +75,7 @@ pub struct Snapshot {
     pub settings: Settings,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct HistoryEntry {
     /// Consecutive edits with the same key collapse into one entry, as a drag would.
     pub key: String,
@@ -95,22 +108,33 @@ pub struct Photo {
     pub name: String,
     pub folder: String,
     pub captured: String,
-    /// Capture time in seconds since the Unix epoch, for sorting.
+    /// Capture time used for ordering. Without an offset, this is the local clock as seconds.
     pub captured_at: i64,
+    pub capture_time: Option<CaptureTime>,
     pub exif: Exif,
+    pub location_edit: Option<crate::geo::Location>,
+    pub(crate) place_suggestion: Option<Box<crate::places::Suggestion>>,
     pub origin: Origin,
     pub settings: Settings,
+    /// The saved comparison baseline. An absent baseline uses the original develop settings.
+    pub before_settings: Option<Arc<Settings>>,
     pub rating: u8,
     pub flag: Flag,
     /// The colour label's name ("Red", or whatever the catalog calls it); empty for none.
     pub label: String,
     pub quick_collection: bool,
     pub keywords: Vec<String>,
+    /// Confirmed names projected from the catalog People index.
+    pub(crate) people: Vec<String>,
     pub title: String,
     pub caption: String,
+    pub(crate) details: crate::photo_metadata::Values,
+    pub(crate) plugin_fields: crate::photo_metadata::PluginFields,
+    pub(crate) clip_edit: crate::video::Edit,
     /// Newest first. `history_cursor` is the state the photo currently shows.
     pub history: Vec<HistoryEntry>,
     pub history_cursor: usize,
+    pub(crate) history_limit: usize,
     /// Sorted by name, as Lightroom lists them.
     pub snapshots: Vec<Snapshot>,
     pub import_batch: usize,
@@ -142,6 +166,7 @@ pub struct ProofSetup {
     /// The profile's file.
     pub path: PathBuf,
     pub intent: crate::imaging::proof::Intent,
+    pub black_point_compensation: bool,
     /// Show the paper's white and the ink's black, not the display's.
     pub simulate: bool,
 }
@@ -152,6 +177,7 @@ impl ProofSetup {
             "profile": self.profile,
             "path": self.path.to_string_lossy(),
             "intent": self.intent.id(),
+            "black_point_compensation": self.black_point_compensation,
             "simulate": self.simulate,
         })
     }
@@ -162,12 +188,37 @@ impl ProofSetup {
             profile: text("profile").filter(|name| !name.is_empty())?.to_string(),
             path: PathBuf::from(text("path")?),
             intent: text("intent").and_then(crate::imaging::proof::Intent::from_id).unwrap_or_default(),
+            black_point_compensation: stored.get("black_point_compensation").and_then(serde_json::Value::as_bool).unwrap_or(true),
             simulate: stored.get("simulate").and_then(serde_json::Value::as_bool).unwrap_or(false),
         })
     }
 }
 
 impl Photo {
+    pub fn gps(&self) -> Option<crate::geo::Gps> {
+        if let Some(location) = self.location_edit { return location.gps; }
+        let (lat, lon) = self.exif.location?;
+        Some(crate::geo::Gps::new(lat, lon)?.with_details(self.exif.gps_altitude, self.exif.gps_direction))
+    }
+
+    pub fn set_location(&mut self, location: Option<crate::geo::Location>) {
+        self.location_edit = location;
+        self.xmp.location_pending = crate::metadata::writable_path(self).is_some();
+        if self.xmp.location_pending { self.xmp.error = None; }
+    }
+
+    pub fn set_capture_time(&mut self, time: Option<CaptureTime>) {
+        self.capture_time = time;
+        (self.captured, self.captured_at) = CaptureTime::display_fields(time);
+    }
+
+    pub(crate) fn queue_capture_time_sync(&mut self) {
+        self.xmp.capture_pending = crate::metadata::writable_path(self).is_some();
+        if self.xmp.capture_pending {
+            self.xmp.error = None;
+        }
+    }
+
     pub fn is_virtual_copy(&self) -> bool {
         self.copy_of.is_some()
     }
@@ -188,7 +239,8 @@ impl Photo {
 
     /// Width over height as the photo shows, after its crop.
     pub fn display_aspect(&self) -> f32 {
-        self.settings.crop.aspect(self.photo_aspect(), 1.0)
+        let (w, h) = self.settings.orientation.size(self.photo_aspect(), 1.0);
+        self.settings.crop.aspect(w, h)
     }
 
     pub fn picked(&self) -> bool {
@@ -214,6 +266,9 @@ impl Photo {
         match self.history.first_mut() {
             Some(top) if top.key == key => *top = entry,
             _ => self.history.insert(0, entry),
+        }
+        if self.history_limit > 0 {
+            self.history.truncate(self.history_limit);
         }
     }
 
@@ -465,12 +520,17 @@ pub const SAMPLE_WHITE: (f32, f32) = (5450.0, 0.0);
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Source {
     All,
+    Similar,
     QuickCollection,
     PreviousImport,
     /// A folder: a directory on disk by its full path, or (for photos with no directory, such
     /// as the sample shoot) by its name.
     Folder(String),
     Collection(String),
+    Dates(crate::dates::DatePeriod, bool),
+    Place(String),
+    /// The built-in smart collection of this calendar day in earlier years.
+    OnThisDay,
     /// The photos whose files weren't on disk when last looked for, and those the Photos
     /// library this catalog follows no longer has.
     Missing,
@@ -489,7 +549,7 @@ pub struct Followed {
 
 /// A collection of photos: one photos are put into by hand, a smart one (whatever meets its
 /// rules), or a set, which holds other collections and no photos of its own.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Collection {
     pub id: String,
     pub name: String,
@@ -526,10 +586,25 @@ pub struct Catalog {
     pub name: String,
     photos: Vec<Photo>,
     index: HashMap<PhotoId, usize>,
+    next_photo_id: PhotoId,
+    pub(crate) history_limit: usize,
+    revision: u64,
+    photo_changes: VecDeque<PhotoChange>,
     pub collections: Vec<Collection>,
+    pub(crate) next_collection_id: u64,
     pub next_batch: usize,
+    pub(crate) stacks: crate::stacks::Stacks,
+    pub(crate) timeline_events: crate::timeline::EventSettings,
+    pub(crate) saved_places: Vec<crate::places::SavedPlace>,
+    pub(crate) keyword_book: crate::keywords::KeywordBook,
+    /// Album pages, each kept with the collection that holds its photos.
+    pub(crate) albums: crate::album::Albums,
+    /// The latest Find Similar result in rank order. Only the current session owns it.
+    pub(crate) similar: Vec<PhotoId>,
+    pub(crate) similar_revision: u64,
     /// What this catalog calls the red, yellow, green, blue and purple labels.
     pub label_names: [String; 5],
+    pub(crate) settings: crate::settings::CatalogSettings,
     /// The collection B adds to and removes from; `None` is the Quick collection.
     pub target: Option<String>,
     /// Folders the Folders panel lists even with no photos of their own: a parent folder it
@@ -548,15 +623,41 @@ pub struct Catalog {
     pub gone_from_library: HashSet<PhotoId>,
 }
 
+/// The old position of a photo before a row edit. Membership is checked against the
+/// consumer's previous snapshot, so this also covers edits to filters and smart sources.
+#[derive(Clone, Copy)]
+pub(crate) struct PhotoChange {
+    pub id: PhotoId,
+    pub capture_time: Option<crate::capture_time::CaptureTime>,
+    pub captured_at: i64,
+}
+
 impl Catalog {
     pub fn new(name: impl Into<String>, photos: Vec<Photo>, collections: Vec<Collection>, next_batch: usize) -> Self {
+        let next_photo_id = photos.iter().map(|photo| photo.id.saturating_add(1)).max().unwrap_or(0);
+        let next_collection_id = collections.iter()
+            .filter_map(|c| c.id.strip_prefix("user:")?.parse::<u64>().ok())
+            .max().unwrap_or(0).saturating_add(1);
         let mut catalog = Self {
             name: name.into(),
             photos,
             index: HashMap::new(),
+            next_photo_id,
+            history_limit: 0,
+            revision: 0,
+            photo_changes: VecDeque::new(),
             collections,
+            next_collection_id,
             next_batch,
+            stacks: Default::default(),
+            timeline_events: Default::default(),
+            saved_places: Vec::new(),
+            keyword_book: Default::default(),
+            albums: Default::default(),
+            similar: Vec::new(),
+            similar_revision: 0,
             label_names: default_label_names(),
+            settings: Default::default(),
             target: None,
             shown_folders: Default::default(),
             subfolders: true,
@@ -580,19 +681,46 @@ impl Catalog {
     /// Rename a label colour. Photos carrying the old name follow; their ids are returned so
     /// they can be saved.
     pub fn rename_label(&mut self, index: usize, name: &str) -> Vec<PhotoId> {
+        self.invalidate_queries();
         let name = name.trim();
         let taken = self.label_names.iter().enumerate().any(|(i, n)| i != index && n.eq_ignore_ascii_case(name));
         if name.is_empty() || taken || self.label_names[index] == name {
             return Vec::new();
         }
-        let old = std::mem::replace(&mut self.label_names[index], name.to_string());
+        let mut names = self.label_names.clone();
+        names[index] = name.to_owned();
+        self.apply_label_names(names)
+    }
+
+    /// Keep each photo and smart rule in its color slot when the label set changes.
+    pub(crate) fn apply_label_names(&mut self, names: [String; 5]) -> Vec<PhotoId> {
+        if self.label_names == names {
+            return Vec::new();
+        }
+        let old = std::mem::replace(&mut self.label_names, names);
+        let names = &self.label_names;
+        let renamed = |text: &str| {
+            if text.is_empty() { return None; }
+            old.iter().position(|name| name.eq_ignore_ascii_case(text))
+                .and_then(|slot| (old[slot] != names[slot]).then_some(&names[slot]))
+        };
         let mut changed = Vec::new();
         for photo in &mut self.photos {
-            if photo.label.eq_ignore_ascii_case(&old) {
-                photo.label = name.to_string();
+            if let Some(name) = renamed(&photo.label) {
+                photo.label.clone_from(name);
                 changed.push(photo.id);
             }
         }
+        for smart in self.collections.iter_mut().filter_map(|collection| collection.smart.as_mut()) {
+            for rule in &mut smart.rules {
+                if rule.field == crate::smart::Field::Label
+                    && let Some(name) = renamed(&rule.value)
+                {
+                    rule.value.clone_from(name);
+                }
+            }
+        }
+        self.invalidate_queries();
         changed
     }
 
@@ -600,7 +728,11 @@ impl Catalog {
     /// virtual copies of it stay, the first of them becomes the master. Returns the photos
     /// that changed that way, so they can be saved.
     pub fn remove_photos(&mut self, ids: &HashSet<PhotoId>) -> Vec<PhotoId> {
+        self.stacks.keep(|id| !ids.contains(&id));
+        self.timeline_events.keep(|id| !ids.contains(&id));
+        self.albums.keep_photos(|id| !ids.contains(&id));
         self.photos.retain(|p| !ids.contains(&p.id));
+        self.missing.retain(|id| !ids.contains(id));
         self.gone_from_library.retain(|id| !ids.contains(id));
         for collection in &mut self.collections {
             collection.members.retain(|id| !ids.contains(id));
@@ -688,6 +820,7 @@ impl Catalog {
             photo.exif.dimensions = dimensions;
         }
         photo.settings = Settings::default();
+        photo.before_settings = None;
         photo.history =
             vec![HistoryEntry { key: "external-edit".into(), label: "Edit copy".into(), value: editor.into(), settings: Settings::default() }];
         photo.history_cursor = 0;
@@ -701,10 +834,16 @@ impl Catalog {
         photo.xmp = crate::metadata::Sync::default();
         let id = photo.id;
         self.add_photos([photo]);
+        let mut joined = Vec::new();
         for collection in &mut self.collections {
             if collection.takes_photos() && collection.members.contains(&of) {
                 collection.members.insert(id);
+                joined.push(collection.id.clone());
             }
+        }
+        // In an album, the new photo waits under Unplaced.
+        for collection in joined {
+            self.reconcile_album(&collection, [id]);
         }
         id
     }
@@ -754,7 +893,27 @@ impl Catalog {
     }
 
     fn reindex(&mut self) {
+        self.invalidate_queries();
         self.index = self.photos.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn invalidate_queries(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.photo_changes.clear();
+    }
+
+    /// A bounded history for incremental queries. Structural changes or a reader that
+    /// missed too many edits require a fresh snapshot.
+    pub(crate) fn photo_changes_since(&self, revision: u64) -> Option<impl Iterator<Item = PhotoChange> + '_> {
+        let count = self.revision.wrapping_sub(revision);
+        if count > self.photo_changes.len() as u64 {
+            return None;
+        }
+        Some(self.photo_changes.iter().skip(self.photo_changes.len() - count as usize).copied())
     }
 
     pub fn photos(&self) -> &[Photo] {
@@ -776,11 +935,21 @@ impl Catalog {
 
     pub fn photo_mut(&mut self, id: PhotoId) -> &mut Photo {
         let i = self.index[&id];
-        &mut self.photos[i]
+        let photo = &mut self.photos[i];
+        photo.history_limit = self.history_limit;
+        self.revision = self.revision.wrapping_add(1);
+        if self.photo_changes.len() == 64 {
+            self.photo_changes.pop_front();
+        }
+        let change = PhotoChange { id, capture_time: photo.capture_time, captured_at: photo.captured_at };
+        self.photo_changes.push_back(change);
+        photo
     }
 
     pub fn add_photos(&mut self, photos: impl IntoIterator<Item = Photo>) {
+        self.invalidate_queries();
         for photo in photos {
+            self.next_photo_id = self.next_photo_id.max(photo.id.saturating_add(1));
             self.index.insert(photo.id, self.photos.len());
             self.photos.push(photo);
         }
@@ -790,6 +959,10 @@ impl Catalog {
     pub fn matcher<'a>(&'a self, source: &'a Source) -> Box<dyn Fn(&Photo) -> bool + 'a> {
         match source {
             Source::All => Box::new(|_| true),
+            Source::Similar => {
+                let ids: HashSet<_> = self.similar.iter().copied().collect();
+                Box::new(move |photo| ids.contains(&photo.id))
+            }
             Source::QuickCollection => Box::new(|p| p.quick_collection),
             Source::PreviousImport => {
                 let batch = self.next_batch.saturating_sub(1);
@@ -801,6 +974,15 @@ impl Catalog {
             }
             Source::Folder(name) => Box::new(move |p| p.folder == *name && crate::folders::dir_of(p).is_none()),
             Source::Missing => Box::new(move |p| self.is_missing(p.id)),
+            Source::Dates(period, starts_at_four) => {
+                let range = period.range(*starts_at_four);
+                Box::new(move |photo| range.is_some_and(|range| range.matches(photo)))
+            }
+            Source::Place(path) => Box::new(move |photo| crate::places::path_matches(photo, path)),
+            Source::OnThisDay => {
+                let today = chrono::Local::now().date_naive();
+                Box::new(move |photo| crate::smart::on_this_day(photo, today))
+            }
             // A collection, or for a set everything in the collections under it. Smart ones
             // are asked each time, so they follow the photos (and the clock).
             Source::Collection(id) => {
@@ -812,13 +994,33 @@ impl Catalog {
     }
 
     pub fn count(&self, source: &Source) -> usize {
+        if *source == Source::All {
+            return self.photos.len();
+        }
+        if *source == Source::Similar {
+            return self.similar.iter().filter(|&&id| self.contains(id)).count();
+        }
         let matches = self.matcher(source);
         self.photos.iter().filter(|p| matches(p)).count()
+    }
+
+    pub(crate) fn source_clock(&self, source: &Source) -> Option<i64> {
+        if *source == Source::OnThisDay {
+            // The memory collection's membership changes with the local date.
+            return chrono::Local::now().date_naive().and_hms_opt(0, 0, 0).map(|day| day.and_utc().timestamp());
+        }
+        let Source::Collection(id) = source else { return None };
+        self.collections_within(id)
+            .iter()
+            .filter_map(|collection| collection.smart.as_ref())
+            .any(|smart| smart.rules.iter().any(|rule| rule.op.takes_days()))
+            .then(|| chrono::Utc::now().timestamp())
     }
 
     pub fn source_name(&self, source: &Source) -> String {
         match source {
             Source::All => "All photographs".into(),
+            Source::Similar => "Similar photos".into(),
             Source::QuickCollection => "Quick collection".into(),
             Source::PreviousImport => "Previous import".into(),
             Source::Folder(name) if name.starts_with('/') => {
@@ -826,6 +1028,9 @@ impl Catalog {
             }
             Source::Folder(name) => name.clone(),
             Source::Missing => "Missing photos".into(),
+            Source::Dates(period, _) => period.title(),
+            Source::OnThisDay => "On this day".into(),
+            Source::Place(path) => path.rsplit(" › ").next().unwrap_or(path).to_owned(),
             Source::Collection(id) => self
                 .collections
                 .iter()
@@ -861,6 +1066,19 @@ impl Catalog {
         self.collections.iter().find(|c| c.id == id)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn resolve_collection(&self, name: &str) -> Result<&Collection, String> {
+        if let Some(collection) = self.collection(name) {
+            return Ok(collection);
+        }
+        let mut matches = self.collections.iter().filter(|collection| collection.name.eq_ignore_ascii_case(name));
+        match (matches.next(), matches.next()) {
+            (Some(collection), None) => Ok(collection),
+            (None, _) => Err(format!("No collection named {name:?}.")),
+            _ => Err(format!("More than one collection is named {name:?}. Use its collection ID.")),
+        }
+    }
+
     /// A name no other collection beside it (in the same set) has: `name`, or `name 2`…
     fn free_name(&self, name: &str, parent: Option<&str>, except: Option<&str>) -> String {
         let name = if name.trim().is_empty() { "Untitled" } else { name.trim() };
@@ -876,9 +1094,15 @@ impl Catalog {
     /// Make a collection (`smart` for a smart one), a set when `set`, inside the set `parent`
     /// if that is one. Its id is returned.
     pub fn create_collection(&mut self, name: &str, parent: Option<&str>, set: bool, smart: Option<Smart>) -> String {
+        self.invalidate_queries();
         let parent = parent.filter(|id| self.collection(id).is_some_and(|c| c.set)).map(str::to_string);
-        let number = self.collections.iter().filter_map(|c| c.id.strip_prefix("user:")?.parse::<u64>().ok()).max().map_or(1, |n| n + 1);
-        let id = format!("user:{number}");
+        let id = loop {
+            let id = format!("user:{}", self.next_collection_id);
+            self.next_collection_id += 1;
+            if self.collection(&id).is_none() {
+                break id;
+            }
+        };
         let name = self.free_name(name, parent.as_deref(), None);
         self.collections.push(Collection { parent, set, smart: smart.filter(|_| !set), ..Collection::manual(id.clone(), name, []) });
         id
@@ -896,6 +1120,7 @@ impl Catalog {
     /// Delete a collection; a set goes with everything in it. The photos stay in the catalog.
     /// How many collections went is returned.
     pub fn delete_collection(&mut self, id: &str) -> usize {
+        self.invalidate_queries();
         let mut going = vec![id.to_string()];
         let mut at = 0;
         while at < going.len() {
@@ -909,6 +1134,7 @@ impl Catalog {
         }
         let before = self.collections.len();
         self.collections.retain(|c| !going.contains(&c.id));
+        self.albums.keep_collections(|id| !going.iter().any(|gone| gone == id));
         if self.target.as_ref().is_some_and(|t| going.contains(t)) {
             self.target = None;
         }
@@ -936,6 +1162,7 @@ impl Catalog {
         }
         let name = self.collection(id).map(|c| c.name.clone()).unwrap_or_default();
         let name = self.free_name(&name, parent, Some(id));
+        self.invalidate_queries();
         let collection = self.collections.iter_mut().find(|c| c.id == id).expect("checked above");
         collection.parent = parent.map(str::to_string);
         collection.name = name;
@@ -944,14 +1171,77 @@ impl Catalog {
 
     /// Put photos into a collection that takes them. How many weren't in it already.
     pub fn add_to_collection(&mut self, id: &str, photos: &[PhotoId]) -> usize {
+        self.invalidate_queries();
         let Some(collection) = self.collections.iter_mut().find(|c| c.id == id && c.takes_photos()) else { return 0 };
-        photos.iter().filter(|&&photo| collection.members.insert(photo)).count()
+        let added = photos.iter().filter(|&&photo| collection.members.insert(photo)).count();
+        if added > 0 {
+            self.reconcile_album(id, photos.iter().copied());
+        }
+        added
     }
 
     /// Take photos out of a collection. How many were in it.
     pub fn remove_from_collection(&mut self, id: &str, photos: &[PhotoId]) -> usize {
+        self.invalidate_queries();
         let Some(collection) = self.collections.iter_mut().find(|c| c.id == id && c.takes_photos()) else { return 0 };
-        photos.iter().filter(|&&photo| collection.members.remove(&photo)).count()
+        let removed = photos.iter().filter(|&&photo| collection.members.remove(&photo)).count();
+        if removed > 0 {
+            self.reconcile_album(id, []);
+        }
+        removed
+    }
+
+    /// Make an album of `photos`, in that order and all on the page, backed by a new
+    /// collection in the Albums group (inside `parent` if that is a set). The collection's id, which is the album's, is returned.
+    pub(crate) fn create_album(&mut self, name: &str, parent: Option<&str>, photos: &[PhotoId]) -> String {
+        let photos: Vec<PhotoId> = photos.iter().copied().filter(|&id| self.contains(id)).collect();
+        let id = self.create_collection(name, parent, false, None);
+        if let Some(collection) = self.collections.iter_mut().find(|c| c.id == id) {
+            collection.group = Some(crate::album::GROUP.into());
+            collection.members.extend(photos.iter().copied());
+        }
+        self.albums.insert(crate::album::Album::new(id.clone(), photos));
+        id
+    }
+
+    /// Copy an album and its collection, under a free name beside it. Nothing about the last
+    /// export is copied. The copy's id, or `None` if `id` is no album.
+    pub(crate) fn duplicate_album(&mut self, id: &str) -> Option<String> {
+        let mut album = self.albums.get(id)?.clone();
+        let original = self.collection(id)?.clone();
+        let copy = self.create_collection(&format!("{} copy", original.name), original.parent.as_deref(), false, None);
+        let collection = self.collections.iter_mut().find(|c| c.id == copy)?;
+        collection.group = original.group;
+        collection.members = original.members;
+        album.collection = copy.clone();
+        album.exported = None;
+        album.changed = true;
+        self.albums.insert(album);
+        Some(copy)
+    }
+
+    /// Bring an album in line with its collection's members after they changed. New photos
+    /// join as Unplaced in `order`, then any others by capture time.
+    fn reconcile_album(&mut self, id: &str, order: impl IntoIterator<Item = PhotoId>) {
+        let Some(members) = self.collection(id).map(|c| c.members.clone()) else { return };
+        let Some(album) = self.albums.get(id) else { return };
+        let mut rest: Vec<&Photo> = members.iter().filter(|&&m| album.cell(m).is_none()).filter_map(|&m| self.index.get(&m).map(|&at| &self.photos[at])).collect();
+        rest.sort_by_key(|photo| (photo.captured_at, photo.id));
+        let order: Vec<PhotoId> = order.into_iter().chain(rest.into_iter().map(|photo| photo.id)).collect();
+        if let Some(album) = self.albums.get_mut(id) {
+            album.reconcile(&members, order);
+        }
+    }
+
+    /// Bring every album in line with its collection: after loading, or anything else that
+    /// changed collections wholesale. Albums whose collection is gone go too.
+    pub(crate) fn reconcile_albums(&mut self) {
+        let ids: HashSet<String> = self.collections.iter().filter(|c| c.takes_photos()).map(|c| c.id.clone()).collect();
+        self.albums.keep_collections(|id| ids.contains(id));
+        let albums: Vec<String> = self.albums.iter().map(|album| album.collection.clone()).collect();
+        for id in albums {
+            self.reconcile_album(&id, []);
+        }
     }
 
     /// The collection B works on, if one is set and it still takes photos.
@@ -992,7 +1282,21 @@ impl Catalog {
     }
 
     pub fn next_id(&self) -> PhotoId {
-        self.photos.iter().map(|p| p.id + 1).max().unwrap_or(0)
+        self.next_photo_id
+    }
+
+    /// Replay a catalog transaction. Memberships and virtual-copy links have their own deltas.
+    pub(crate) fn forget_undo_rows(&mut self, ids: &HashSet<PhotoId>) {
+        self.stacks.keep(|id| !ids.contains(&id));
+        self.albums.keep_photos(|id| !ids.contains(&id));
+        self.invalidate_queries();
+        self.photos.retain(|photo| !ids.contains(&photo.id));
+        for collection in &mut self.collections {
+            collection.members.retain(|id| !ids.contains(id));
+        }
+        self.missing.retain(|id| !ids.contains(id));
+        self.gone_from_library.retain(|id| !ids.contains(id));
+        self.reindex();
     }
 
     /// The bundled sample shoot: the twenty frames from the design's Library view.
@@ -1014,12 +1318,14 @@ impl Catalog {
             .map(|i| {
                 let settings = sample_settings(i);
                 let (hour, minute) = (19 + i / 6, (i * 7) % 60);
+                let captured_at = SHOOT_START + ((hour - 19) * 3600 + minute * 60) as i64;
                 let mut photo = Photo {
                     id: i,
                     name: format!("DSC_0{}.ARW", 412 + i * 3),
                     folder: "2026-09 Iceland".into(),
                     captured: format!("Sep 28, 2026 · {hour:02}:{minute:02}"),
-                    captured_at: SHOOT_START + ((hour - 19) * 3600 + minute * 60) as i64,
+                    captured_at,
+                    capture_time: CaptureTime::from_local_seconds(captured_at, None),
                     exif: Exif {
                         iso: if i % 4 == 3 { "ISO 400".into() } else { "ISO 100".into() },
                         focal: FOCALS[i % 5].into(),
@@ -1029,9 +1335,13 @@ impl Catalog {
                         dimensions: "6000 × 4000".into(),
                         camera: "SONY ILCE-7M4".into(),
                         location: None,
+                        gps_altitude: None,
+                        gps_direction: None,
+                        video: None,
                     },
                     origin: Origin::Sample(i),
                     settings: Settings::default(),
+                    before_settings: None,
                     rating: RATINGS[i],
                     flag: if PICKED[i] == 1 { Flag::Picked } else { Flag::Unflagged },
                     label: String::new(),
@@ -1042,6 +1352,9 @@ impl Catalog {
                         .collect(),
                     title: String::new(),
                     caption: String::new(),
+                    details: Default::default(),
+                    plugin_fields: Default::default(),
+                    clip_edit: Default::default(),
                     history: vec![HistoryEntry {
                         key: "import".into(),
                         label: "Import".into(),
@@ -1049,6 +1362,7 @@ impl Catalog {
                         settings: Settings::default(),
                     }],
                     history_cursor: 0,
+                    history_limit: 0,
                     snapshots: Vec::new(),
                     copy_of: None,
                     copy_name: String::new(),
@@ -1058,6 +1372,9 @@ impl Catalog {
                     file_size: None,
                     content_hash: None,
                     as_shot: Some(SAMPLE_WHITE),
+                    people: Vec::new(),
+                    location_edit: None,
+                    place_suggestion: None,
                     xmp: Default::default(),
                 };
                 for &(param, value) in settings {
@@ -1129,23 +1446,56 @@ fn sample_settings(index: usize) -> &'static [(Param, f32)] {
 /// When the original's file isn't there, this is its smart preview, which is never larger than
 /// `smart_preview::EDGE`.
 pub fn load_source(origin: &Origin, max_edge: Option<u32>) -> Result<SourceImage, String> {
+    load_source_with_proxies(origin, max_edge, crate::smart_preview::Proxies::current().as_ref())
+        .map(|(image, _)| image)
+}
+
+/// Resolve the pixels against the job's catalog, and record whether a local smart preview supplied them.
+pub(crate) fn load_source_with_proxies(
+    origin: &Origin,
+    max_edge: Option<u32>,
+    proxies: Option<&crate::smart_preview::Proxies>,
+) -> Result<(SourceImage, bool), String> {
     match origin {
         Origin::Sample(i) => {
             let w = max_edge.unwrap_or(scene::FULL_WIDTH);
-            Ok(scene::sample(*i).render(w, w * 2 / 3))
+            Ok((scene::sample(*i).render(w, w * 2 / 3), false))
         }
         Origin::File { path } | Origin::ApplePhotos { path, .. } => {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if crate::video::is_clip(path) {
+                return crate::video::poster(path, max_edge.unwrap_or(1440)).map(|image| (image, false));
+            }
             // Fetched ahead from where it can't be read on the spot (a page's Photos library).
             if let Some(fetched) = crate::fetched::get(origin, max_edge) {
-                return Ok(fetched);
+                return Ok((fetched, false));
             }
             // With the original offline, its smart preview stands in if the catalog has one.
-            if !path.exists()
-                && let Some(stand_in) = crate::smart_preview::stand_in(origin, max_edge)
+            let original_exists = path.exists();
+            let load_preview = || proxies.and_then(|proxies| proxies.stand_in(origin, max_edge));
+            if !original_exists
+                && let Some(stand_in) = load_preview()
             {
-                return Ok(stand_in);
+                return Ok((stand_in, true));
             }
-            decode::decode_file(path, max_edge)
+            if matches!(origin, Origin::ApplePhotos { .. })
+                && std::fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                #[cfg(target_os = "macos")]
+                let next = "Download the original in Photos, then try again.";
+                #[cfg(all(not(target_os = "macos"), not(target_family = "wasm")))]
+                let next = "Import a local copy of the original to edit it here.";
+                #[cfg(target_family = "wasm")]
+                let next = "Reconnect the Photos library or import a local copy.";
+                return Err(format!("Couldn't find “{name}” in the Photos library. {next}"));
+            }
+            match decode::decode_file(path, max_edge) {
+                Ok(image) => Ok((image, false)),
+                Err(_) if original_exists && !path.exists()
+                    && let Some(stand_in) = load_preview() => Ok((stand_in, true)),
+                Err(error) => Err(error),
+            }
         }
     }
 }
@@ -1153,6 +1503,63 @@ pub fn load_source(origin: &Origin, max_edge: Option<u32>) -> Result<SourceImage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An album is a collection in the Albums group, and follows it as photos come and go.
+    #[test]
+    fn albums_follow_their_collections() {
+        use crate::album::layout::Span;
+        let mut catalog = Catalog::sample();
+        let id = catalog.create_album("Hokkaidō", None, &[4, 2, 99, 2, 6]);
+        let collection = catalog.collection(&id).unwrap();
+        assert_eq!(collection.group.as_deref(), Some(crate::album::GROUP));
+        assert_eq!(collection.members, [2, 4, 6].into());
+        let cells = |catalog: &Catalog| catalog.albums.get(&id).unwrap().cells.iter().map(|c| (c.photo, c.placed)).collect::<Vec<_>>();
+        assert_eq!(cells(&catalog), vec![(4, true), (2, true), (6, true)], "the photos asked for, in order, missing ones left out");
+
+        // Added photos wait under Unplaced; removed and deleted ones go.
+        catalog.add_to_collection(&id, &[7, 1]);
+        catalog.remove_from_collection(&id, &[2]);
+        catalog.remove_photos(&[6].into());
+        assert_eq!(cells(&catalog), vec![(4, true), (7, false), (1, false)]);
+        // A virtual copy of a photo in the album joins it the same way.
+        let copy = catalog.virtual_copy(4);
+        catalog.add_to_collection(&id, &[copy]);
+        assert_eq!(cells(&catalog).last(), Some(&(copy, false)));
+
+        // A duplicate is an album of its own with the same page, under a free name.
+        catalog.albums.get_mut(&id).unwrap().set_span(4, Span::new(2, 1));
+        let twin = catalog.duplicate_album(&id).unwrap();
+        assert_eq!(catalog.collection(&twin).unwrap().name, "Hokkaidō copy");
+        assert_eq!(catalog.collection(&twin).unwrap().members, catalog.collection(&id).unwrap().members);
+        assert_eq!(catalog.albums.get(&twin).unwrap().cells, catalog.albums.get(&id).unwrap().cells);
+        assert!(catalog.duplicate_album("user:404").is_none());
+
+        // Deleting the collection deletes the album; the photos stay.
+        let photos = catalog.len();
+        catalog.delete_collection(&id);
+        assert!(catalog.albums.get(&id).is_none() && catalog.albums.get(&twin).is_some());
+        assert_eq!(catalog.len(), photos);
+
+        // Loading tidies an album whose collection changed or went without it.
+        catalog.collections.iter_mut().find(|c| c.id == twin).unwrap().members.remove(&1);
+        catalog.reconcile_albums();
+        assert!(catalog.albums.get(&twin).unwrap().cell(1).is_none());
+        catalog.collections.retain(|c| c.id != twin);
+        catalog.reconcile_albums();
+        assert!(catalog.albums.iter().next().is_none());
+    }
+
+    #[test]
+    fn missing_photos_library_original_has_library_recovery_steps() {
+        let directory = tempfile::tempdir().unwrap();
+        let origin = Origin::ApplePhotos { uuid: "photo-id".into(), path: directory.path().join("Photo.jpg") };
+        let error = load_source(&origin, None).err().unwrap();
+        assert!(error.contains("Couldn't find “Photo.jpg” in the Photos library"), "{error}");
+        #[cfg(target_os = "macos")]
+        assert!(error.contains("Download the original in Photos"), "{error}");
+        #[cfg(target_os = "linux")]
+        assert!(error.contains("Import a local copy"), "{error}");
+    }
 
     #[test]
     fn hero_history_matches_the_design() {
@@ -1224,6 +1631,7 @@ mod tests {
         let mut catalog = Catalog::sample();
         catalog.photo_mut(4).settings.set(Param::Saturation, 20.0);
         let setup = ProofSetup {
+            black_point_compensation: true,
             profile: "Generic CMYK Profile".into(),
             path: "/System/Library/ColorSync/Profiles/Generic CMYK Profile.icc".into(),
             intent: Intent::Relative,

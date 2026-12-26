@@ -8,6 +8,7 @@
 //!   snapshot to apply it (as an undoable step), hover to preview it, right-click to rename it,
 //!   update it with the current settings or delete it.
 
+use crate::develop_help as help;
 use std::sync::Arc;
 
 use gpui_pre::{
@@ -21,6 +22,8 @@ use mkit::icon_button::{IconButton, Size as IconSize, Variant as IconVariant};
 use mkit::text_field::{self, TextField};
 use mkit::tooltip::Tooltip;
 
+use crate::shortcuts::Command;
+use crate::workspace::{Section, Side, workspace_header};
 use crate::app::{Preview, Laika, render_image, today};
 use crate::assets::Icon;
 use crate::catalog::PhotoId;
@@ -54,6 +57,8 @@ pub struct HoverPreview {
 /// What a context menu was opened on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuTarget {
+    BeforeAfter,
+    DevelopScope,
     Step(usize),
     Snapshot(usize),
     /// A develop preset, by id.
@@ -62,12 +67,21 @@ pub enum MenuTarget {
     PresetFolder(String),
     /// A thumbnail in the grid or filmstrip.
     Photo(PhotoId),
+    TimelineHeader { id: String, at: PhotoId },
+    Keywords(Option<String>),
+    MetadataPresets,
+    AlbumCaption,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    AlbumEncoding,
+    Map,
+    SavedPlace(usize),
     /// A row of the Collections panel, by the collection's id.
     Collection(String),
     /// The Collections panel's + button: what can be made (inside this set, if any).
     NewCollection(Option<String>),
     /// A row of the Folders panel's tree: a folder's path, or a disk.
     Folder(String),
+    WorkspaceSection(crate::workspace::Side, Option<crate::workspace::Section>),
 }
 
 pub struct MenuState {
@@ -77,7 +91,7 @@ pub struct MenuState {
 
 /// What the dialog is asking.
 #[derive(Clone, Copy, PartialEq)]
-enum Ask {
+pub(crate) enum Ask {
     NewSnapshot(Settings),
     RenameSnapshot(usize),
     ClearHistory,
@@ -91,12 +105,22 @@ enum Ask {
     NameFolder,
     /// Confirm what Synchronize Folder found.
     ConfirmFolder,
+    AutoStack,
+    EventGap,
+    MoveMapPin,
+    SaveMapPlace,
+    SuggestMapLocations,
+    RenameEvent(PhotoId),
+    NewKeyword,
+    RenameKeyword,
+    KeywordSynonyms,
+    SaveKeywordSet,
 }
 
 impl Ask {
     /// A yes-or-no question, with no name to type.
     fn confirms(self) -> bool {
-        matches!(self, Ask::ClearHistory | Ask::DeleteCollection | Ask::ConfirmFolder)
+        matches!(self, Ask::ClearHistory | Ask::DeleteCollection | Ask::ConfirmFolder | Ask::MoveMapPin | Ask::SuggestMapLocations)
     }
 }
 
@@ -107,9 +131,15 @@ pub struct HistoryPanel {
     name: Option<Entity<TextField>>,
     /// What a yes-or-no question says under its title.
     note: String,
+    stack_section: Option<StackSection>,
     /// Where the keyboard is while a yes-or-no question is up, so Enter answers it.
     focus: gpui_pre::FocusHandle,
     _subscription: Option<Subscription>,
+}
+
+struct StackSection {
+    generation: u64,
+    photos: Vec<PhotoId>,
 }
 
 impl HistoryPanel {
@@ -119,10 +149,18 @@ impl HistoryPanel {
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
         let (ask, name) = (self.ask, self.typed(cx));
-        if !ask.confirms() && name.is_empty() {
+        if !self.ready(&name) {
             return;
         }
-        self.app.update(cx, |app, cx| app.finish_history_dialog(ask, name, cx)).ok();
+        self.app.update(cx, |app, cx| app.finish_history_dialog(ask, name, self.stack_section.as_ref(), cx)).ok();
+    }
+
+    fn ready(&self, value: &str) -> bool {
+        match self.ask {
+            Ask::AutoStack => value.parse::<u64>().is_ok(),
+            Ask::EventGap => value.parse::<u32>().is_ok_and(|minutes| minutes > 0),
+            ask => ask.confirms() || ask == Ask::KeywordSynonyms || !value.is_empty(),
+        }
     }
 }
 
@@ -133,13 +171,19 @@ impl Render for HistoryPanel {
         let (action, variant) = match self.ask {
             Ask::NewSnapshot(_) => ("Create", ButtonVariant::Default),
             Ask::NewFilterPreset => ("Save", ButtonVariant::Default),
+            Ask::EventGap => ("Save", ButtonVariant::Default),
             Ask::NameCollection | Ask::NameFolder => ("OK", ButtonVariant::Default),
+            Ask::NewKeyword | Ask::RenameKeyword | Ask::KeywordSynonyms | Ask::SaveKeywordSet => ("Save", ButtonVariant::Default),
+            Ask::AutoStack => ("Stack", ButtonVariant::Default),
+            Ask::SuggestMapLocations => ("Apply suggestions", ButtonVariant::Default),
+            Ask::MoveMapPin => ("Move", ButtonVariant::Default),
+            Ask::SaveMapPlace => ("Save", ButtonVariant::Default),
             Ask::ConfirmFolder => ("Synchronize", ButtonVariant::Default),
             Ask::DeleteCollection => ("Delete", ButtonVariant::Destructive),
-            Ask::RenameSnapshot(_) => ("Rename", ButtonVariant::Default),
+            Ask::RenameSnapshot(_) | Ask::RenameEvent(_) => ("Rename", ButtonVariant::Default),
             Ask::ClearHistory => ("Clear history", ButtonVariant::Destructive),
         };
-        let ready = self.ask.confirms() || !self.typed(cx).is_empty();
+        let ready = self.ready(&self.typed(cx));
         let note = self.note.clone();
         div()
             .w(px(360.0))
@@ -306,6 +350,16 @@ impl Laika {
             Ask::NewFilterPreset => "Save filter preset".into(),
             Ask::RenameSnapshot(_) => "Rename snapshot".into(),
             Ask::ClearHistory => "Clear history".into(),
+            Ask::AutoStack => "Auto-Stack by Capture Time".into(),
+            Ask::MoveMapPin => "Move photos".into(),
+            Ask::SuggestMapLocations => "Suggested locations".into(),
+            Ask::SaveMapPlace => "Save place".into(),
+            Ask::EventGap => "Event gap".into(),
+            Ask::RenameEvent(_) => "Rename event".into(),
+            Ask::NewKeyword => "New keyword".into(),
+            Ask::RenameKeyword => "Rename or move keyword".into(),
+            Ask::KeywordSynonyms => "Edit keyword synonyms".into(),
+            Ask::SaveKeywordSet => "Save keyword set".into(),
             Ask::NameCollection | Ask::DeleteCollection => self.collection_dialog_title(),
             Ask::NameFolder | Ask::ConfirmFolder => self.folder_dialog_title(),
         }
@@ -334,7 +388,16 @@ impl Laika {
         }
     }
 
-    fn open_history_dialog(&mut self, ask: Ask, name: String, cx: &mut Context<Self>) {
+    pub(crate) fn open_history_dialog(&mut self, ask: Ask, name: String, cx: &mut Context<Self>) {
+        self.open_history_prompt(ask, name, None, cx);
+    }
+
+    pub(crate) fn ask_stack_section(&mut self, label: String, photos: Vec<PhotoId>, cx: &mut Context<Self>) {
+        let section = StackSection { generation: self.generation, photos };
+        self.open_history_prompt(Ask::AutoStack, "2".into(), Some((section, label)), cx);
+    }
+
+    fn open_history_prompt(&mut self, ask: Ask, name: String, section: Option<(StackSection, String)>, cx: &mut Context<Self>) {
         if self.history_dialog.is_some() {
             return;
         }
@@ -344,7 +407,10 @@ impl Laika {
             Ask::ClearHistory => "Every history step of this photo is forgotten. The photo keeps its current settings \
                                   and its snapshots. This can't be undone."
                 .to_string(),
-            Ask::DeleteCollection | Ask::ConfirmFolder => name.clone(),
+            Ask::DeleteCollection | Ask::ConfirmFolder | Ask::MoveMapPin | Ask::SuggestMapLocations => name.clone(),
+            Ask::SaveMapPlace => "Enter a name and radius in km. Add a third value of private to strip GPS and place names on export.".into(),
+            Ask::EventGap => "A longer gap starts a new event. Enter a whole number of minutes. Edited events keep their photos.".into(),
+            Ask::AutoStack => section.as_ref().map_or_else(String::new, |(_, label)| format!("Group the matching photos in {label}.")),
             _ => String::new(),
         };
         let title = self.dialog_title(ask);
@@ -353,6 +419,13 @@ impl Laika {
                 cx.new(|cx| {
                     let label = match ask {
                         Ask::NewFilterPreset => "Preset name",
+                        Ask::AutoStack => "Maximum gap in seconds",
+                        Ask::SaveMapPlace => "Name, radius km, private (optional)",
+                        Ask::EventGap => "Maximum gap in minutes",
+                        Ask::RenameEvent(_) => "Event name",
+                        Ask::NewKeyword | Ask::RenameKeyword => "Keyword path (separate levels with |)",
+                        Ask::KeywordSynonyms => "Synonyms (separate with commas)",
+                        Ask::SaveKeywordSet => "Set name",
                         Ask::NameCollection | Ask::NameFolder => "Name",
                         _ => "Snapshot name",
                     };
@@ -365,7 +438,7 @@ impl Laika {
             });
             let subscription =
                 name.as_ref().map(|field| cx.subscribe(field, |_, _, _: &text_field::InputChanged, cx| cx.notify()));
-            HistoryPanel { app, ask, name, note, focus: cx.focus_handle(), _subscription: subscription }
+            HistoryPanel { app, ask, name, note, stack_section: section.map(|(scope, _)| scope), focus: cx.focus_handle(), _subscription: subscription }
         });
         let mut stops: Vec<_> = panel.read(cx).name.iter().map(|field| field.read(cx).focus_handle(cx)).collect();
         if stops.is_empty() {
@@ -389,10 +462,27 @@ impl Laika {
         cx.notify();
     }
 
-    fn finish_history_dialog(&mut self, ask: Ask, name: String, cx: &mut Context<Self>) {
+    fn finish_history_dialog(&mut self, ask: Ask, name: String, section: Option<&StackSection>, cx: &mut Context<Self>) {
         self.close_history_dialog(cx);
         match ask {
             Ask::NewFilterPreset => self.save_filter_preset(&name, cx),
+            Ask::AutoStack => {
+                if section.is_none_or(|scope| scope.generation == self.generation) {
+                    self.stack_automatically(&name, section.map(|scope| scope.photos.as_slice()), cx);
+                }
+            }
+            Ask::MoveMapPin => self.confirm_move_pin(cx),
+            Ask::SuggestMapLocations => self.confirm_map_suggestions(cx),
+            Ask::SaveMapPlace => self.finish_map_place(&name, cx),
+            Ask::EventGap => {
+                if let Ok(minutes) = name.parse::<u32>() {
+                    self.set_timeline_event_gap(minutes, cx);
+                }
+            }
+            Ask::RenameEvent(id) => self.rename_timeline_event(id, name, cx),
+            Ask::NewKeyword | Ask::RenameKeyword | Ask::KeywordSynonyms | Ask::SaveKeywordSet => {
+                self.finish_keyword_dialog(ask, name, cx);
+            }
             Ask::NameCollection => self.finish_collection_name(&name, cx),
             Ask::DeleteCollection => self.finish_collection_delete(cx),
             Ask::NameFolder => self.finish_folder_name(&name, cx),
@@ -420,13 +510,15 @@ impl Laika {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let photo = self.photo();
         let items = match &target {
+            MenuTarget::BeforeAfter => self.comparison_items(),
+            MenuTarget::DevelopScope => self.scope_items(),
             MenuTarget::Step(index) => vec![
                 MenuItem::new("snapshot", "Create snapshot…"),
                 MenuItem::new("clear-above", "Clear history above this step").disabled(*index == 0),
             ],
             MenuTarget::Snapshot(index) => {
+                let photo = self.photo();
                 let same = photo.snapshots.get(*index).is_some_and(|s| s.settings == photo.settings);
                 vec![
                     MenuItem::new("rename", "Rename…"),
@@ -436,9 +528,18 @@ impl Laika {
             }
             MenuTarget::Preset(id) => self.preset_menu(id),
             MenuTarget::Photo(id) => self.photo_menu(*id),
+            MenuTarget::Keywords(path) => self.keyword_menu(path.as_deref()),
+            MenuTarget::MetadataPresets => self.metadata_presets_menu(),
+            MenuTarget::AlbumCaption => self.album_caption_menu(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            MenuTarget::AlbumEncoding => self.album_encoding_menu(),
+            MenuTarget::Map => self.map_menu(),
+            MenuTarget::SavedPlace(index) => self.map_saved_place_menu(*index),
+            MenuTarget::TimelineHeader { id, at } => self.timeline_header_menu(id, *at),
             MenuTarget::Collection(id) => self.collection_menu(id),
             MenuTarget::NewCollection(_) => crate::collections::new_collection_items(),
             MenuTarget::Folder(id) => self.folder_menu(id),
+            MenuTarget::WorkspaceSection(side, section) => self.workspace_section_items(*side, *section),
             MenuTarget::PresetFolder(_) => {
                 vec![MenuItem::new("rename-group", "Rename group…"), MenuItem::new("delete-group", "Delete group…")]
             }
@@ -477,6 +578,16 @@ impl Laika {
 
     fn menu_chosen(&mut self, target: MenuTarget, item: &str, cx: &mut Context<Self>) {
         match (target, item) {
+            (MenuTarget::AlbumCaption, item) => self.album_caption_menu_chosen(item, cx),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            (MenuTarget::AlbumEncoding, item) => self.album_encoding_menu_chosen(item, cx),
+            (MenuTarget::Keywords(path), item) => self.keyword_menu_chosen(path, item, cx),
+            (MenuTarget::MetadataPresets, item) => self.metadata_presets_chosen(item, cx),
+            (MenuTarget::Map, item) => self.map_menu_action(item, cx),
+            (MenuTarget::SavedPlace(index), item) => self.saved_place_action(index, item, cx),
+            (MenuTarget::TimelineHeader { id, at }, item) => self.timeline_header_action(&id, at, item, cx),
+            (MenuTarget::BeforeAfter, item) => self.choose_comparison(item, cx),
+            (MenuTarget::DevelopScope, item) => self.choose_scope(item, cx),
             (MenuTarget::Step(index), "snapshot") => self.snapshot_from_step(index, cx),
             (MenuTarget::Step(index), "clear-above") => {
                 let before = self.photo().settings;
@@ -507,6 +618,9 @@ impl Laika {
             (MenuTarget::Collection(id), item) => self.collection_menu_chosen(&id, item, cx),
             (MenuTarget::NewCollection(parent), item) => self.create_collection_of_kind(item, parent, cx),
             (MenuTarget::Folder(id), item) => self.folder_menu_chosen(&id, item, cx),
+            (MenuTarget::WorkspaceSection(side, section), item) => {
+                self.workspace_section_chosen(side, section, item, cx);
+            }
             (MenuTarget::PresetFolder(name), item) => self.preset_folder_menu_chosen(&name, item, cx),
             _ => {}
         }
@@ -524,7 +638,7 @@ impl Laika {
         let rows = snapshots.into_iter().enumerate().map(|(i, (name, settings))| {
             let active = settings == current;
             let source = HoverSource::Snapshot(i);
-            list_row(format!("snapshot-{i}"), active, cx)
+            help::on(list_row(format!("snapshot-{i}"), active, cx), &name, "Apply this saved version as a new history step.", "Click to apply · Right-click for more actions")
                 .debug_selector(|| format!("snapshot-{i}"))
                 .flex_none()
                 .child(div().truncate().child(name))
@@ -553,14 +667,14 @@ impl Laika {
             .border_b_1()
             .border_color(p.border)
             .child(
-                section_title("Snapshots", cx).h(px(t.controls.small)).px(px(t.spacing.xsmall)).child(Tooltip::new(
-                    "New snapshot  ⌘N",
+                workspace_header(Side::DevelopLeft, Section::Snapshots, section_title("Snapshots", cx).h(px(t.controls.small)).px(px(t.spacing.xsmall)).child(Tooltip::new(
+                    help::text("New snapshot", "Save the current settings as a named version.", Command::NewSnapshot.label(cx)),
                     IconButton::new("New snapshot", icon(Icon::Plus, layout::ICON, p.text_muted))
                         .id(ui::id("new-snapshot"))
                         .variant(IconVariant::Ghost)
                         .size(IconSize::Small)
                         .on_click(cx.listener(|this, _, _, cx| this.new_snapshot(cx))),
-                ).id(ui::id("new-snapshot-tip"))),
+                ).id(ui::id("new-snapshot-tip"))), cx),
             )
             .when(empty, |e| {
                 e.child(
@@ -612,7 +726,7 @@ impl Laika {
                         let source = HoverSource::Step(i);
                         // The gap between rows is part of each row: the list needs one height.
                         div().w_full().pb(px(2.0)).child(
-                            list_row(format!("history-{i}"), current, cx)
+                            help::on(list_row(format!("history-{i}"), current, cx), &label, "Restore the photo to this edit.", "Click to restore · Right-click for more actions")
                                 .debug_selector(|| format!("history-{i}"))
                                 .text_color(if current { p.text } else { p.text_muted })
                                 .child(div().truncate().child(label))
@@ -650,7 +764,7 @@ impl Laika {
             .p(px(t.spacing.small))
             .pb(px(0.0))
             .child(
-                section_title("History", cx).h(px(t.controls.small)).px(px(t.spacing.xsmall)).child(
+                workspace_header(Side::DevelopLeft, Section::History, section_title("History", cx).h(px(t.controls.small)).px(px(t.spacing.xsmall)).child(
                     div().flex().items_center().gap(px(t.spacing.small)).child(numeric(steps.to_string(), cx)).child(
                         Tooltip::new(
                             "Clear history",
@@ -663,8 +777,20 @@ impl Laika {
                         )
                         .id(ui::id("clear-history-tip")),
                     ),
-                ),
+                ), cx),
             )
+            .when(cfg!(any(target_os = "macos", target_os = "linux")), |panel| {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let panel = panel.child(
+                    div().debug_selector(|| "develop-default-from-photo".into()).child(
+                    mkit::button::Button::new("Set Default from This Photo…")
+                        .id(ui::id("develop-default-from-photo"))
+                        .variant(mkit::button::Variant::Ghost)
+                        .size(mkit::button::Size::Small)
+                        .on_click(cx.listener(|this, _, _, cx| this.set_default_from_photo(cx))),
+                ));
+                panel
+            })
             .child(
                 div()
                     .id("history")

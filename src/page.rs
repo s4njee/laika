@@ -19,10 +19,6 @@ pub fn ready() {
     }
 }
 
-/// The kinds of file the picker offers: what `imaging::decode::decode_named` reads. (The
-/// RAW endings are the common ones; any RAW the decoder knows can be dropped.)
-const KINDS: &str = "image/jpeg,image/png,image/tiff,.dng,.nef,.nrw,.cr2,.cr3,.arw,.raf,.orf,.rw2,.pef,.srw";
-
 /// The browser's file picker, kept as a hidden input on the page.
 pub struct Picker {
     input: web_sys::HtmlInputElement,
@@ -44,7 +40,13 @@ pub fn files() -> Option<(Picker, mpsc::UnboundedReceiver<Vec<Handed>>)> {
 
     let input: web_sys::HtmlInputElement = document.create_element("input").ok()?.unchecked_into();
     input.set_type("file");
-    input.set_accept(KINDS);
+    let accept = crate::imaging::raw::EXTENSIONS.iter()
+        .fold(String::from("image/jpeg,image/png,image/tiff,image/webp"), |mut accept, extension| {
+            accept.push_str(",.");
+            accept.push_str(extension);
+            accept
+        });
+    input.set_accept(&accept);
     input.set_multiple(true);
     input.set_hidden(true);
     document.body()?.append_child(&input).ok()?;

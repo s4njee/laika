@@ -630,8 +630,10 @@ impl Param {
 pub struct Settings {
     values: [f32; COUNT],
     pub bw: bool,
+    pub(crate) negative: Option<super::negative::Negative>,
     /// The Color mixer panel's switch: off leaves the mix as set but doesn't apply it.
     pub mixer_on: bool,
+    pub(crate) point_colours: super::point_colour::PointColours,
     /// The Color grading panel's switch.
     pub grade_on: bool,
     /// The Detail panel's switch.
@@ -651,8 +653,12 @@ pub struct Settings {
     pub curve: ToneCurve,
     /// Crop and straighten, applied after the tone and colour stages.
     pub crop: Crop,
+    pub orientation: super::orientation::Orientation,
     /// Local adjustments: a handle to the photo's masks (see [`super::masks`]).
     pub masks: MaskSet,
+    pub(crate) retouches: super::retouch::Retouches,
+    pub(crate) annotations: super::annotation::AnnotationSet,
+    pub(crate) cutout_background: super::cutout::Background,
 }
 
 impl Default for Settings {
@@ -664,7 +670,9 @@ impl Default for Settings {
         Settings {
             values,
             bw: false,
+            negative: None,
             mixer_on: true,
+            point_colours: Default::default(),
             grade_on: true,
             detail_on: true,
             lens: LensSettings::default(),
@@ -673,8 +681,12 @@ impl Default for Settings {
             effects: EffectsSettings::default(),
             calibration_on: true,
             crop: Crop::default(),
+            orientation: Default::default(),
             curve: ToneCurve::default(),
             masks: MaskSet::NONE,
+            retouches: Default::default(),
+            annotations: Default::default(),
+            cutout_background: Default::default(),
         }
     }
 }
@@ -725,32 +737,50 @@ impl Histogram {
 }
 
 /// Which clipped pixels to paint over the image.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipOverlay {
     pub shadows: bool,
     pub highlights: bool,
+    pub shadow_color: [u8; 3],
+    pub highlight_color: [u8; 3],
+}
+
+impl Default for ClipOverlay {
+    fn default() -> Self {
+        Self { shadows: false, highlights: false, shadow_color: [0, 0, 255], highlight_color: [255, 0, 0] }
+    }
 }
 
 impl ClipOverlay {
+    pub(crate) fn for_display(self, display: &crate::imaging::space::Target) -> Self {
+        Self {
+            shadow_color: display.from_srgb_codes(self.shadow_color),
+            highlight_color: display.from_srgb_codes(self.highlight_color),
+            ..self
+        }
+    }
+
     pub fn any(self) -> bool {
         self.shadows || self.highlights
     }
 }
 
-/// Paint the clipped pixels of a developed image: red where any channel is at its maximum
-/// (blown highlights), blue where every channel is zero (crushed shadows). These are the
-/// pixels the histogram's clipping flags count.
+/// Paint the same clipped pixels the histogram counts with the chosen indicator colours.
 pub fn mark_clipping(developed: &mut Developed, overlay: ClipOverlay) {
     if !overlay.any() {
         return;
     }
     for pixel in developed.bgra.chunks_exact_mut(4) {
         let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
-        if overlay.highlights && (r == 255 || g == 255 || b == 255) {
-            pixel[..3].copy_from_slice(&[0, 0, 255]);
+        let color = if overlay.highlights && (r == 255 || g == 255 || b == 255) {
+            overlay.highlight_color
         } else if overlay.shadows && r == 0 && g == 0 && b == 0 {
-            pixel[..3].copy_from_slice(&[255, 0, 0]);
-        }
+            overlay.shadow_color
+        } else {
+            continue;
+        };
+        let [r, g, b] = color;
+        pixel[..3].copy_from_slice(&[b, g, r]);
     }
 }
 
@@ -776,6 +806,10 @@ pub enum Show {
     /// The sharpening mask in place of the photo: white where sharpening applies in full, black
     /// where Masking holds it back.
     SharpenMask,
+    /// The input to Point Colour, without the point edits or the finish.
+    PointColourInput,
+    /// Local contrast on the photo's luminance, for revealing dust.
+    Spots(u8),
     /// The photo, tinted towards `colour` where mask `mask` (its place in the photo's list)
     /// applies: by the mask's weight times `opacity` over 255. Shows a mask that is switched
     /// off too.
@@ -800,14 +834,30 @@ pub fn develop_showing(prepared: &Prepared, settings: &Settings, white: (f32, f3
 /// [`develop_showing`], with the pixels written in `target`'s colour space: colours outside
 /// sRGB are kept as far as `target` holds them.
 pub fn develop_to(prepared: &Prepared, settings: &Settings, white: (f32, f32), show: Show, target: &Target) -> Developed {
+    let corrected = prepared.retouched(settings.retouches);
+    let capture = corrected.as_deref().unwrap_or(prepared);
+    let positive = capture.positive(settings);
+    let prepared = positive.as_deref().unwrap_or(capture);
     let (w, h) = (prepared.width(), prepared.height());
-    let warp = prepared.warp(settings);
+    let warp = capture.warp(settings);
+    if let Show::Spots(sensitivity) = show {
+        let background = blur(&prepared.luma, w as usize, h as usize, (w.min(h) as usize / 160).max(2));
+        let threshold = 0.002 + 0.048 * (1.0 - f32::from(sensitivity.min(100)) / 100.0).powi(2);
+        let mut bgra = Vec::with_capacity(w as usize * h as usize * 4);
+        for (&lum, &base) in prepared.luma.iter().zip(&background) {
+            let edge = ((lum - base).abs() / threshold).clamp(0.0, 1.0);
+            let shade = (edge * 255.0).round() as u8;
+            bgra.extend_from_slice(&[shade, shade, shade, 255]);
+        }
+        return Developed { width: w, height: h, bgra, histogram: Histogram::default() }.cropped(&settings.crop, &warp);
+    }
     let maps = prepared.detail_maps(settings);
-    let look = prepared.look(settings);
+    let look = (show != Show::PointColourInput).then(|| prepared.look(settings)).flatten();
     let mask = mask_to_show(show, &prepared.luma, w as usize, h as usize, prepared.source.scale, settings);
     let local = LocalStage::new(settings, show, w as f32 / h.max(1) as f32, &prepared.source);
     let mut out = develop_core(
         Core {
+            point_input: show == Show::PointColourInput,
             width: w as usize,
             height: h as usize,
             rgb: &prepared.source.rgb,
@@ -822,7 +872,7 @@ pub fn develop_to(prepared: &Prepared, settings: &Settings, white: (f32, f32), s
             full: (w as f32, h as f32),
             local: local.as_ref(),
             vignette: settings.crop.frame(&warp),
-            lens_gain: LensGain::new(settings, prepared.correction(settings).as_ref(), (w as f32, h as f32)),
+            lens_gain: positive.is_none().then(|| capture.capture_gain(settings, (w, h))).flatten(),
             look: look.as_ref().map(|(table, amount)| (&**table, *amount)),
         },
         settings,
@@ -833,10 +883,13 @@ pub fn develop_to(prepared: &Prepared, settings: &Settings, white: (f32, f32), s
     .cropped(&settings.crop, &warp);
     // Grain belongs to the finished picture: it is laid on after the geometry, in pixels of
     // the original, so no correction stretches it.
-    if show != Show::SharpenMask
+    if !matches!(show, Show::SharpenMask | Show::PointColourInput)
         && let Some(grain) = Grain::new(settings)
     {
         grain.apply(&mut out, prepared.source.scale, (0.0, 0.0));
+    }
+    if show == Show::Photo {
+        settings.annotations.composite_preview(&mut out, target);
     }
     out
 }
@@ -859,12 +912,25 @@ pub fn develop16(prepared: &Prepared, settings: &Settings, white: (f32, f32)) ->
 /// [`develop16`], with the pixels written in `target`'s colour space (its own tone curve, not
 /// sRGB's).
 pub fn develop16_to(prepared: &Prepared, settings: &Settings, white: (f32, f32), target: &Target) -> Developed16 {
+    develop16_with_range(prepared, settings, white, target, false)
+}
+
+/// Extended linear sRGB with four stops above reference white, stored as RGB16.
+pub(crate) fn develop_hdr(prepared: &Prepared, settings: &Settings, white: (f32, f32)) -> Developed16 {
+    develop16_with_range(prepared, settings, white, &Target::SRGB, true)
+}
+
+fn develop16_with_range(prepared: &Prepared, settings: &Settings, white: (f32, f32), target: &Target, hdr: bool) -> Developed16 {
+    let corrected = prepared.retouched(settings.retouches);
+    let capture = corrected.as_deref().unwrap_or(prepared);
+    let positive = capture.positive(settings);
+    let prepared = positive.as_deref().unwrap_or(capture);
     let (w, h) = (prepared.width(), prepared.height());
-    let warp = prepared.warp(settings);
+    let warp = capture.warp(settings);
     let maps = prepared.detail_maps(settings);
     let look = prepared.look(settings);
     let local = LocalStage::new(settings, Show::Photo, w as f32 / h.max(1) as f32, &prepared.source);
-    let deep = develop_core(
+    let deep = develop_core_at_range(
         Core {
             width: w as usize,
             height: h as usize,
@@ -875,24 +941,30 @@ pub fn develop16_to(prepared: &Prepared, settings: &Settings, white: (f32, f32),
             coarse: if uses_coarse(settings) { prepared.coarse() } else { &[] },
             gain: maps.as_ref().and_then(|m| m.gain.as_deref()),
             chroma: maps.as_ref().and_then(|m| m.chroma.as_deref()),
+            point_input: false,
             mask: None,
             origin: (0, 0),
             full: (w as f32, h as f32),
             local: local.as_ref(),
             vignette: settings.crop.frame(&warp),
-            lens_gain: LensGain::new(settings, prepared.correction(settings).as_ref(), (w as f32, h as f32)),
+            lens_gain: positive.is_none().then(|| capture.capture_gain(settings, (w, h))).flatten(),
             look: look.as_ref().map(|(table, amount)| (&**table, *amount)),
         },
         settings,
         white,
         true,
         target,
+        hdr,
     );
     let rgb = deep.bgra.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
     let out = Developed16 { width: deep.width, height: deep.height, rgb };
     let mut out = if settings.crop.is_full() && warp.is_plain() { out } else { super::geometry::apply16(&out, &settings.crop, &warp) };
     if let Some(grain) = Grain::new(settings) {
-        grain.apply16(&mut out, prepared.source.scale);
+        if hdr {
+            grain.apply16_at_range(&mut out, prepared.source.scale, true);
+        } else {
+            grain.apply16(&mut out, prepared.source.scale);
+        }
     }
     out
 }
@@ -900,13 +972,18 @@ pub fn develop16_to(prepared: &Prepared, settings: &Settings, white: (f32, f32),
 impl Developed {
     /// Bend, straighten and crop, if anything asks for it.
     fn cropped(self, crop: &Crop, warp: &Warp) -> Developed {
-        if crop.is_full() && warp.is_plain() { self } else { super::geometry::apply(&self, crop, warp) }
+        if crop.is_full() && warp.is_unwarped() {
+            warp.orientation.develop(self)
+        } else {
+            super::geometry::apply(&self, crop, warp)
+        }
     }
 }
 
 /// What one develop pass reads: pixels, their detail maps, and where they sit in the whole
 /// image (the vignette is measured on the whole image).
 struct Core<'a> {
+    point_input: bool,
     width: usize,
     height: usize,
     rgb: &'a [u8],
@@ -962,21 +1039,16 @@ impl ColourStage {
 
     #[inline]
     pub(crate) fn apply(&self, v: [f32; 3]) -> [f32; 3] {
-        self.apply_with(v, self.saturation, self.dehaze)
-    }
-
-    /// [`Self::apply`] with a mask's saturation and dehaze (as shares, 1 for a slider's 100)
-    /// added to the photo's own. The tone curve, the mixer and the grade are not local.
-    #[inline]
-    fn apply_local(&self, v: [f32; 3], saturation: f32, dehaze: f32) -> [f32; 3] {
-        self.apply_with(v, self.saturation + saturation, self.dehaze + dehaze)
+        self.apply_grade(self.apply_mixer(v, 0.0, 0.0))
     }
 
     // Always inlined: it runs once for every pixel, and left to choose, the compiler makes a
     // call of it, which was measured to cost the preview's develop about a tenth of its time
     // with nothing set and a fifth with a few sliders.
     #[inline(always)]
-    fn apply_with(&self, mut v: [f32; 3], saturation: f32, dehaze: f32) -> [f32; 3] {
+    fn apply_mixer(&self, mut v: [f32; 3], local_saturation: f32, local_dehaze: f32) -> [f32; 3] {
+        let saturation = self.saturation + local_saturation;
+        let dehaze = self.dehaze + local_dehaze;
         if let Some(curve) = &self.curve {
             for (c, value) in v.iter_mut().enumerate() {
                 *value = curve.apply(c, *value);
@@ -1002,6 +1074,11 @@ impl ColourStage {
                 *c = lum + (*c - lum) * f.max(0.0);
             }
         }
+        v
+    }
+
+    #[inline(always)]
+    fn apply_grade(&self, v: [f32; 3]) -> [f32; 3] {
         match &self.grade {
             Some(grade) => grade.apply(v),
             None => v,
@@ -1055,6 +1132,13 @@ pub fn develop_region_to(
     show: Show,
     target: &Target,
 ) -> Developed {
+    let lens_gain = preview.capture_gain(settings, full);
+    let positive_region = settings.negative.and_then(|negative| negative.active())
+        .map(|convert| convert.source(region, lens_gain.as_ref(), origin));
+    let region = positive_region.as_ref().unwrap_or(region);
+    let warp = preview.warp_at(settings, full.0 as f32, full.1 as f32);
+    let positive_preview = preview.positive(settings);
+    let preview = positive_preview.as_deref().unwrap_or(preview);
     let (rw, rh) = (region.width as usize, region.height as usize);
     let luma: Vec<f32> = region
         .rgb
@@ -1078,7 +1162,6 @@ pub fn develop_region_to(
         let bottom = c[y1 * pw + x0] * (1.0 - fx) + c[y1 * pw + x1] * fx;
         top * (1.0 - fy) + bottom * fy
     };
-    let warp = preview.warp_at(settings, full.0 as f32, full.1 as f32);
     let look = preview.look(settings);
     // The masks as the preview has them (its shape, its pixels for auto mask), so a tile and
     // the preview weigh every point alike and share the brush maps.
@@ -1116,6 +1199,7 @@ pub fn develop_region_to(
     }
     let mut out = develop_core(
         Core {
+            point_input: show == Show::PointColourInput,
             width: w,
             height: h,
             rgb: &rgb,
@@ -1130,7 +1214,7 @@ pub fn develop_region_to(
             full: (full.0 as f32, full.1 as f32),
             local: local.as_ref(),
             vignette: settings.crop.frame(&warp),
-            lens_gain: LensGain::new(settings, preview.correction(settings).as_ref(), (full.0 as f32, full.1 as f32)),
+            lens_gain: if positive_region.is_some() { None } else { lens_gain },
             look: look.as_ref().map(|(table, amount)| (&**table, *amount)),
         },
         settings,
@@ -1138,12 +1222,23 @@ pub fn develop_region_to(
         false,
         target,
     );
-    // The grain of this region's own place in the cropped photo.
+    let orientation = settings.orientation;
+    let source_x = origin.0 + a as i64;
+    let source_y = origin.1 + a as i64;
+    let (x, y) = if orientation == super::orientation::Orientation::Normal {
+        (source_x as f32, source_y as f32)
+    } else {
+        let (x, y, _, _) = orientation.rect(full, (source_x as u32, source_y as u32, out.width, out.height));
+        (x as f32, y as f32)
+    };
+    out = orientation.develop(out);
+    // The grain of this region's own place in the oriented crop.
     if show != Show::SharpenMask
         && let Some(grain) = Grain::new(settings)
     {
         let crop = settings.crop;
-        let place = ((origin.0 + a as i64) as f32 - crop.left * full.0 as f32, (origin.1 + a as i64) as f32 - crop.top * full.1 as f32);
+        let (w, h) = orientation.size(full.0, full.1);
+        let place = (x - crop.left * w as f32, y - crop.top * h as f32);
         grain.apply(&mut out, region.scale, place);
     }
     out
@@ -1258,6 +1353,7 @@ const EDGE: f32 = 0.08;
 pub(crate) struct LocalStage {
     field: Field,
     masks: Vec<LocalMask>,
+    point_colours: Vec<(usize, std::sync::Arc<[super::point_colour::Swatch]>)>,
     /// The mask to tint the photo with, the colour (display values) and how strongly.
     overlay: Option<(usize, [f32; 3], f32)>,
 }
@@ -1280,7 +1376,7 @@ impl LocalStage {
             .masks
             .iter()
             .enumerate()
-            .filter(|(_, mask)| mask.on && !mask.adjust.is_zero())
+            .filter(|(_, mask)| mask.on && !mask.adjust.sliders_are_zero())
             .map(|(index, mask)| {
                 let d = |local: Local| mask.adjust.get(local);
                 let s = |local: Local| d(local) / 100.0;
@@ -1308,10 +1404,17 @@ impl LocalStage {
                 LocalMask { index, light, sliders }
             })
             .collect();
-        if masks.is_empty() && overlay.is_none() {
+        let point_colours = if settings.bw || show == Show::PointColourInput {
+            Vec::new()
+        } else {
+            set.masks.iter().enumerate().filter(|(_, mask)| mask.on)
+                .filter_map(|(index, mask)| Some((index, mask.adjust.point_colours.active()?)))
+                .collect()
+        };
+        if masks.is_empty() && overlay.is_none() && point_colours.is_empty() {
             return None;
         }
-        Some(LocalStage { field: Field::new(&set, aspect, Some(guide)), masks, overlay })
+        Some(LocalStage { field: Field::new(&set, aspect, Some(guide)), masks, point_colours, overlay })
     }
 
     /// What the masks make of the settings at a point (fractions of the whole image), or
@@ -1364,13 +1467,17 @@ pub(crate) fn display_table() -> Vec<f32> {
 /// The pipeline itself. `deep` writes 16-bit RGB (little-endian bytes in `bgra`, no histogram)
 /// instead of 8-bit BGRA.
 fn develop_core(core: Core, settings: &Settings, white: (f32, f32), deep: bool, target: &Target) -> Developed {
+    develop_core_at_range(core, settings, white, deep, target, false)
+}
+
+fn develop_core_at_range(core: Core, settings: &Settings, white: (f32, f32), deep: bool, target: &Target, hdr: bool) -> Developed {
     // A photo without masks runs the loop built without the local stage, and pixels for sRGB
     // the one built without a colour space to convert to: neither costs them anything.
     match (core.local.is_some(), target.is_srgb()) {
-        (false, true) => develop_pixels::<false, false>(core, settings, white, deep, target),
-        (true, true) => develop_pixels::<true, false>(core, settings, white, deep, target),
-        (false, false) => develop_pixels::<false, true>(core, settings, white, deep, target),
-        (true, false) => develop_pixels::<true, true>(core, settings, white, deep, target),
+        (false, true) => develop_pixels::<false, false>(core, settings, white, deep, target, hdr),
+        (true, true) => develop_pixels::<true, false>(core, settings, white, deep, target, hdr),
+        (false, false) => develop_pixels::<false, true>(core, settings, white, deep, target, hdr),
+        (true, false) => develop_pixels::<true, true>(core, settings, white, deep, target, hdr),
     }
 }
 
@@ -1389,7 +1496,7 @@ pub(crate) fn luma_in_range(v: [f32; 3]) -> f32 {
 /// The values it works on follow the sRGB tone curve but are not held to 0..1: a channel
 /// below zero belongs to a colour outside sRGB, and no stage pulls it up to zero for being
 /// there. Only `target` decides what the finished pixel can hold.
-fn develop_pixels<const LOCAL: bool, const WIDE: bool>(core: Core, settings: &Settings, white: (f32, f32), deep: bool, target: &Target) -> Developed {
+fn develop_pixels<const LOCAL: bool, const WIDE: bool>(core: Core, settings: &Settings, white: (f32, f32), deep: bool, target: &Target, hdr: bool) -> Developed {
     let (w, h) = (core.width, core.height);
     let src = core.rgb;
     let linear_src = core.linear;
@@ -1398,9 +1505,10 @@ fn develop_pixels<const LOCAL: bool, const WIDE: bool>(core: Core, settings: &Se
     let (contrast, highlights, shadows) = (s(Param::Contrast), s(Param::Highlights), s(Param::Shadows));
     let (whites, blacks) = (s(Param::Whites), s(Param::Blacks));
     let (texture, clarity, dehaze) = (s(Param::Texture), s(Param::Clarity), s(Param::Dehaze));
-    let vignette = Vignette::new(settings);
+    let vignette = (!core.point_input).then(|| Vignette::new(settings)).flatten();
     let colour = ColourStage::new(settings);
-    let look = core.look;
+    let point_colours = (!settings.bw && settings.mixer_on && !core.point_input).then(|| settings.point_colours.active()).flatten();
+    let look = if core.point_input { None } else { core.look };
     let calibration = Calibration::new(settings);
     let defringe = Defringe::new(settings);
     let lens_gain = core.lens_gain;
@@ -1525,8 +1633,8 @@ fn develop_pixels<const LOCAL: bool, const WIDE: bool>(core: Core, settings: &Se
                 }
                 if highlights != 0.0 {
                     l += highlights * 0.28 * smooth(0.42, 0.85, l0);
-                    if highlights < 0.0 {
-                        // Recover detail pushed past white by exposure.
+                    if hdr || highlights < 0.0 {
+                        // The HDR highlight control also raises detail above reference white.
                         l += highlights * 0.85 * (l0 - 1.0).max(0.0);
                     }
                 }
@@ -1578,11 +1686,28 @@ fn develop_pixels<const LOCAL: bool, const WIDE: bool>(core: Core, settings: &Se
                     }
                 }
 
-                // Colour: the tone curve, the mixer, vibrance and saturation, the grade.
+                // Point Colour selects the result of the tone curve, mixer and saturation.
                 v = match &more {
-                    Some(more) => colour.apply_local(v, more.sliders.saturation, more.sliders.dehaze),
-                    None => colour.apply(v),
+                    Some(more) => colour.apply_mixer(v, more.sliders.saturation, more.sliders.dehaze),
+                    None => colour.apply_mixer(v, 0.0, 0.0),
                 };
+
+                if let Some(swatches) = &point_colours {
+                    v = super::point_colour::apply(v, swatches, 1.0);
+                }
+                if LOCAL && let Some(local) = local && !local.point_colours.is_empty() {
+                    let (fx, fy) = here(x);
+                    for (index, swatches) in &local.point_colours {
+                        let weight = local.field.weight(*index, fx, fy);
+                        if weight > 0.0 {
+                            v = super::point_colour::apply(v, swatches, weight);
+                        }
+                    }
+                }
+
+                if !core.point_input {
+                    v = colour.apply_grade(v);
+                }
 
                 // The profile's look, over everything the sliders have done.
                 if let Some((look, amount)) = &look {
@@ -1613,7 +1738,13 @@ fn develop_pixels<const LOCAL: bool, const WIDE: bool>(core: Core, settings: &Se
                 }
 
                 // Into the target's colour space: for sRGB that is the clamp alone.
-                let v = if WIDE { target.encode(v) } else { v.map(|c| c.clamp(0.0, 1.0)) };
+                let v = if hdr {
+                    v.map(|c| super::hdr::pack(srgb_to_linear(c.max(0.0))))
+                } else if WIDE {
+                    target.encode(v)
+                } else {
+                    v.map(|c| c.clamp(0.0, 1.0))
+                };
                 if deep {
                     let o = &mut row[x * 6..x * 6 + 6];
                     for c in 0..3 {
@@ -1664,6 +1795,11 @@ fn develop_pixels<const LOCAL: bool, const WIDE: bool>(core: Core, settings: &Se
 /// Auto tone from the source's luminance distribution: centre the midtones, set the white and black
 /// points, and open shadows or recover highlights where the frame needs it.
 pub fn auto_tone(prepared: &Prepared, current: &Settings) -> Settings {
+    let positive = prepared.positive(current);
+    current.with(&auto_tone_adjustments(positive.as_deref().unwrap_or(prepared)))
+}
+
+pub(crate) fn auto_tone_adjustments(prepared: &Prepared) -> [(Param, f32); 7] {
     let mut counts = [0u32; 256];
     for &l in &prepared.luma {
         counts[(l.clamp(0.0, 1.0) * 255.0) as usize] += 1;
@@ -1693,7 +1829,7 @@ pub fn auto_tone(prepared: &Prepared, current: &Settings) -> Settings {
     let (p01, p10, p90, p99, p995) =
         (after(0.01), after(0.10), after(0.90), after(0.99), after(0.995));
     let round = |v: f32| v.round();
-    current.with(&[
+    [
         (Param::Exposure, exposure),
         (Param::Contrast, 8.0),
         (
@@ -1704,7 +1840,7 @@ pub fn auto_tone(prepared: &Prepared, current: &Settings) -> Settings {
         (Param::Whites, round(((0.95 - p99) * 110.0).clamp(-40.0, 30.0))),
         (Param::Blacks, round(((0.03 - p01) * 220.0).clamp(-40.0, 20.0))),
         (Param::Vibrance, 12.0),
-    ])
+    ]
 }
 
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
@@ -1743,12 +1879,17 @@ pub(crate) mod tests {
         let rgb = |d: &Developed| d.bgra.chunks_exact(4).map(|p| [p[2], p[1], p[0]]).collect::<Vec<_>>();
         let (red, blue) = ([255, 0, 0], [0, 0, 255]);
         let mut both = image();
-        mark_clipping(&mut both, ClipOverlay { shadows: true, highlights: true });
+        mark_clipping(&mut both, ClipOverlay { shadows: true, highlights: true, ..Default::default() });
         assert_eq!(rgb(&both), [blue, red, red, [1, 0, 0], [254, 254, 254]]);
         assert!(both.bgra.chunks_exact(4).all(|p| p[3] == 255));
         let mut highlights = image();
-        mark_clipping(&mut highlights, ClipOverlay { shadows: false, highlights: true });
+        mark_clipping(&mut highlights, ClipOverlay { shadows: false, highlights: true, ..Default::default() });
         assert_eq!(rgb(&highlights), [[0, 0, 0], red, red, [1, 0, 0], [254, 254, 254]]);
+        let mut custom = image();
+        mark_clipping(&mut custom, ClipOverlay {
+            shadows: true, highlights: true, shadow_color: [0, 255, 255], highlight_color: [255, 255, 0],
+        });
+        assert_eq!(rgb(&custom), [[0, 255, 255], [255, 255, 0], [255, 255, 0], [1, 0, 0], [254, 254, 254]]);
         let mut none = image();
         mark_clipping(&mut none, ClipOverlay::default());
         assert_eq!(rgb(&none), pixels);

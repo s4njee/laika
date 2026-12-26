@@ -9,7 +9,11 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
+  - --share=network
   - --device=dri
+  - --system-talk-name=org.freedesktop.ColorManager
+  - --talk-name=org.gtk.vfs.*
+  - --filesystem=/var/lib/colord/icc:ro
   - --filesystem=home
   - --filesystem=/run/media
   - --filesystem=/media

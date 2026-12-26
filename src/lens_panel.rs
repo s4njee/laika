@@ -21,6 +21,7 @@
 //!
 //! Each panel's header switch turns its work off without losing it.
 
+use crate::develop_help::{ControlHelp, ACTIVATE, CHOOSE};
 use std::borrow::Cow;
 
 use gpui_pre::{
@@ -37,7 +38,8 @@ use mkit::switch::{self, Switch};
 
 use crate::app::{Module, Laika};
 use crate::catalog::Photo;
-use crate::develop::{panel_trigger, toggler};
+use crate::workspace::Section;
+use crate::develop::{adjustment_header, panel_trigger, toggler};
 use crate::imaging::geometry::{self, Warp};
 use crate::imaging::lens::{self, GREEN_HUE, LensSettings, MAX_GUIDES, PURPLE_HUE, TransformSettings, UprightMode};
 use crate::imaging::perspective::{self, Rectify};
@@ -100,7 +102,17 @@ pub fn new_panel(cx: &mut Context<Laika>) -> (LensPanel, Vec<Subscription>) {
     let purple_hue = cx.new(|_| Slider::controlled("Purple hue", vec![PURPLE_HUE.0 as f64, PURPLE_HUE.1 as f64], 0.0, 100.0, 1.0));
     let green_hue = cx.new(|_| Slider::controlled("Green hue", vec![GREEN_HUE.0 as f64, GREEN_HUE.1 as f64], 0.0, 100.0, 1.0));
     let upright = UPRIGHT_ROWS.map(|row| {
-        let items = row.iter().map(|mode| Segment::new(mode.id(), mode.label())).collect();
+        let items = row.iter().map(|mode| {
+            let description = match mode {
+                UprightMode::Off => "Turn off automatic perspective correction.",
+                UprightMode::Auto => "Balance level and perspective corrections automatically.",
+                UprightMode::Guided => "Correct perspective using the lines you draw on the photo.",
+                UprightMode::Level => "Straighten the photo along its horizon.",
+                UprightMode::Vertical => "Correct the perspective of vertical lines.",
+                UprightMode::Full => "Correct the horizon and perspective in both directions.",
+            };
+            crate::develop_help::segment(Segment::new(mode.id(), mode.label()), mode.label(), description)
+        }).collect();
         cx.new(|_| SegmentedControl::controlled("Upright", items, row.contains(&UprightMode::Off).then(|| UprightMode::Off.id().into())))
     });
     let hue = |slider: &Entity<Slider>, purple: bool, cx: &mut Context<Laika>| {
@@ -354,6 +366,7 @@ impl Laika {
                 });
             }
             UprightMode::Guided => {
+                self.close_retouch(cx);
                 // A second press on Guided puts the tool away and keeps what it did.
                 if self.lens_panel.guided && self.photo().settings.transform.upright == UprightMode::Guided {
                     self.lens_panel.guided = false;
@@ -365,6 +378,7 @@ impl Laika {
                 if self.crop_tool.is_some() {
                     self.close_crop_tool(true, cx);
                 }
+                self.cancel_film_picker(cx);
                 self.target = None;
                 let guides = self.photo().settings.transform.guides().to_vec();
                 self.apply_guides(&guides, false, cx);
@@ -391,6 +405,7 @@ impl Laika {
             // Upright sees the photo as the lens corrections leave it, without the transform.
             let mut lens_only = settings;
             lens_only.transform.on = false;
+            lens_only.orientation = Default::default();
             let (w, h) = (prepared.width() as usize, prepared.height() as usize);
             let luma = corrected_luma(&prepared.luma, w, h, &prepared.warp(&lens_only));
             let wanted = match mode {
@@ -529,7 +544,7 @@ impl Laika {
 
     /// The Guided tool over the loupe: its lines, and the pointer handling that draws them.
     pub fn render_guided_overlay(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.lens_panel.guided || self.crop_tool.is_some() || self.before || self.module != Module::Develop {
+        if !self.lens_panel.guided || self.crop_tool.is_some() || self.loupe.show_before.get() || self.module != Module::Develop {
             return None;
         }
         let lines = self.guides_on_screen(cx);
@@ -653,15 +668,6 @@ impl Laika {
 
     // ---------------------------------------------------------------- the panels
 
-    fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
-        if let Some(i) = self.open_panels.iter().position(|p| *p == panel) {
-            self.open_panels.remove(i);
-        } else {
-            self.open_panels.push(panel);
-        }
-        cx.notify();
-    }
-
     /// A two-ended hue slider's row: its name, the slider and the two ends.
     fn hue_row(&self, label: &'static str, slider: Entity<Slider>, ends: (f32, f32), rest: (f32, f32), cx: &Context<Self>) -> Div {
         let p = palette(cx);
@@ -671,11 +677,12 @@ impl Laika {
             .flex()
             .items_center()
             .gap(px(t.spacing.small))
-            .child(div().w(px(layout::LABEL)).flex_none().whitespace_nowrap().text_color(p.text_muted).child(label))
-            .child(div().flex_1().min_w(px(0.0)).child(slider))
+            .child(div().w(ui::scaled(layout::LABEL, cx)).flex_none().whitespace_nowrap().text_color(p.text_muted).child(label))
+            .child(div().flex_1().min_w(px(0.0)).child(slider.help(&format!("{label}-help"), label,
+                "Choose which fringe hues this correction removes.", "Drag either end · Use the arrow keys for fine changes")))
             .child(
                 div()
-                    .w(px(layout::VALUE_WIDTH))
+                    .w(ui::scaled(layout::VALUE_WIDTH, cx))
                     .h(px(20.0))
                     .flex_none()
                     .flex()
@@ -700,9 +707,6 @@ impl Laika {
         if prepared.lens_corrected() {
             return "This camera writes its own lens corrections into the RAW file, and they are already applied.".into();
         }
-        if lens::database().is_none() {
-            return "The lens profile database wasn't found".into();
-        }
         match prepared.profile(settings.lens.lens) {
             Some(profile) => {
                 let c = profile.correction;
@@ -726,18 +730,28 @@ impl Laika {
         let t = theme(cx);
         let open = self.open_panels.contains(&LENS_PANEL);
         let trigger = panel_trigger(LENS_PANEL, "Lens corrections", open, cx)
-            .trailing(div().debug_selector(|| "lens-switch".into()).child(self.lens_panel.switch.clone()))
-            .on_toggle(toggler(cx, |this, cx| this.toggle_panel(LENS_PANEL, cx)));
+            .trailing(div().debug_selector(|| "lens-switch".into()).child(self.lens_panel.switch.clone().help("tip-lens-corrections", "Lens corrections", "Enable the saved corrections for this lens.", ACTIVATE)))
+            .on_toggle(toggler(cx, |app, cx| app.toggle_adjustment(Section::Lens, cx)));
+        let trigger = adjustment_header(Section::Lens, trigger, cx);
         if !open {
             return div().border_b_1().border_color(p.border).child(trigger);
         }
         let heading = |label: &'static str, cx: &Context<Self>| {
-            group_label(label, cx).mt(px(t.spacing.small)).h(px(layout::SECTION_TITLE)).flex().items_center()
+            group_label(label, cx).mt(px(t.spacing.small)).h(ui::scaled(layout::SECTION_TITLE, cx)).flex().items_center()
         };
         let caption = |text: String| div().text_size(px(t.typography.caption)).text_color(p.text_muted).child(text);
         let settings = self.photo().settings;
-        let note = self.lens_profile_note();
-        let profile_sliders = [Param::LensProfileDistortion, Param::LensProfileVignetting].map(|param| self.slider_row(param, cx));
+        let profiles_available = self.lens_database_ready && lens::database().is_some();
+        let note = if profiles_available {
+            self.lens_profile_note()
+        } else if self.lens_database_ready {
+            lens::PROFILES_UNAVAILABLE.into()
+        } else {
+            "Loading lens profiles…".into()
+        };
+        let profile_sliders = profiles_available.then(|| {
+            [Param::LensProfileDistortion, Param::LensProfileVignetting].map(|param| self.slider_row(param, cx))
+        });
         let manual = [Param::LensDistortion, Param::LensVignetting, Param::LensVignettingMidpoint].map(|param| self.slider_row(param, cx));
         let purple = self.slider_row(Param::DefringePurple, cx);
         let green = self.slider_row(Param::DefringeGreen, cx);
@@ -749,11 +763,13 @@ impl Laika {
             .gap(px(t.spacing.xsmall))
             .pb(px(t.spacing.small))
             .child(heading("Profile", cx))
-            .child(div().debug_selector(|| "lens-profile".into()).child(self.lens_panel.profile.clone()))
-            .child(div().debug_selector(|| "lens-choice".into()).child(self.lens_panel.lens.clone()))
+            .when(profiles_available, |body| {
+                body.child(div().debug_selector(|| "lens-profile".into()).child(self.lens_panel.profile.clone().help("tip-profile-corrections", "Profile corrections", "Apply the chosen lens profile to distortion and dark corners.", ACTIVATE)))
+                    .child(div().debug_selector(|| "lens-choice".into()).child(self.lens_panel.lens.clone().help("tip-lens-profile", "Lens profile", "Choose the lens used for the profile corrections.", CHOOSE)))
+            })
             .child(div().debug_selector(|| "lens-note".into()).child(caption(note)))
-            .children(profile_sliders)
-            .child(div().mt(px(t.spacing.xsmall)).debug_selector(|| "lens-ca".into()).child(self.lens_panel.remove_ca.clone()))
+            .children(profile_sliders.into_iter().flatten())
+            .child(div().mt(px(t.spacing.xsmall)).debug_selector(|| "lens-ca".into()).child(self.lens_panel.remove_ca.clone().help("tip-remove-chromatic-aberration", "Remove Chromatic Aberration", "Reduce colored edges caused by the lens.", ACTIVATE)))
             .child(heading("Manual", cx))
             .children(manual)
             .child(heading("Defringe", cx))
@@ -767,7 +783,8 @@ impl Laika {
                         .id(ui::id("lens-reset"))
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_lens(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_lens(cx)))
+                        .help("lens-reset-help", "Reset lens corrections", "Restore the default profile and manual corrections.", ACTIVATE),
                 ),
             );
         div()
@@ -782,19 +799,20 @@ impl Laika {
         let t = theme(cx);
         let open = self.open_panels.contains(&TRANSFORM_PANEL);
         let trigger = panel_trigger(TRANSFORM_PANEL, "Transform", open, cx)
-            .trailing(div().debug_selector(|| "transform-switch".into()).child(self.lens_panel.transform_switch.clone()))
-            .on_toggle(toggler(cx, |this, cx| this.toggle_panel(TRANSFORM_PANEL, cx)));
+            .trailing(div().debug_selector(|| "transform-switch".into()).child(self.lens_panel.transform_switch.clone().help("tip-transform", "Transform", "Enable the photo’s perspective corrections.", ACTIVATE)))
+            .on_toggle(toggler(cx, |app, cx| app.toggle_adjustment(Section::Transform, cx)));
+        let trigger = adjustment_header(Section::Transform, trigger, cx);
         if !open {
             return div().border_b_1().border_color(p.border).child(trigger);
         }
         let heading = |label: &'static str, cx: &Context<Self>| {
-            group_label(label, cx).mt(px(t.spacing.small)).h(px(layout::SECTION_TITLE)).flex().items_center()
+            group_label(label, cx).mt(px(t.spacing.small)).h(ui::scaled(layout::SECTION_TITLE, cx)).flex().items_center()
         };
         let caption = |text: &'static str| div().text_size(px(t.typography.caption)).text_color(p.text_muted).child(text);
         let transform = self.photo().settings.transform;
         let (guided, analysing) = (self.lens_panel.guided, self.lens_panel.analysing);
         let rows = [0, 1].map(|row| {
-            div().debug_selector(move || format!("upright-row-{row}")).child(self.lens_panel.upright[row].clone())
+            div().debug_selector(move || format!("upright-row-{row}")).child(self.lens_panel.upright[row].clone().help(&format!("tip-upright-mode-{row}"), "Upright mode", "Choose how Laika should correct the horizon and perspective.", CHOOSE))
         });
         let status = if analysing.is_some() {
             "Looking for lines in the photo…"
@@ -822,20 +840,22 @@ impl Laika {
                             .id(ui::id("upright-clear"))
                             .variant(ButtonVariant::Ghost)
                             .size(ButtonSize::Small)
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_guides(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_guides(cx)))
+                            .help("upright-clear-help", "Clear guides", "Remove the lines drawn for Guided Upright.", ACTIVATE),
                     ),
                 )
             })
             .child(heading("Transform", cx))
             .children(sliders)
-            .child(div().mt(px(t.spacing.xsmall)).debug_selector(|| "transform-constrain".into()).child(self.lens_panel.constrain.clone()))
+            .child(div().mt(px(t.spacing.xsmall)).debug_selector(|| "transform-constrain".into()).child(self.lens_panel.constrain.clone().help("tip-constrain-crop", "Constrain Crop", "Keep the crop inside the corrected image.", ACTIVATE)))
             .child(
                 div().flex().justify_end().child(
                     Button::new("Reset")
                         .id(ui::id("transform-reset"))
                         .variant(ButtonVariant::Ghost)
                         .size(ButtonSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_transform(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_transform(cx)))
+                        .help("transform-reset-help", "Reset Transform", "Restore the default perspective corrections.", ACTIVATE),
                 ),
             );
         div()

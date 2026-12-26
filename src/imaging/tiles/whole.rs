@@ -18,6 +18,14 @@ type Key = (PathBuf, Option<std::time::SystemTime>);
 /// The photo last asked for, at each level asked for so far (level 0 first).
 static KEPT: Mutex<Option<(Key, Vec<(u32, Arc<SourceImage>)>)>> = Mutex::new(None);
 
+#[cfg(target_os = "linux")]
+pub(super) fn evict_other(path: &Path) {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.as_ref().is_some_and(|((file, _), _)| file != path) {
+        *kept = None;
+    }
+}
+
 /// `path` at `level`, decoding or shrinking it if it isn't kept. Whoever else wants it
 /// meanwhile waits here rather than decoding it again.
 fn level(path: &Path, level: u32) -> Result<Arc<SourceImage>, String> {

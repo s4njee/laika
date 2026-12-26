@@ -166,10 +166,17 @@ pub enum ReadError {
 impl std::fmt::Display for ReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(target_os = "macos")]
             ReadError::PermissionDenied(p) => write!(
                 f,
                 "macOS blocked access to the Photos library at {}. Grant this app Full Disk Access \
                  in System Settings > Privacy & Security > Full Disk Access, then try again.",
+                p.display()
+            ),
+            #[cfg(not(target_os = "macos"))]
+            ReadError::PermissionDenied(p) => write!(
+                f,
+                "Couldn't read the photo library at {} because access was denied. Check your permissions, then try again.",
                 p.display()
             ),
             ReadError::NotALibrary(p) => write!(

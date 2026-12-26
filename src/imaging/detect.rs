@@ -1,4 +1,6 @@
-//! Finding things in a photo for masks (L27): the subject, the sky, the background, people
+//! Finding things in photos for masks (L27) and the catalog People index (W22).
+//!
+//! The mask tools find the subject, the sky, the background, people
 //! and their parts, and an object in a box. Each answer is a coverage map of the photo.
 //!
 //! Where macOS ships a model for the job, it is asked through the Vision framework, with the
@@ -40,10 +42,16 @@
 use std::path::Path;
 
 use super::SourceImage;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use super::face_index::{DIMENSIONS, PeopleDetector};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) use super::image_index::{IMAGE_DIMENSIONS, ImageDescriptor, ImageEncoder};
 
 /// The long edge of a coverage map. The same as a brush's map, so every mask of a photo is
 /// equally fine.
 pub const MAP_EDGE: u32 = 1024;
+/// Cutouts keep the scaled Vision matte at the size of the detector input.
+pub(crate) const CUTOUT_EDGE: u32 = 3072;
 
 /// A part of a person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,6 +101,8 @@ impl Part {
 pub enum Detect {
     /// What the photo is of: the people, animals or things that stand out.
     Subject,
+    /// The higher-resolution subject component that defines a cutout.
+    CutoutSubject,
     Sky,
     /// Everything that isn't the subject.
     Background,
@@ -108,6 +118,7 @@ impl Detect {
     pub fn key(&self) -> String {
         match self {
             Detect::Subject => "subject".into(),
+            Detect::CutoutSubject => "cutout-subject".into(),
             Detect::Sky => "sky".into(),
             Detect::Background => "background".into(),
             Detect::Person(part) => format!("person-{}", part.id()),
@@ -123,6 +134,7 @@ impl Detect {
     pub fn from_key(key: &str) -> Option<Detect> {
         match key {
             "subject" => Some(Detect::Subject),
+            "cutout-subject" => Some(Detect::CutoutSubject),
             "sky" => Some(Detect::Sky),
             "background" => Some(Detect::Background),
             _ => {
@@ -142,6 +154,7 @@ impl Detect {
     pub fn label(&self) -> &'static str {
         match self {
             Detect::Subject => "Subject",
+            Detect::CutoutSubject => "Cutout subject",
             Detect::Sky => "Sky",
             Detect::Background => "Background",
             Detect::Person(Part::Whole) => "People",
@@ -173,32 +186,37 @@ const NO_OBJECT: &str = "Nothing stands out in that box";
 /// Less of the photo than this is not worth a mask: a speck, or nothing at all.
 const LEAST_COVER: f32 = 0.002;
 
-/// Whether this Mac can find `what` at all (the system frameworks it takes are there).
+/// Whether the system has the frameworks needed to find `what`.
 pub fn supported(what: &Detect) -> bool {
     match what {
         // Worked out here from the pixels (an object, when Vision is missing or sees nothing).
         Detect::Sky | Detect::Object { .. } => true,
-        Detect::Subject | Detect::Background => vision::finds_subjects(),
+        Detect::Subject | Detect::CutoutSubject | Detect::Background => vision::finds_subjects(),
         Detect::Person(Part::Whole) => vision::finds_people(),
         Detect::Person(_) => vision::finds_people() && vision::finds_faces(),
     }
 }
 
 /// Find `what` in `source`. An `Err` is a sentence for the person: nothing was found, or
-/// this Mac can't look for it.
+/// the system can't look for it.
 pub fn detect(what: &Detect, source: &SourceImage) -> Result<Map, String> {
     let (w, h) = (source.width as usize, source.height as usize);
     if w == 0 || h == 0 || source.rgb.len() != w * h * 3 {
         return Err("This photo has no pixels to look at".into());
     }
     if !supported(what) {
-        return Err(format!("This Mac can't find {} in a photo", what.label().to_lowercase()));
+        return Err(format!("Automatic {} masking is unavailable on this device. Use a brush or gradient to mask the area.", what.label().to_lowercase()));
     }
     let (mw, mh) = map_size(w, h);
     let at_map_size = |plane: Plane| plane.resized(mw, mh);
     let plane = match *what {
         Detect::Sky => sky::find(&Picture::of(source, mw, mh))?,
         Detect::Subject => at_map_size(vision::subject(&source.rgb, w, h)?.ok_or(NO_SUBJECT)?),
+        Detect::CutoutSubject => {
+            let matte = vision::subject(&source.rgb, w, h)?.ok_or(NO_SUBJECT)?;
+            let scale = (CUTOUT_EDGE as f32 / w.max(h) as f32).min(1.0);
+            matte.resized((w as f32 * scale).round().max(1.0) as usize, (h as f32 * scale).round().max(1.0) as usize)
+        }
         Detect::Background => {
             let mut subject = at_map_size(vision::subject(&source.rgb, w, h)?.ok_or(NO_SUBJECT)?);
             subject.v.iter_mut().for_each(|v| *v = 1.0 - *v);
@@ -221,7 +239,7 @@ pub fn detect(what: &Detect, source: &SourceImage) -> Result<Map, String> {
     if plane.cover() < LEAST_COVER {
         return Err(match what {
             Detect::Sky => NO_SKY,
-            Detect::Subject | Detect::Background => NO_SUBJECT,
+            Detect::Subject | Detect::CutoutSubject | Detect::Background => NO_SUBJECT,
             Detect::Object { .. } => NO_OBJECT,
             Detect::Person(Part::Whole) => NO_PERSON,
             Detect::Person(Part::Hair) => "No hair was found in this photo",
