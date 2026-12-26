@@ -1699,8 +1699,11 @@ mod tests {
         let samples = PathBuf::from(std::env::var("RAW_SAMPLES").expect("set RAW_SAMPLES"));
         let dir = temp_dir("dng");
         let path = dir.join("pentax.dng");
-        let fixture = samples.join("pentax-k1m2.dng");
-        let fixture = if fixture.is_file() { fixture } else { samples.join("pentax.dng") };
+        let fixture = ["pentax-k-1-ii.dng", "pentax-k1m2.dng", "pentax.dng"]
+            .map(|name| samples.join(name))
+            .into_iter()
+            .find(|path| path.is_file())
+            .expect("Pentax DNG fixture missing from RAW_SAMPLES");
         std::fs::copy(fixture, &path).unwrap();
         let exif = crate::ingest::probe(&path).unwrap().exif;
         let as_shot = crate::imaging::raw::as_shot(&path);

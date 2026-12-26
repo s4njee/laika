@@ -148,6 +148,8 @@ impl Xmp {
 
     /// Parse an XMP packet (a sidecar's contents).
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        // ImageIO versions differ in how they handle padded or nested packet wrappers.
+        let bytes = super::tiff_xmp::packet_body(bytes);
         let data = CFData::from_buffer(bytes);
         // SAFETY: valid data; create rule.
         let metadata = unsafe { CGImageMetadataCreateFromXMPData(data.as_concrete_TypeRef()) };

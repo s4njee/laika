@@ -208,8 +208,9 @@ mod tests {
             .expect("Library grid")
             .center();
         let first_frame = app.read_with(cx, |app, _| app.frame);
-        let mut scroll = Vec::new();
-        for _ in 0..48 {
+        // Use enough frames for the 95th percentile to reflect sustained work on shared runners.
+        let mut scroll = Vec::with_capacity(96);
+        for _ in 0..96 {
             let began = Instant::now();
             wheel(grid, 0.0, -180.0, cx);
             scroll.push(began.elapsed());
@@ -238,8 +239,8 @@ mod tests {
             });
         });
         let strip = cx.debug_bounds("filmstrip").expect("filmstrip").center();
-        let mut seeks = Vec::new();
-        for index in 0..25 {
+        let mut seeks = Vec::with_capacity(80);
+        for index in 0..80 {
             let (distance, end) = if index % 2 == 0 {
                 (-50_000_000.0, "filmstrip-49999")
             } else {

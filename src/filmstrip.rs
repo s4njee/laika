@@ -181,6 +181,7 @@ impl Laika {
         let offset = self.filmstrip.offset;
         let range = geometry.range(offset);
         let first = range.start as f32 * geometry.pitch + geometry.pad - offset;
+        self.request_visible_thumbs(&order[range.clone()], cx);
         let cells: Vec<_> = order[range]
             .iter()
             .map(|&id| self.filmstrip_cell(id, cell_height, scale, cx))
@@ -328,7 +329,7 @@ impl Laika {
         let p = palette(cx);
         let t = theme(cx);
         let selected = self.selected;
-        let image = self.thumb(id, cx);
+        let image = self.thumb_image(id);
         let photo = self.catalog.photo(id);
         let show_badges = self.prefs.value(&crate::settings::FILMSTRIP_BADGES);
         let edited = show_badges && photo.is_edited();
