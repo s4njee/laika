@@ -2,7 +2,7 @@ name: RAW fixtures
 
 on:
   push:
-    branches: [laika-v2]
+    branches: [main, laika-v2]
     paths: ['src/imaging/**', 'src/ingest.rs', 'src/metadata.rs', 'tests/fixtures/**', 'scripts/fetch-raw-fixtures.py', 'Cargo.*', '.github/workflows/raw-fixtures.yml']
   pull_request:
     paths: ['src/imaging/**', 'src/ingest.rs', 'src/metadata.rs', 'tests/fixtures/**', 'scripts/fetch-raw-fixtures.py', 'Cargo.*', '.github/workflows/raw-fixtures.yml']

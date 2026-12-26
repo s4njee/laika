@@ -10,8 +10,8 @@ In the Album toolbar, select **?** to open the guide to building, exporting, and
 | Platform | Download | System requirements | Camera RAW | Other capabilities |
 | --- | --- | --- | --- | --- |
 | Mac with Apple Silicon or Intel | `*-macos-universal.dmg` | macOS 15 build baseline | Core Image. Check your camera in Apple’s lists for [macOS 15](https://support.apple.com/en-us/120534), [26](https://support.apple.com/en-us/122870) or [27](https://support.apple.com/en-us/127493). | JPEG, PNG, TIFF, HEIC, Apple Photos import, XMP read/write, Trash, Subject and People masks where Vision is available, display profiles, text watermarks, camera cards |
-| Linux x86-64 | `*-linux-x64.AppImage`<br>`*-linux-x64.tar.gz` | Ubuntu 24.04-class desktop with Vulkan. FUSE for AppImage | FlashRaw for formats such as NEF, CR2, CR3, ARW, RAF, ORF, RW2 and DNG. Check the [format and capture-mode list](https://github.com/ybouane/flashraw/blob/b589404090c992b051dc314d5cbe638a2c177187/docs/formats.md). | JPEG, PNG, TIFF, XMP read/write, Trash, camera cards |
-| Windows x86-64 | `*-windows-x64.zip` | Direct3D 11. Built on Windows Server 2025 | FlashRaw for formats such as NEF, CR2, CR3, ARW, RAF, ORF, RW2 and DNG. Check the [format and capture-mode list](https://github.com/ybouane/flashraw/blob/b589404090c992b051dc314d5cbe638a2c177187/docs/formats.md). | JPEG, PNG, TIFF |
+| Linux x86-64 | `*-linux-x64.AppImage`<br>`*-linux-x64.tar.gz` | Ubuntu 24.04-class desktop with Vulkan. FUSE for AppImage | FlashRaw for formats such as NEF, CR2, CR3, ARW, RAF, ORF, RW2 and DNG. Check the [format and capture-mode list](https://github.com/ybouane/flashraw/blob/b589404090c992b051dc314d5cbe638a2c177187/docs/formats.md). | JPEG, PNG, TIFF, XMP read/write, Trash, text watermarks, camera cards |
+| Windows x86-64 | `*-windows-x64.zip` | Direct3D 11. Built on Windows Server 2025 | FlashRaw for formats such as NEF, CR2, CR3, ARW, RAF, ORF, RW2 and DNG. Check the [format and capture-mode list](https://github.com/ybouane/flashraw/blob/b589404090c992b051dc314d5cbe638a2c177187/docs/formats.md). | JPEG, PNG, TIFF, text watermarks |
 
 Minimum macOS and Windows versions are unverified.
 

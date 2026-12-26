@@ -2,7 +2,7 @@ name: Desktop binaries
 
 on:
   push:
-    branches: [laika-v2]
+    branches: [main, laika-v2]
     tags: ['v*.*.*']
   pull_request:
   workflow_dispatch:

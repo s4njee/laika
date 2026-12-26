@@ -2,7 +2,7 @@ name: Catalog performance
 
 on:
   push:
-    branches: [laika-v2]
+    branches: [main, laika-v2]
     paths: ['src/**', 'vendor/mkit/**', 'assets/**', 'Cargo.*', '.github/workflows/catalog-performance.yml']
   pull_request:
     paths: ['src/**', 'vendor/mkit/**', 'assets/**', 'Cargo.*', '.github/workflows/catalog-performance.yml']

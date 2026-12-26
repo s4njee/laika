@@ -2,7 +2,7 @@ name: Settings reference
 
 on:
   push:
-    branches: [laika-v2]
+    branches: [main, laika-v2]
     paths: ['src/**', 'docs/help/settings.md', 'assets/**', 'vendor/**', 'Cargo.*', '.github/workflows/settings-reference.yml']
   pull_request:
     paths: ['src/**', 'docs/help/settings.md', 'assets/**', 'vendor/**', 'Cargo.*', '.github/workflows/settings-reference.yml']
