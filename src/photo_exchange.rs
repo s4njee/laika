@@ -32,10 +32,11 @@ impl Laika {
     }
 
     pub(crate) fn can_paste_photo(&self) -> bool {
-        self.db.is_some()
-            && self.sample_session.is_none()
-            && self.module != Module::Album
-            && !self.importing
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if self.sample_session.is_some() {
+            return false;
+        }
+        self.db.is_some() && self.module != Module::Album && !self.importing
     }
 
     pub(crate) fn copy_photo(&mut self, cx: &mut Context<Self>) {
