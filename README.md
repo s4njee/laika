@@ -87,6 +87,19 @@ Run `cargo test` on macOS. Parts of the suite use Apple frameworks.
 The bundle icon is generated from `logo.jpg`. If you change it, rerun `./scripts/make-icon.py`
 with Pillow and NumPy installed before bundling.
 
+### Windows x64
+
+Install Rust for `x86_64-pc-windows-msvc` and Visual Studio Build Tools with the x64 C++
+tools, C++ CMake tools, Clang for Windows, and a Windows SDK with DirectX Shader Compiler
+1.8.2502 or newer. From the repository root in PowerShell, run:
+
+```powershell
+.\scripts\run-windows.ps1
+```
+
+The script builds Laika, copies `dxcompiler.dll` and `dxil.dll` from the SDK next to
+the executable under `target/windows`, and opens the app.
+
 ## Where to go next
 
 - [User guide](docs/user-guide.md) — workflows, keyboard shortcuts, and Apple Photos access.
