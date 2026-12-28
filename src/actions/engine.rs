@@ -56,6 +56,7 @@ pub(crate) struct Plan {
 pub(crate) struct Delivered {
     pub written: Vec<PathBuf>,
     pub failures: Vec<Failure>,
+    pub warnings: Vec<Failure>,
     pub cancelled: bool,
 }
 
@@ -196,7 +197,7 @@ impl Plan {
             if progress.cancelled() {
                 break;
             }
-            let report = export::run_counted(
+            let report = export::run_checked(
                 &job.settings,
                 &job.items,
                 &progress.cancel,
@@ -207,6 +208,7 @@ impl Plan {
             );
             delivered.written.extend(report.written);
             delivered.failures.extend(report.failed);
+            delivered.warnings.extend(report.warnings);
             completed += job.items.len();
             if !delivered.failures.is_empty() {
                 break;

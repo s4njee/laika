@@ -22,8 +22,8 @@ LAIKA_CATALOG=/tmp/laika-performance/performance.sqlite cargo run --release --lo
 | Check | Budget | Measurement |
 | --- | ---: | --- |
 | Open catalog | 3 s | Start of app-window construction through the first grid draw while disk checks run in the background |
-| Grid scroll | 16.67 ms at p95 | Wheel event through CPU-side layout and paint in the default Library workspace, with a histogram of 48 frames |
-| Seek in the filmstrip | 16.67 ms at p95 | Enable the Library filmstrip and redraw after 25 wheel jumps between its ends |
+| Grid scroll | 16.67 ms at p95 | Wheel event through CPU-side layout and paint in the default Library workspace, with a histogram of 96 frames |
+| Seek in the filmstrip | 16.67 ms at p95 | Enable the Library filmstrip and redraw after 80 wheel jumps between its ends |
 | Build the Timeline model | 50 ms per scale | Cold query and Days layout, then first Months and Years layouts from the same catalog |
 | Timeline scroll | 16.67 ms at p95 per scale | Wheel event through layout and paint in Days, Months and Years |
 | Reopen a cached Timeline scale | 16.67 ms | Switch back to Days at the same geometry |

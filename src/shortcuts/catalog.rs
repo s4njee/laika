@@ -96,6 +96,8 @@ commands! {
         CopySettings => Adjustments, "Copy Develop Settings…", Window ["secondary-shift-c"];
         PasteSettings => Adjustments, "Paste Develop Settings", Window ["secondary-shift-v"];
         SyncSettings => Adjustments, "Synchronize Develop Settings…", Window ["secondary-alt-shift-s"];
+        UpdateMasks => Adjustments, "Update Masks", OutsideDialogs [];
+        RetryFailedMasks => Adjustments, "Retry Failed Masks", OutsideDialogs [];
         PasteFromPrevious => Adjustments, "Paste Settings from Previous Photo", Window ["secondary-alt-v"];
         ToggleAutoSync => Adjustments, "Auto Sync", Window ["secondary-alt-shift-a"];
         MatchExposures => Adjustments, "Match Total Exposures", Window ["secondary-alt-shift-m"];

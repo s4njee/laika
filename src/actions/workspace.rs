@@ -206,6 +206,9 @@ impl Laika {
             .first()
             .and_then(|path| path.parent())
             .map(|path| path.to_owned());
+        self.activity_notes(activity, delivery.warnings.into_iter().map(|warning| crate::activity::Note {
+            subject: warning.subject, detail: warning.reason,
+        }).collect());
         self.finish_activity(activity, &summary, delivery.failures, folder, cx);
         self.show_notice(summary, cx);
     }

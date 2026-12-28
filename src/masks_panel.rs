@@ -53,6 +53,7 @@ pub struct MaskControls {
     folded: Vec<usize>,
     pub into: Entity<SegmentedControl>,
     pub blend: Entity<SegmentedControl>,
+    pub amount: Entity<PrecisionSlider>,
     pub locals: Vec<(Local, Entity<PrecisionSlider>)>,
     pub brush: Vec<(BrushPart, Entity<PrecisionSlider>)>,
     pub auto: Entity<Checkbox>,
@@ -121,6 +122,7 @@ pub fn new_controls(cx: &mut Context<Laika>) -> (MaskControls, Vec<Subscription>
     });
     let blend =
         cx.new(|_| SegmentedControl::controlled("Component combines by", Blend::ALL.iter().map(|b| Segment::new(b.id(), b.label())).collect(), Some("add".into())));
+    let amount = cx.new(|_| PrecisionSlider::controlled("Mask amount", 100.0, 0.0, 200.0, 1.0).reset_value(100.0));
     let locals: Vec<(Local, Entity<PrecisionSlider>)> = Local::ALL
         .iter()
         .map(|&local| {
@@ -226,6 +228,12 @@ pub fn new_controls(cx: &mut Context<Laika>) -> (MaskControls, Vec<Subscription>
             this.set_mask_overlay(colour, e.0 as f32, cx);
         }),
     ];
+    subscriptions.push(cx.subscribe(&amount, |this, _, e: &precision_slider::ChangeRequested, cx| {
+        let Some(mask) = this.selected_mask() else { return };
+        this.edit_masks(format!("mask-{mask}-amount"), format!("Amount {:.0}%", e.0), cx, |masks| {
+            masks.masks[mask].adjust.set_amount(e.0 as f32);
+        });
+    }));
     for (local, slider) in &locals {
         let local = *local;
         subscriptions.push(cx.subscribe(slider, move |this, _, e: &precision_slider::ChangeRequested, cx| this.set_mask_local(local, e.0 as f32, cx)));
@@ -248,7 +256,7 @@ pub fn new_controls(cx: &mut Context<Laika>) -> (MaskControls, Vec<Subscription>
         }));
     }
     let controls =
-        MaskControls { list, rows: Vec::new(), folded: Vec::new(), into, blend, locals, brush, auto, erase, feather, people, range, overlay, overlay_colour, overlay_opacity };
+        MaskControls { list, rows: Vec::new(), folded: Vec::new(), into, blend, amount, locals, brush, auto, erase, feather, people, range, overlay, overlay_colour, overlay_opacity };
     (controls, subscriptions)
 }
 
@@ -441,6 +449,7 @@ impl Laika {
             }
         }
         let adjust = self.selected_mask().map(|mask| masks.masks[mask].adjust).unwrap_or_default();
+        set_slider(&controls.amount, f32::from(adjust.amount()), cx);
         for (local, slider) in &controls.locals {
             set_slider(slider, adjust.get(*local), cx);
         }
@@ -549,6 +558,7 @@ impl Laika {
             "Temp" => "Warm or cool the masked area.",
             "Tint" => "Tint the masked area toward green or magenta.",
             "Texture" => "Change the fine texture inside the mask.",
+            "Amount" => "Change the strength of all adjustments in this mask.",
             "Clarity" => "Change midtone edge contrast inside the mask.",
             "Dehaze" => "Change the haze inside the mask.",
             "Saturation" => "Change the strength of colors inside the mask.",
@@ -717,6 +727,9 @@ impl Laika {
             })
             .collect();
         let adjust = mask.map(|m| masks.masks[m].adjust).unwrap_or_default();
+        let amount_row = self.mask_slider_row(
+            "Amount", controls.amount.clone(), format!("{}%", adjust.amount()), adjust.amount() == 100, None, cx,
+        );
         let local_rows: Vec<Div> = self
             .masking
             .controls
@@ -867,6 +880,7 @@ impl Laika {
                                     ),
                                 ),
                             )
+                            .child(amount_row)
                             .children(point_colours)
                             .children(local_rows),
                     )
@@ -886,6 +900,7 @@ mod tests {
         let masks = Masks {
             masks: vec![
                 Mask {
+                    preset: None,
                     name: "Sky".into(),
                     on: true,
                     invert: false,
@@ -896,6 +911,7 @@ mod tests {
                     adjust: Default::default(),
                 },
                 Mask {
+                    preset: None,
                     name: "Face".into(),
                     on: false,
                     invert: true,

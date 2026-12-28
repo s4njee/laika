@@ -644,6 +644,8 @@ impl Laika {
             self.chip("filter-masters".into(), "Masters", filter.copies == Some(false), cx, |f| f.copies = if f.copies == Some(false) { None } else { Some(false) }),
             self.chip("filter-copies".into(), "Copies", filter.copies == Some(true), cx, |f| f.copies = if f.copies == Some(true) { None } else { Some(true) }),
         ];
+        let masks = self.chip("filter-unresolved-masks".into(), "Pending or failed masks", filter.unresolved_masks, cx,
+            |f| f.unresolved_masks = !f.unresolved_masks);
         self.filter_row("filter-attribute-row", cx)
             .flex_wrap()
             .gap(px(t.spacing.small))
@@ -654,7 +656,7 @@ impl Laika {
                     .child(div().flex().children(stars)),
             )
             .child(self.group("Label", cx).gap(px(t.spacing.small)).children(labels))
-            .child(self.group("Edits", cx).children(edited))
+            .child(self.group("Edits", cx).children(edited).child(masks))
             .child(self.group("Kind", cx).children(kinds))
     }
 

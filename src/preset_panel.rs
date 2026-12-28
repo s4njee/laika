@@ -73,6 +73,7 @@ struct Answer {
     name: String,
     folder: String,
     groups: Vec<Group>,
+    adaptive_masks: Vec<crate::imaging::masks::Mask>,
 }
 
 /// The content of the preset dialogs.
@@ -83,6 +84,8 @@ pub struct PresetPanel {
     folder: Option<Entity<Select>>,
     new_folder: Option<Entity<TextField>>,
     boxes: Vec<(Group, Entity<Checkbox>)>,
+    adaptive: Vec<(crate::imaging::masks::Mask, Entity<Checkbox>)>,
+    skipped_masks: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -100,12 +103,14 @@ impl PresetPanel {
             self.folder.as_ref().and_then(|f| f.read(cx).value().map(str::to_string)).unwrap_or_default()
         };
         let groups: Vec<Group> = self.boxes.iter().filter(|(_, b)| b.read(cx).is_checked()).map(|(g, _)| *g).collect();
+        let adaptive_masks: Vec<_> = self.adaptive.iter()
+            .filter(|(_, checkbox)| checkbox.read(cx).is_checked()).map(|(mask, _)| mask.clone()).collect();
         let complete = match self.ask {
-            Ask::New => !name.is_empty() && !folder.is_empty() && !groups.is_empty(),
+            Ask::New => !name.is_empty() && !folder.is_empty() && (!groups.is_empty() || !adaptive_masks.is_empty()),
             Ask::DeleteFolder(..) => true,
             _ => !name.is_empty(),
         };
-        complete.then_some(Answer { name, folder, groups })
+        complete.then_some(Answer { name, folder, groups, adaptive_masks })
     }
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
@@ -153,13 +158,19 @@ impl Render for PresetPanel {
             })
             .when(!self.boxes.is_empty(), |e| {
                 e.child(
-                    div()
+                    div().id("preset-settings-scroll").max_h(px(400.0)).overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap(px(t.spacing.small))
                         .child(caption("Settings to save"))
                         .children(self.boxes.iter().map(|(_, b)| b.clone()))
-                        .child(caption("Applying the preset changes only these. The crop is never part of a preset.")),
+                        .when(!self.adaptive.is_empty(), |settings| settings
+                            .child(caption("Adaptive masks · find the region on each photo"))
+                            .children(self.adaptive.iter().map(|(_, checkbox)| checkbox.clone())))
+                        .when(self.skipped_masks > 0, |settings| settings.child(caption(&format!(
+                            "{} masks omitted. Adaptive presets can carry one Subject, Background or Sky component per mask. Inverted and combined masks are omitted.",
+                            self.skipped_masks
+                        )))),
                 )
             })
             .when_some(
@@ -222,10 +233,15 @@ impl Laika {
             return self.notice_batch(count, |n| format!("Default settings applied to {n} photos"), cx);
         };
         let label = format!("Preset: {}", preset.name);
-        let count = self.edit_all("apply preset", cx, |photo| {
+        let adaptive = !preset.adaptive_masks.is_empty();
+        let targets = if adaptive && self.auto_sync { self.selected_photos() } else { self.targets() };
+        let count = self.edit_photos(&targets, "apply preset", cx, |photo| {
             photo.settings = preset.apply(&photo.settings, photo.as_shot);
             photo.record(history_key(&preset.id, photo.history.len()), label.clone(), "");
         });
+        if adaptive {
+            self.update_masks(targets, cx);
+        }
         self.notice_batch(count, |n| format!("{label} applied to {n} photos"), cx);
     }
 
@@ -251,6 +267,9 @@ impl Laika {
         let photo = self.photo_mut();
         photo.settings = settings;
         photo.record(applied.key, applied.label, amount_label(amount));
+        if !applied.preset.adaptive_masks.is_empty() && amount > 0.0 {
+            self.update_masks(vec![self.selected], cx);
+        }
         self.sync_controls(cx);
         self.request_develop(cx);
         cx.notify();
@@ -318,6 +337,14 @@ impl Laika {
         let app = cx.entity().downgrade();
         let folders = if self.presets.folders.is_empty() { vec![USER_FOLDER.to_string()] } else { self.presets.folders.clone() };
         let ticked = self.presets.last_groups.clone().unwrap_or_else(|| PRESET_GROUPS.to_vec());
+        let (templates, skipped_masks) = if ask == Ask::New {
+            let masks = self.photo().settings.masks.get();
+            let templates: Vec<_> = masks.masks.iter().filter_map(DevelopPreset::adaptive_template).collect();
+            let skipped = masks.masks.len() - templates.len();
+            (templates, skipped)
+        } else {
+            (Vec::new(), 0)
+        };
         let panel = cx.new(|cx| {
             let mut subscriptions = Vec::new();
             let name = (!matches!(ask, Ask::DeleteFolder(..))).then(|| {
@@ -353,7 +380,13 @@ impl Laika {
             if let Some(field) = &name {
                 subscriptions.push(cx.subscribe(field, |_, _, _: &text_field::InputChanged, cx| cx.notify()));
             }
-            PresetPanel { app, ask: ask.clone(), name, folder, new_folder, boxes, _subscriptions: subscriptions }
+            let adaptive = templates.into_iter().map(|mask| {
+                let label = format!("{} · {} · {}%", mask.name, mask.components[0].shape.label(), mask.adjust.amount());
+                let checkbox = cx.new(|_| Checkbox::new(label, false));
+                subscriptions.push(cx.subscribe(&checkbox, |_, _, _: &checkbox::ChangeRequested, cx| cx.notify()));
+                (mask, checkbox)
+            }).collect();
+            PresetPanel { app, ask: ask.clone(), name, folder, new_folder, boxes, adaptive, skipped_masks, _subscriptions: subscriptions }
         });
         let title = match &ask {
             Ask::New => "New preset",
@@ -386,7 +419,8 @@ impl Laika {
         match ask {
             Ask::New => {
                 let photo = self.photo();
-                let preset = DevelopPreset::capture(&answer.name, &answer.folder, &photo.settings, photo.as_shot, &answer.groups);
+                let mut preset = DevelopPreset::capture(&answer.name, &answer.folder, &photo.settings, photo.as_shot, &answer.groups);
+                preset.adaptive_masks = answer.adaptive_masks;
                 self.presets.last_groups = Some(answer.groups);
                 let id = self.presets.add(preset);
                 let folder = self.presets.get(&id).map(|p| p.folder).unwrap_or_default();
@@ -429,7 +463,7 @@ impl Laika {
             groups.push(MenuItem::new("move-new", "New group…"));
             items.push(MenuItem::new("move", "Move to group").submenu(groups));
         }
-        if host::FILES {
+        if host::FILES && preset.adaptive_masks.is_empty() {
             items.push(MenuItem::new("export", "Export for Lightroom…"));
         }
         if !preset.builtin {
@@ -654,6 +688,7 @@ impl Laika {
             }
             for preset in folder.presets {
                 let active = preset.is_applied(&settings, as_shot);
+                let update = preset.has_adaptive_application(&settings);
                 let preview = preset.apply(&settings, as_shot);
                 let source = HoverSource::Preset(index);
                 let starred = folder.name != FAVOURITES && self.presets.is_favourite(&preset.id);
@@ -663,6 +698,7 @@ impl Laika {
                     .flex_none()
                     .pl(px(t.spacing.large))
                     .child(div().truncate().child(preset.name.clone()))
+                    .when(update, |row| row.child(div().text_color(p.text_muted).child("Update masks")))
                     .child(
                         div()
                             .flex()

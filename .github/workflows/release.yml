@@ -11,13 +11,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-release-${{ github.ref }}
+  group: desktop-release-${{ github.ref_type == 'tag' && 'tag' || github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   download-notes:
     name: Verify download tables
     runs-on: ubuntu-24.04
+    outputs:
+      already-published: ${{ steps.published.outputs.complete }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,13 +28,30 @@ jobs:
           set -euo pipefail
           rustc --edition=2024 scripts/release-downloads.rs -o "$RUNNER_TEMP/release-downloads"
           "$RUNNER_TEMP/release-downloads" --check
+      - name: Check for an already published release
+        if: github.ref_type == 'tag'
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LAIKA_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if assets=$(gh release view "$LAIKA_TAG" --json isDraft,assets \
+            --jq 'if .isDraft then empty else (.assets[] | select(.state == "uploaded" and .size > 0) | .name) end'); then
+            expected="$RUNNER_TEMP/expected-release-assets"
+            "$RUNNER_TEMP/release-downloads" --packages "$LAIKA_TAG" > "$expected"
+            printf '%s\n' SHA256SUMS.txt >> "$expected"
+            if ! comm -23 <(sort "$expected") <(sort <<< "$assets") | grep -q .; then
+              printf 'complete=true\n' >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
   package:
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && needs.download-notes.outputs.already-published != 'true'
     needs: download-notes
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

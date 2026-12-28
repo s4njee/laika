@@ -123,12 +123,22 @@ fn execute(
         .iter()
         .map(|path| path.display().to_string())
         .collect();
-    for failure in &delivered.failures {
-        eprintln!("{}: {}", failure.subject, failure.reason);
+    for finding in delivered.warnings.iter().chain(&delivered.failures) {
+        if let Some(id) = finding.photo {
+            eprintln!("{} (photo {id}): {}", finding.subject, finding.reason);
+        } else {
+            eprintln!("{}: {}", finding.subject, finding.reason);
+        }
     }
     let mut status = json!({
         "name": action.name, "photos": count, "written": written,
         "failed": delivered.failures.len(), "catalog_committed": false,
+        "failures": delivered.failures.iter().map(|failure| json!({
+            "photo": failure.photo, "name": failure.subject, "reason": failure.reason
+        })).collect::<Vec<_>>(),
+        "warnings": delivered.warnings.iter().map(|warning| json!({
+            "photo": warning.photo, "name": warning.subject, "reason": warning.reason
+        })).collect::<Vec<_>>(),
     });
     if !delivered.failures.is_empty() || delivered.cancelled {
         eprintln!("Action {} stopped during export.", action.name);

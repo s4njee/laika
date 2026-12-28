@@ -14,10 +14,11 @@
 //! each photo's own As-shot white, so copying the offsets would give each photo a different
 //! light. As Shot stays As Shot.
 
-use gpui_pre::{AppContext, Context, Entity, IntoElement, Render, Subscription, WeakEntity, Window, div, prelude::*, px};
+use gpui_pre::{App, AppContext, Context, Entity, IntoElement, Render, Subscription, WeakEntity, Window, div, prelude::*, px};
 use mkit::button::{Button, Size as ButtonSize, Variant as ButtonVariant};
 use mkit::checkbox::{self, Checkbox};
 use mkit::dialog::{Dialog, OpenChanged};
+use mkit::precision_slider::{self, PrecisionSlider};
 
 use crate::app::Laika;
 use crate::catalog::{Photo, PhotoId};
@@ -303,26 +304,120 @@ pub enum Mode {
     Sync,
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Choices {
+    groups: Vec<Group>,
+    sliders: Vec<Param>,
+}
+
+impl Choices {
+    fn read(text: &str) -> Self {
+        let keys: Vec<_> = text.split(',').collect();
+        let groups = keys.iter().filter_map(|key| Group::from_id(key)).collect();
+        let sliders = Param::TONE.into_iter().chain(Param::PRESENCE)
+            .filter(|p| keys.contains(&p.key())).collect();
+        Self { groups, sliders }
+    }
+
+    fn write(&self) -> String {
+        self.groups.iter().map(|g| g.id()).chain(self.sliders.iter().map(|p| p.key()))
+            .collect::<Vec<_>>().join(",")
+    }
+
+    fn apply(&self, target: &Photo, source: &Copied) -> Settings {
+        let mut settings = merge(target, source, &self.groups);
+        for &slider in &self.sliders {
+            settings.set(slider, source.settings.get(slider));
+        }
+        settings
+    }
+
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.sliders.is_empty()
+    }
+}
+
+struct GroupRow {
+    group: Group,
+    parent: Entity<Checkbox>,
+    children: Vec<(Param, Entity<Checkbox>)>,
+    expanded: bool,
+}
+
+impl GroupRow {
+    fn update_parent(&self, cx: &mut App) {
+        let count = self.children.iter().filter(|(_, b)| b.read(cx).is_checked()).count();
+        self.parent.update(cx, |b, cx| {
+            b.set_checked(count == self.children.len(), cx);
+            b.set_indeterminate(count > 0 && count < self.children.len(), cx);
+        });
+    }
+}
+
 /// The dialog's content.
 pub struct SyncPanel {
     app: WeakEntity<Laika>,
     mode: Mode,
     /// Photos a sync would change.
     count: usize,
-    boxes: Vec<(Group, Entity<Checkbox>)>,
+    rows: Vec<GroupRow>,
+    relative: bool,
+    deltas: Vec<(Param, Entity<PrecisionSlider>)>,
+    targets: Vec<PhotoId>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SyncPanel {
-    fn chosen(&self, cx: &Context<Self>) -> Vec<Group> {
-        self.boxes.iter().filter(|(_, b)| b.read(cx).is_checked()).map(|(g, _)| *g).collect()
+    fn chosen(&self, cx: &Context<Self>) -> Choices {
+        let mut chosen = Choices::default();
+        for row in &self.rows {
+            if row.parent.read(cx).is_checked() {
+                chosen.groups.push(row.group);
+            } else {
+                chosen.sliders.extend(row.children.iter().filter(|(_, b)| b.read(cx).is_checked()).map(|(p, _)| *p));
+            }
+        }
+        chosen
     }
 
     fn set_all(&mut self, on: bool, cx: &mut Context<Self>) {
-        for (_, b) in &self.boxes {
-            b.update(cx, |b, cx| b.set_checked(on, cx));
+        for row in &self.rows {
+            row.parent.update(cx, |b, cx| b.set_checked(on, cx));
+            for (_, child) in &row.children {
+                child.update(cx, |b, cx| b.set_checked(on, cx));
+            }
         }
         cx.notify();
+    }
+
+    fn deltas(&self, cx: &App) -> Vec<(Param, f32)> {
+        self.deltas.iter().filter_map(|(param, slider)| {
+            let value = slider.read(cx).value() as f32;
+            (value != 0.0).then_some((*param, value))
+        }).collect()
+    }
+
+    fn render_choices(&self, spacing: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        div().id("sync-settings-scroll").max_h(px(420.0)).overflow_y_scroll()
+            .flex().flex_col().gap(px(spacing))
+            .children(self.rows.iter().enumerate().map(|(index, row)| {
+                div().flex().flex_col().flex_shrink_0().gap(px(spacing))
+                    .child(div().flex().items_center().justify_between()
+                        .child(row.parent.clone())
+                        .when(!row.children.is_empty(), |line| line.child(
+                            Button::new(if row.expanded { "Hide sliders" } else { "Show sliders" })
+                                .id(ui::id(&format!("sync-expand-{}", row.group.id())))
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Small)
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.rows[index].expanded = !panel.rows[index].expanded;
+                                    cx.notify();
+                                }))
+                        )))
+                    .when(row.expanded, |r| r.children(row.children.iter().map(|(_, b)| {
+                        div().ml(px(24.0)).child(b.clone())
+                    })))
+            }))
     }
 }
 
@@ -330,9 +425,19 @@ impl Render for SyncPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let t = theme(cx);
-        let any = !self.chosen(cx).is_empty();
+        let deltas = self.deltas(cx);
+        let (affected, limited) = if self.relative {
+            self.app.upgrade().map(|app| app.read(cx).relative_counts(&self.targets, &deltas)).unwrap_or_default()
+        } else {
+            (0, 0)
+        };
+        let any = if self.relative { affected > 0 } else { !self.chosen(cx).is_empty() };
         let (title, action) = match self.mode {
             Mode::Copy => ("Choose the settings to copy.".to_string(), "Copy"),
+            Mode::Sync if self.relative => (
+                format!("Adjust {affected} selected photos. {limited} values will reach a slider limit."),
+                "Apply adjustments",
+            ),
             Mode::Sync => (
                 format!("Copy these settings from the active photo to the other {} selected.", self.count),
                 "Synchronize",
@@ -345,13 +450,27 @@ impl Render for SyncPanel {
             .gap(px(t.spacing.medium))
             .text_color(p.text)
             .child(title)
-            .child(div().flex().flex_col().gap(px(t.spacing.small)).children(self.boxes.iter().map(|(_, b)| b.clone())))
+            .when(self.mode == Mode::Sync, |panel| panel.child(
+                Button::new(if self.relative { "Copy absolute values" } else { "Adjust by…" })
+                    .id(ui::id("sync-relative-mode"))
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Small)
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.relative = !panel.relative;
+                        cx.notify();
+                    }))
+            ))
+            .when(self.relative, |panel| panel.child(
+                div().flex().flex_col().gap(px(t.spacing.small))
+                    .children(self.deltas.iter().map(|(_, slider)| slider.clone()))
+            ))
+            .when(!self.relative, |panel| panel.child(self.render_choices(t.spacing.small, cx)))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(t.spacing.small))
-                    .child(
+                    .when(!self.relative, |buttons| buttons.child(
                         Button::new("Check all")
                             .id(ui::id("sync-check-all"))
                             .variant(ButtonVariant::Ghost)
@@ -364,7 +483,7 @@ impl Render for SyncPanel {
                             .variant(ButtonVariant::Ghost)
                             .size(ButtonSize::Small)
                             .on_click(cx.listener(|panel, _, _, cx| panel.set_all(false, cx))),
-                    )
+                    ))
                     .child(div().flex_1())
                     .child(
                         Button::new("Cancel")
@@ -387,7 +506,12 @@ impl Render for SyncPanel {
                             .on_click(cx.listener(|panel, _, window, cx| {
                                 let (mode, groups) = (panel.mode, panel.chosen(cx));
                                 panel.app.update(cx, |app, cx| {
-                                    app.finish_sync_dialog(mode, groups, cx);
+                                    if panel.relative {
+                                        app.close_sync_dialog(cx);
+                                        app.adjust_by(&panel.targets, &panel.deltas(cx), cx);
+                                    } else {
+                                        app.finish_sync_dialog(mode, groups, cx);
+                                    }
                                     window.focus(&app.focus, cx);
                                 }).ok();
                             }))),
@@ -400,18 +524,19 @@ impl Render for SyncPanel {
 const REMEMBERED: &str = "sync_groups";
 
 impl Laika {
-    fn remembered_groups(&self) -> Vec<Group> {
+    fn remembered_groups(&self) -> Choices {
+        if let Some(choices) = &self.sync_choices { return choices.clone(); }
         let saved = self.db.as_ref().and_then(|db| crate::save::lock(db).meta(REMEMBERED));
         match saved {
-            Some(text) => text.split(',').filter_map(Group::from_id).collect(),
-            None => Group::ALL.into_iter().filter(|&g| g != Group::Location).collect(),
+            Some(text) => Choices::read(&text),
+            None => Choices { groups: Group::ALL.into_iter().filter(|&g| g != Group::Location).collect(), sliders: Vec::new() },
         }
     }
 
-    fn remember_groups(&self, groups: &[Group]) {
+    fn remember_groups(&mut self, choices: &Choices) {
+        self.sync_choices = Some(choices.clone());
         if let Some(db) = &self.db {
-            let text = groups.iter().map(|g| g.id()).collect::<Vec<_>>().join(",");
-            let _ = crate::save::lock(db).set_meta(REMEMBERED, &text);
+            let _ = crate::save::lock(db).set_meta(REMEMBERED, &choices.write());
         }
     }
 
@@ -434,17 +559,63 @@ impl Laika {
             return;
         }
         let remembered = self.remembered_groups();
-        let count = self.selected_count().saturating_sub(1);
+        let targets: Vec<_> = self.selected_photos().into_iter()
+            .filter(|&id| self.catalog.photo(id).exif.video.is_none()).collect();
+        let count = targets.len().saturating_sub(usize::from(targets.contains(&self.selected)));
         let app = cx.entity().downgrade();
         let panel = cx.new(|cx| {
-            let boxes: Vec<(Group, Entity<Checkbox>)> = Group::ALL
-                .into_iter()
-                .filter(|&g| g != Group::Location || crate::map::SUPPORTED)
-                .map(|g| (g, cx.new(|_| Checkbox::new(g.label(), remembered.contains(&g)))))
-                .collect();
-            let subscriptions =
-                boxes.iter().map(|(_, b)| cx.subscribe(b, |_, _, _: &checkbox::ChangeRequested, cx| cx.notify())).collect();
-            SyncPanel { app, mode, count, boxes, _subscriptions: subscriptions }
+            let mut rows = Vec::new();
+            let mut subscriptions = Vec::new();
+            for group in Group::ALL.into_iter().filter(|&g| g != Group::Location || crate::map::SUPPORTED) {
+                let index = rows.len();
+                let all = remembered.groups.contains(&group);
+                let label = match group {
+                    Group::Tone => "Basic tone",
+                    Group::Presence => "Presence",
+                    _ => group.label(),
+                };
+                let parent = cx.new(|_| Checkbox::new(label, all));
+                let children: Vec<_> = if matches!(group, Group::Tone | Group::Presence) {
+                    group.params().iter().map(|&p| {
+                        let selected = all || remembered.sliders.contains(&p);
+                        (p, cx.new(|_| Checkbox::new(p.label(), selected)))
+                    }).collect()
+                } else {
+                    Vec::new()
+                };
+                subscriptions.push(cx.subscribe(&parent, move |panel: &mut SyncPanel, _, e: &checkbox::ChangeRequested, cx| {
+                    for (_, child) in &panel.rows[index].children {
+                        child.update(cx, |b, cx| b.set_checked(e.0, cx));
+                    }
+                    cx.notify();
+                }));
+                for (_, child) in &children {
+                    subscriptions.push(cx.subscribe(child, move |panel: &mut SyncPanel, _, _: &checkbox::ChangeRequested, cx| {
+                        panel.rows[index].update_parent(cx);
+                        cx.notify();
+                    }));
+                }
+                let expanded = children.iter().any(|(p, _)| remembered.sliders.contains(p));
+                let row = GroupRow { group, parent, children, expanded };
+                if expanded {
+                    row.update_parent(cx);
+                }
+                rows.push(row);
+            }
+            let deltas = if mode == Mode::Sync {
+                Param::TONE.into_iter().map(|param| {
+                    let (min, max, step) = param.range();
+                    let slider = cx.new(|_| PrecisionSlider::new(
+                        format!("{} change", param.label()), 0.0, min - max, max - min,
+                        if param == Param::Exposure { 0.01 } else { step },
+                    ).bipolar(true));
+                    subscriptions.push(cx.subscribe(&slider, |_, _, _: &precision_slider::ChangeRequested, cx| cx.notify()));
+                    (param, slider)
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            SyncPanel { app, mode, count, rows, relative: false, deltas, targets, _subscriptions: subscriptions }
         });
         let focus = self.focus.clone();
         let title = if mode == Mode::Copy { "Copy settings" } else { "Synchronize settings" };
@@ -464,8 +635,9 @@ impl Laika {
         cx.notify();
     }
 
-    fn finish_sync_dialog(&mut self, mode: Mode, groups: Vec<Group>, cx: &mut Context<Self>) {
+    fn finish_sync_dialog(&mut self, mode: Mode, groups: Choices, cx: &mut Context<Self>) {
         self.close_sync_dialog(cx);
+        if groups.is_empty() { return; }
         self.remember_groups(&groups);
         match mode {
             Mode::Copy => {
@@ -497,21 +669,21 @@ impl Laika {
             return;
         }
         let targets: Vec<_> = self.selected_photos().into_iter().filter(|&id| id != self.selected).collect();
-        let count = self.apply_groups(&targets, &source, &[Group::Negative], "Sync film negative", cx);
+        let count = self.apply_groups(&targets, &source, &Choices { groups: vec![Group::Negative], ..Choices::default() }, "Sync film negative", cx);
         self.show_notice(format!("Synchronized film calibration to {count} photo{}", if count == 1 { "" } else { "s" }), cx);
     }
 
     /// Apply `groups` from `source` to `targets`, one history step each. Returns how many.
-    fn apply_groups(&mut self, targets: &[PhotoId], source: &Copied, groups: &[Group], label: &'static str, cx: &mut Context<Self>) -> usize {
+    fn apply_groups(&mut self, targets: &[PhotoId], source: &Copied, choices: &Choices, label: &'static str, cx: &mut Context<Self>) -> usize {
         let before = self.capture_photos(targets, true);
         let mut changed = Vec::new();
         for &id in targets {
             if !self.catalog.contains(id) || self.catalog.photo(id).exif.video.is_some() {
                 continue;
             }
-            let merged = merge(self.catalog.photo(id), source, groups);
+            let merged = choices.apply(self.catalog.photo(id), source);
             let photo = self.catalog.photo_mut(id);
-            let gps_changed = groups.contains(&Group::Location) && photo.gps() != source.gps;
+            let gps_changed = choices.groups.contains(&Group::Location) && photo.gps() != source.gps;
             if photo.settings == merged && !gps_changed { continue; }
             if gps_changed {
                 photo.set_location(Some(crate::geo::Location { gps: source.gps, source: crate::geo::Provenance::Copied }));
@@ -529,7 +701,7 @@ impl Laika {
         self.record_catalog_and_photos(None, description, before, None);
         self.auto_sync_base = self.has_photos().then(|| (self.selected, self.photo().settings));
         // Masks that find something (a sky, a subject) find it again in each photo they land on.
-        if groups.contains(&Group::Masks) {
+        if choices.groups.contains(&Group::Masks) {
             for &id in &changed {
                 self.ensure_found(id, cx);
             }
@@ -539,6 +711,42 @@ impl Laika {
         self.request_develop(cx);
         cx.notify();
         changed.len()
+    }
+
+    fn relative_counts(&self, targets: &[PhotoId], deltas: &[(Param, f32)]) -> (usize, usize) {
+        let mut affected = 0;
+        let mut limited = 0;
+        for &id in targets {
+            if !self.catalog.contains(id) { continue; }
+            let settings = self.catalog.photo(id).settings;
+            let mut changed = false;
+            for &(param, delta) in deltas {
+                let wanted = settings.get(param) + delta;
+                let (min, max, _) = param.range();
+                let actual = wanted.clamp(min as f32, max as f32);
+                limited += usize::from(wanted <= min as f32 || wanted >= max as f32);
+                changed |= actual != settings.get(param);
+            }
+            affected += usize::from(changed);
+        }
+        (affected, limited)
+    }
+
+    pub(crate) fn adjust_by(&mut self, targets: &[PhotoId], deltas: &[(Param, f32)], cx: &mut Context<Self>) {
+        let targets: Vec<_> = targets.iter().copied().filter(|&id| self.catalog.contains(id)).collect();
+        self.edit_photos(&targets, "adjust by", cx, |photo| {
+            let mut settings = photo.settings;
+            for &(param, delta) in deltas {
+                settings.set(param, settings.get(param) + delta);
+            }
+            if settings != photo.settings {
+                photo.settings = settings;
+                photo.record(format!("adjust-by-{}", photo.history.len()), "Adjust by", "");
+            }
+        });
+        self.take_auto_sync_before();
+        self.auto_sync_base = self.has_photos().then(|| (self.selected, self.photo().settings));
+
     }
 
     /// ⌥⌘⇧A: Auto Sync on or off.
@@ -637,6 +845,24 @@ mod tests {
     }
 
     /// Syncing only white balance leaves every other setting of every target as it was.
+    #[test]
+    fn photo_backlog_individual_settings_round_trip_and_preserve_other_edits() {
+        let mut catalog = Catalog::sample();
+        let mut source = photo(&mut catalog, 0);
+        source.settings = Settings::default().with(&[(Param::Exposure, 3.0), (Param::Contrast, 18.0), (Param::Dehaze, 42.0)]);
+        let selection = Choices::read(&format!("{},{}", Param::Contrast.key(), Param::Dehaze.key()));
+        assert_eq!(Choices::read(&selection.write()), selection);
+        assert!(Choices::read("").is_empty());
+        assert_eq!(Choices::read("tone,presence").groups, vec![Group::Tone, Group::Presence]);
+        for (i, exposure) in [-0.7, 0.4].into_iter().enumerate() {
+            let mut target = photo(&mut catalog, i + 1);
+            target.settings = target.settings.with(&[(Param::Exposure, exposure), (Param::Highlights, -20.0)]);
+            target.settings.masks = crate::imaging::masks::MaskSet::of(crate::imaging::masks::tests::three());
+            let expected = target.settings.with(&[(Param::Contrast, 18.0), (Param::Dehaze, 42.0)]);
+            assert_eq!(selection.apply(&target, &Copied::of(&source)), expected);
+        }
+    }
+
     #[test]
     fn white_balance_only_leaves_tone_alone() {
         let mut catalog = Catalog::sample();

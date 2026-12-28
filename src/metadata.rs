@@ -1346,7 +1346,7 @@ mod tests {
         // What a catalog made before masks stored for a photo as imported.
         assert_eq!(plain.digest(), "e09f7b429955c7aba1d3c027");
         let component = Component { shape: Shape::Linear { from: [0.5, 0.1], to: [0.5, 0.5] }, blend: Blend::Add, invert: false };
-        let masks = MaskSet::of(Masks { masks: vec![Mask { name: "Sky".into(), on: true, invert: false, components: vec![component], adjust: Default::default() }] });
+        let masks = MaskSet::of(Masks { masks: vec![Mask { name: "Sky".into(), preset: None, on: true, invert: false, components: vec![component], adjust: Default::default() }] });
         let mut masked = plain.clone();
         masked.settings.masks = masks;
         assert_eq!(masked.digest(), plain.digest());
@@ -1724,8 +1724,11 @@ mod tests {
         let samples = PathBuf::from(std::env::var("RAW_SAMPLES").expect("set RAW_SAMPLES"));
         let dir = temp_dir("dng");
         let path = dir.join("pentax.dng");
-        let fixture = samples.join("pentax-k1m2.dng");
-        let fixture = if fixture.is_file() { fixture } else { samples.join("pentax.dng") };
+        let fixture = ["pentax-k-1-ii.dng", "pentax-k1m2.dng", "pentax.dng"]
+            .map(|name| samples.join(name))
+            .into_iter()
+            .find(|path| path.is_file())
+            .expect("Pentax DNG fixture missing from RAW_SAMPLES");
         std::fs::copy(fixture, &path).unwrap();
         let exif = crate::ingest::probe(&path).unwrap().exif;
         let as_shot = crate::imaging::raw::as_shot(&path);

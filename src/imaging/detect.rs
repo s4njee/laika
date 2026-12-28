@@ -187,6 +187,10 @@ const NO_OBJECT: &str = "Nothing stands out in that box";
 const LEAST_COVER: f32 = 0.002;
 
 /// Whether the system has the frameworks needed to find `what`.
+pub(crate) fn empty_region(reason: &str) -> bool {
+    matches!(reason, NO_SKY | NO_SUBJECT)
+}
+
 pub fn supported(what: &Detect) -> bool {
     match what {
         // Worked out here from the pixels (an object, when Vision is missing or sees nothing).

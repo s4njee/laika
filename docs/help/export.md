@@ -9,3 +9,10 @@ For a mixed selection on macOS or Linux, choose a separate **Video preset** for 
 Set size and output sharpening for photos as needed. Review what metadata should travel with the copy. Use an export preset to repeat these settings later.
 
 Watch progress in Activity. Open the destination from the completed job or choose Show photo for a reported failure.
+
+If the selection needs review, **Check export** shows which originals are missing,
+which photos will use a smart preview or have too few cropped pixels, and which masks
+are unfinished. Locate originals, update masks and wait, or export the ready photos.
+The review keeps the remaining photos and their original sequence numbers so you can
+check them again. **Export with available pixels** accepts a smaller result for photos
+with usable sources.

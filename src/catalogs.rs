@@ -782,6 +782,7 @@ impl Laika {
         self.thumb_seen.clear();
         self.thumb_workers = 0;
         self.finder.clear_catalog();
+        self.sync_choices = None;
         self.preview = Preview::default();
         self.preview_error = None;
         self.gallery = None;

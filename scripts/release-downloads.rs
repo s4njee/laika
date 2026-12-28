@@ -12,8 +12,8 @@ const BEGIN: &str = "<!-- BEGIN GENERATED DOWNLOADS -->";
 const END: &str = "<!-- END GENERATED DOWNLOADS -->";
 const NOTES: &str = "docs/release-notes.md";
 const RELEASES: &str = "https://github.com/s4njee/laika/releases";
-// Pin the README to a published download record so later source changes cannot alter it.
-const README_TAG: &str = "v0.2.0";
+// Tag linked by the README download table.
+const README_TAG: &str = "v0.3.0";
 
 const APPLE_RAW: &str = "https://support.apple.com/en-us/120534";
 const APPLE_RAW_TAHOE: &str = "https://support.apple.com/en-us/122870";
@@ -102,6 +102,7 @@ impl Edition {
 
 fn historical(tag: &str) -> Option<(Edition, &str)> {
     match tag {
+        "v0.3.0" => Some((Edition::Current, &tag[1..])),
         "v0.2.0" | "v0.2.0-preview.1" => Some((Edition::ArchiveV02, &tag[1..])),
         "v0.1" | "v0.1.1" => Some((Edition::ArchiveV01, &tag[1..])),
         "nightly" => Some((Edition::ArchiveV01, "0.1.1-nightly.20260917.78e3150")),

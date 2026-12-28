@@ -10814,6 +10814,7 @@ fn point_colour_picker_adds_swatches_to_the_photo_and_to_the_active_mask(cx: &mu
     photo.origin = Origin::File { path: source };
     photo.settings = Default::default();
     photo.settings.masks = MaskSet::of(Masks { masks: vec![Mask {
+        preset: None,
         name: "Jacket".into(), on: true, invert: false,
         components: vec![Component { shape: Shape::Linear { from: [0.4, 0.5], to: [0.5, 0.5] }, blend: Blend::Add, invert: false }],
         adjust: Default::default(),
@@ -11793,4 +11794,96 @@ fn ffmpeg_setup_is_available_in_loupe_and_respects_work_offline(cx: &mut TestApp
     if std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|output| output.status.success()) {
         assert!(!app.read_with(main, |app, _| app.video_availability.missing(crate::video::Tool::Ffmpeg)));
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[gpui::test]
+fn photo_backlog_relative_adjustment_undoes_the_entire_selection(cx: &mut TestAppContext) {
+    let _catalog_window = CATALOG_WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = crate::catalog::Catalog::sample();
+    let ids: Vec<_> = catalog.photos().iter().take(3).map(|photo| photo.id).collect();
+    cx.update(crate::init);
+    let (app, main) = cx.add_window_view(|window, cx| {
+        Laika::with_test_catalog(catalog, dir.path().join("catalog.sqlite"), window, cx)
+    });
+    let amounts = [-0.70, 0.40, 4.90];
+    app.update(main, |app, cx| {
+        app.set_module(Module::Develop, cx);
+        app.select(ids[0], cx);
+        app.selection.select_all(&ids);
+        for (&id, exposure) in ids.iter().zip(amounts) {
+            app.catalog.photo_mut(id).settings.set(Param::Exposure, exposure);
+        }
+        app.toggle_auto_sync(cx);
+        app.run_auto_sync(cx);
+        app.adjust_by(&ids, &[(Param::Exposure, 0.30)], cx);
+        app.run_auto_sync(cx);
+        for (&id, expected) in ids.iter().zip([-0.40, 0.70, 5.0]) {
+            assert!((app.catalog.photo(id).settings.get(Param::Exposure) - expected).abs() < 0.001);
+        }
+        app.undo(cx);
+        for (&id, expected) in ids.iter().zip(amounts) {
+            assert_eq!(app.catalog.photo(id).settings.get(Param::Exposure), expected);
+        }
+    });
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[gpui::test]
+fn photo_backlog_bulk_masks_retry_offline_photos_without_selecting_them(cx: &mut TestAppContext) {
+    use crate::catalog::{Catalog, Origin};
+    use crate::imaging::detect::Detect;
+    use crate::imaging::masks::{Blend, Component, MaskSet, Masks, Shape, tests::mask};
+    use crate::mask_finder::{flat_map, has_unresolved_masks};
+
+    let _catalog_window = CATALOG_WINDOW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let sample = Catalog::sample();
+    let photos = (0..30).map(|id| {
+        let path = dir.path().join(format!("{id}.png"));
+        if id != 28 {
+            image::RgbImage::from_pixel(32, 24, image::Rgb([50, 100, 150])).save(&path).unwrap();
+        }
+        let mut photo = sample.photos()[0].clone();
+        photo.id = id;
+        photo.name = format!("{id}.png");
+        photo.origin = Origin::File { path };
+        photo.settings = Default::default();
+        let what = if id == 29 { Detect::Subject } else { Detect::Sky };
+        photo.settings.masks = MaskSet::of(Masks { masks: vec![mask("Detect", vec![Component {
+            shape: Shape::Detected { what, map: None, of: String::new() },
+            blend: Blend::Add, invert: false,
+        }], &[])] });
+        photo
+    }).collect();
+    let catalog = Catalog::new("Batch masks", photos, Vec::new(), 30);
+    cx.update(crate::init);
+    let (app, main) = cx.add_window_view(|window, cx| {
+        let mut app = Laika::with_test_catalog(catalog, dir.path().join("catalog.sqlite"), window, cx);
+        app.finder.detector = |kind, _| match kind {
+            Detect::Sky => Ok(flat_map(8, 6, 200)),
+            _ => Err("Detector unavailable".into()),
+        };
+        app
+    });
+    let active = app.read_with(main, |app, _| app.selected);
+    app.update(main, |app, cx| app.update_masks((0..30).collect(), cx));
+    let wait = |main: &mut VisualTestContext| {
+        for _ in 0..100 {
+            settle(main);
+            if !app.read_with(main, |app, _| app.mask_search_running()) { break; }
+            main.executor().advance_clock(std::time::Duration::from_millis(100));
+        }
+    };
+    let pending = |main: &mut VisualTestContext| app.read_with(main, |app, _| {
+        app.catalog.photos().iter().filter(|photo| has_unresolved_masks(photo)).map(|p| p.id).collect::<Vec<_>>()
+    });
+    wait(main);
+    assert_eq!(pending(main), vec![28, 29]);
+    image::RgbImage::from_pixel(32, 24, image::Rgb([50, 100, 150])).save(dir.path().join("28.png")).unwrap();
+    app.update(main, |app, cx| app.retry_failed_masks(cx));
+    wait(main);
+    assert_eq!(pending(main), vec![29]);
+    assert_eq!(app.read_with(main, |app, _| app.selected), active);
 }

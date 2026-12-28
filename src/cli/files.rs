@@ -99,15 +99,26 @@ pub(super) fn export(args: Args<'_>, defaults: &Prefs) -> Result<Output> {
     eprintln!("Exporting {} files with {preset_name}…", items.len());
     let progress = export::Progress::default();
     let proxies = session.as_ref().map(Session::proxies);
-    let report = export::run_with_progress(
+    let report = export::run_checked(
         &render,
         &items,
-        &progress,
+        &progress.cancel,
         proxies.as_ref(),
         |done, total| progress_line("Export", done, total),
     );
     for failure in &report.failed {
-        eprintln!("{}: {}", failure.subject, failure.reason);
+        if let Some(id) = failure.photo {
+            eprintln!("{} (photo {id}): {}", failure.subject, failure.reason);
+        } else {
+            eprintln!("{}: {}", failure.subject, failure.reason);
+        }
+    }
+    for warning in &report.warnings {
+        if let Some(id) = warning.photo {
+            eprintln!("{} (photo {id}): {}", warning.subject, warning.reason);
+        } else {
+            eprintln!("{}: {}", warning.subject, warning.reason);
+        }
     }
     eprintln!(
         "Exported {}, skipped {}, failed {}.",
@@ -120,6 +131,12 @@ pub(super) fn export(args: Args<'_>, defaults: &Prefs) -> Result<Output> {
             "written": report.written.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
             "skipped": report.skipped, "skipped_video": 0, "failed": report.failed.len(),
             "from_smart_previews": report.from_smart_previews,
+            "warnings": report.warnings.iter().map(|warning| json!({
+                "photo": warning.photo, "name": warning.subject, "reason": warning.reason
+            })).collect::<Vec<_>>(),
+            "failures": report.failed.iter().map(|failure| json!({
+                "photo": failure.photo, "name": failure.subject, "reason": failure.reason
+            })).collect::<Vec<_>>(),
         }),
         partial: !report.failed.is_empty() || report.cancelled,
     };
@@ -162,6 +179,7 @@ fn external_item(path: PathBuf, prefs: &Prefs) -> Result<Item> {
         .into_owned();
     Ok(Item {
         photo: None,
+        sequence_offset: None,
         name,
         origin: Origin::File { path },
         settings: edit,

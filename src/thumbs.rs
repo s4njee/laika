@@ -54,8 +54,7 @@ impl Laika {
             .map(|thumb| thumb.image.clone())
     }
 
-    /// The Timeline measures rows before it knows which ones it will paint. Start
-    /// work only for the rows that reached paint, and pump their requests together.
+    /// Queue thumbnails for a batch of visible cells before starting the workers.
     pub(crate) fn request_visible_thumbs(&mut self, ids: &[PhotoId], cx: &mut Context<Self>) {
         for &id in ids {
             if self.catalog.contains(id) {
@@ -95,7 +94,12 @@ impl Laika {
         if self.module == Module::Develop && self.preview.running && self.preview.photo != Some(self.selected) {
             return;
         }
-        while self.thumb_workers < WORKERS.min(crate::imaging::cores()) {
+        if self.thumb_queue.is_empty() {
+            self.finish_thumbnail_activity(cx);
+            return;
+        }
+        let worker_limit = WORKERS.min(crate::imaging::cores());
+        while self.thumb_workers < worker_limit {
             let Some(id) = self.thumb_queue.pop_front() else { break };
             // Skip photos that scrolled out of view before their turn came.
             let recent = self.thumb_seen.get(&id).is_some_and(|&f| f + 2 >= self.frame);
