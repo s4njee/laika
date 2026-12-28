@@ -135,6 +135,10 @@ impl Checkbox {
         self.indeterminate = false;
         cx.notify();
     }
+    pub fn set_indeterminate(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.indeterminate = value;
+        cx.notify();
+    }
     fn request_toggle(&mut self, cx: &mut Context<Self>) {
         if self.disabled {
             return;

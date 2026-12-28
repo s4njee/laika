@@ -91,5 +91,6 @@ with Pillow and NumPy installed before bundling.
 
 - [User guide](docs/user-guide.md) — workflows, keyboard shortcuts, and Apple Photos access.
 - [Product site source](site/README.md) — run the local site preview and see how its captures were made.
-- [Shipping roadmap](backlog-ship.md) and [feature backlog](backlog.md) — release priorities and planned editing features.
+- [Photo editing backlog](backlogv4.md) — priorities and acceptance checks for the next editing features.
+- [Shipping roadmap](backlog-ship.md) and [original feature backlog](backlog.md) — release priorities and Lightroom Classic parity.
 - [Browser prototype](webasm/plan.md) — an experimental WebAssembly build, separate from the macOS app.

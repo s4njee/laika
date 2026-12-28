@@ -404,7 +404,8 @@ pub struct Laika {
     pub(crate) cull_mode: crate::cull_mode::CullMode,
     pub zoom: Zoom,
     /// Copied settings and the groups chosen to paste.
-    pub clipboard: Option<(crate::sync_settings::Copied, Vec<crate::sync_settings::Group>)>,
+    pub clipboard: Option<(crate::sync_settings::Copied, crate::sync_settings::Choices)>,
+    pub(crate) sync_choices: Option<crate::sync_settings::Choices>,
     /// The Copy / Sync Settings dialog.
     pub sync_dialog: Option<(Entity<Dialog>, Subscription)>,
     /// The Export dialog.
@@ -1021,6 +1022,7 @@ impl Laika {
             cull_mode: Default::default(),
             zoom: Zoom::Fit,
             clipboard: None,
+            sync_choices: None,
             sync_dialog: None,
             export_dialog: None,
             #[cfg(not(target_family = "wasm"))]
@@ -3170,6 +3172,8 @@ impl Render for Laika {
                 .on_action(cx.listener(|this, _: &CopySettings, _, cx| this.open_copy_dialog(cx)))
                 .on_action(cx.listener(|this, _: &PasteSettings, _, cx| this.paste_settings(cx)))
                 .on_action(cx.listener(|this, _: &SyncSettings, _, cx| this.open_sync_settings(cx)))
+                .on_action(cx.listener(|this, _: &UpdateMasks, _, cx| this.update_selected_masks(cx)))
+                .on_action(cx.listener(|this, _: &RetryFailedMasks, _, cx| this.retry_failed_masks(cx)))
                 .on_action(cx.listener(|this, _: &PasteFromPrevious, _, cx| this.apply_previous(cx)))
                 .on_action(cx.listener(|this, _: &ToggleAutoSync, _, cx| this.toggle_auto_sync(cx)))
                 .on_action(cx.listener(|this, _: &MatchExposures, _, cx| this.match_total_exposures(cx)))

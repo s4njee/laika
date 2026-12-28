@@ -872,6 +872,8 @@ pub fn presets_path() -> PathBuf {
 #[derive(Clone)]
 pub struct Item {
     pub photo: Option<crate::catalog::PhotoId>,
+    /// Position in the original selection when preflight holds back some items.
+    pub(crate) sequence_offset: Option<usize>,
     pub name: String,
     pub origin: Origin,
     pub settings: Settings,
@@ -887,6 +889,7 @@ impl Item {
     pub fn of(photo: &Photo) -> Self {
         Item {
             photo: Some(photo.id),
+            sequence_offset: None,
             name: photo.name.clone(),
             origin: photo.origin.clone(),
             settings: photo.settings,
@@ -998,6 +1001,7 @@ pub struct Report {
     /// Names whose file was already there, with "Skip".
     pub skipped: usize,
     pub failed: Vec<crate::activity::Failure>,
+    pub(crate) warnings: Vec<crate::activity::Failure>,
     pub cancelled: bool,
     /// Photos written from their smart preview because the original was offline: these are
     /// at most `smart_preview::EDGE` pixels on the long side, whatever size was asked for.
@@ -1029,7 +1033,7 @@ pub fn plan(settings: &ExportSettings, items: &[Item]) -> Vec<Option<PathBuf>> {
         .enumerate()
         .map(|(i, item)| {
             let ext = item.extension(settings);
-            let stem = file_stem(&settings.template, &settings.custom_text, item, settings.start_number + i);
+            let stem = file_stem(&settings.template, &settings.custom_text, item, settings.start_number + item.sequence_offset.unwrap_or(i));
             let name = |n: usize| {
                 let stem = if n == 0 { stem.clone() } else { format!("{stem}-{n}") };
                 if ext.is_empty() { stem } else { format!("{stem}.{ext}") }
@@ -1418,6 +1422,108 @@ pub(crate) fn run_with_progress(
     })
 }
 
+pub(crate) struct Preflight {
+    pub photo: Option<crate::catalog::PhotoId>,
+    pub name: String,
+    pub missing: bool,
+    pub preview: bool,
+    pub masks: bool,
+    pub details: Vec<String>,
+}
+
+impl Preflight {
+    pub(crate) fn blocked(&self) -> bool { self.missing || self.masks }
+}
+
+pub(crate) fn preflight(item: &Item, settings: &ExportSettings, proxies: Option<&crate::smart_preview::Proxies>) -> Option<Preflight> {
+    use crate::smart_preview::Status;
+    if item.clip.is_some() { return None; }
+    let original = item.file_type(settings) == FileType::Original;
+    let status = proxies.map_or_else(|| crate::smart_preview::status(&item.origin), |proxies| proxies.status(&item.origin));
+    let mut missing = status == Status::Missing || (original && status == Status::Preview);
+    let mut preview = !original && status == Status::Preview;
+    let masks = if original { Vec::new() } else { crate::mask_finder::unresolved_masks(item.settings.masks, &item.origin) };
+    let mut details = Vec::new();
+    if missing {
+        details.push("Original is unavailable".into());
+    } else if !original && (preview || settings.resize.is_some()) {
+        let decoded = if preview {
+            let proxies = proxies.cloned().or_else(crate::smart_preview::Proxies::current);
+            proxies.ok_or_else(|| "Smart preview is unavailable".to_string())
+                .and_then(|store| store.load(&item.origin, None)).map(|image| (image, true))
+        } else {
+            load_source_with_proxies(&item.origin, Some(1024), proxies)
+        };
+        match decoded {
+            Ok((source, from_preview)) => {
+                preview = from_preview;
+                let scale = match (&item.origin, from_preview) {
+                    (_, true) => 1.0,
+                    (Origin::Sample(_), false) => source.width as f32 / crate::imaging::scene::FULL_WIDTH as f32,
+                    _ => source.scale,
+                };
+                let full = |side| (side as f32 / scale.max(f32::EPSILON)).round() as u32;
+                let prepared = Prepared::for_one_develop(Arc::new(source));
+                let warp = prepared.warp_at(&item.settings, full(prepared.width()) as f32, full(prepared.height()) as f32);
+                let (w, h) = warp.size();
+                let (w, h) = item.settings.crop.output_size(w as u32, h as u32);
+                if from_preview {
+                    details.push(format!("Smart preview · {w} × {h} cropped pixels available"));
+                }
+                if settings.resize.is_some() && (settings.dont_enlarge || from_preview) {
+                    match settings.framing.layout((w, h), settings.resize, false) {
+                        Ok(layout) if layout.photo.0 > w || layout.photo.1 > h => details.push(format!(
+                            "Requested {} × {} photo from {w} × {h} cropped pixels", layout.photo.0, layout.photo.1
+                        )),
+                        Ok(_) => {}
+                        Err(reason) => { missing = true; details.push(reason); }
+                    }
+                }
+            }
+            Err(reason) => { missing = true; details.push(reason); }
+        }
+    }
+    if !masks.is_empty() {
+        details.push(format!("Unresolved masks · {}", masks.join(", ")));
+    }
+    (!details.is_empty()).then(|| Preflight {
+        photo: item.photo, name: item.name.clone(), missing, preview, masks: !masks.is_empty(), details,
+    })
+}
+
+pub(crate) fn run_checked(
+    settings: &ExportSettings, items: &[Item], cancel: &AtomicBool,
+    proxies: Option<&crate::smart_preview::Proxies>, advanced: impl Fn(usize, usize) + Sync,
+) -> Report {
+    let mut ready = Vec::new();
+    let mut failures = Vec::new();
+    let mut warnings = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) { return Report { cancelled: true, ..Default::default() }; }
+        if let Some(issue) = preflight(item, settings, proxies) {
+            let block = issue.blocked() || issue.preview;
+            let detail = crate::activity::Failure::new(issue.photo, issue.name, issue.details.join(" · "));
+            if block {
+                failures.push(detail);
+                continue;
+            }
+            // Don't Enlarge already authorizes smaller output from an available original.
+            warnings.push(detail);
+        }
+        let mut item = item.clone();
+        item.sequence_offset.get_or_insert(index);
+        ready.push(item);
+    }
+    let mut report = if ready.is_empty() {
+        Report::default()
+    } else {
+        run_counted(settings, &ready, cancel, proxies, |done, _| advanced(done + failures.len(), items.len()))
+    };
+    report.failed.extend(failures);
+    report.warnings.extend(warnings);
+    report
+}
+
 fn write_item(
     item: &Item, path: &Path, settings: &ExportSettings, cancel: &AtomicBool,
     proxies: Option<&crate::smart_preview::Proxies>,
@@ -1594,9 +1700,38 @@ pub(crate) mod tests {
     use super::*;
     use crate::catalog::SAMPLE_WHITE;
 
+    #[test]
+    fn photo_backlog_preflight_blocks_an_offline_proxy_with_a_pending_sky() {
+        use crate::imaging::masks::{Blend, Component, MaskSet, Masks, Shape, tests::mask};
+        use crate::imaging::detect::Detect;
+        let dir = tempfile::tempdir().unwrap();
+        let proxies = crate::smart_preview::Proxies::at(dir.path().join("previews"));
+        let mut photo = item("offline.png", 0);
+        photo.photo = Some(73);
+        photo.origin = Origin::File { path: dir.path().join("offline.png") };
+        let source = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2000, 400, image::Rgb([60, 110, 150])));
+        proxies.put(&photo.origin, crate::imaging::SourceImage::from_dynamic(&source, 2000)).unwrap();
+        photo.settings.masks = MaskSet::of(Masks { masks: vec![mask("Sky", vec![Component {
+            shape: Shape::Detected { what: Detect::Sky, map: None, of: String::new() },
+            blend: Blend::Add,
+            invert: false,
+        }], &[])] });
+        let settings = ExportSettings {
+            folder: dir.path().join("output"), resize: Some(Resize::LongEdge(4000)), ..Default::default()
+        };
+        let finding = preflight(&photo, &settings, Some(&proxies)).unwrap();
+        assert!(finding.preview && finding.masks && finding.blocked());
+        assert!(finding.details.iter().any(|line| line.contains("2000")));
+        assert!(finding.details.iter().any(|line| line.contains("4000")));
+        let report = run_checked(&settings, &[photo], &AtomicBool::new(false), Some(&proxies), |_, _| {});
+        assert_eq!(report.failed[0].photo, Some(73));
+        assert!(report.written.is_empty() && !settings.folder.exists());
+    }
+
     fn item(name: &str, i: usize) -> Item {
         Item {
             photo: None,
+            sequence_offset: None,
             name: name.into(),
             origin: Origin::Sample(i),
             settings: Settings::default(),
@@ -1744,6 +1879,7 @@ pub(crate) mod tests {
                 .flat_map(|round| files.iter().enumerate().map(move |(i, path)| (round, i, path.clone())))
                 .map(|(round, i, path)| Item {
                     photo: None,
+                    sequence_offset: None,
                     name: format!("{round}-{i}.raw"),
                     origin: Origin::File { path },
                     settings: edit,

@@ -536,6 +536,7 @@ impl Laika {
         let Some(mask) = self.selected_mask() else { return };
         let masks = self.masks();
         let mut copy = masks.masks[mask].clone();
+        copy.preset = None;
         // A duplicate is a local adjustment mask; only the original controls transparency.
         for part in &mut copy.components {
             if let Shape::Detected { what, .. } = &mut part.shape && *what == Detect::CutoutSubject {
@@ -1057,7 +1058,7 @@ fn insert(masks: &mut Masks, shape: Shape, into: Destination, place: (usize, usi
         }
         _ => {
             let name = free_name(masks);
-            masks.masks.push(Mask { name, on: true, invert: false, components: vec![Component { shape, blend: Blend::Add, invert: false }], adjust: Default::default() });
+            masks.masks.push(Mask { name, preset: None, on: true, invert: false, components: vec![Component { shape, blend: Blend::Add, invert: false }], adjust: Default::default() });
         }
     }
 }

@@ -1321,7 +1321,7 @@ mod tests {
         // What a catalog made before masks stored for a photo as imported.
         assert_eq!(plain.digest(), "e09f7b429955c7aba1d3c027");
         let component = Component { shape: Shape::Linear { from: [0.5, 0.1], to: [0.5, 0.5] }, blend: Blend::Add, invert: false };
-        let masks = MaskSet::of(Masks { masks: vec![Mask { name: "Sky".into(), on: true, invert: false, components: vec![component], adjust: Default::default() }] });
+        let masks = MaskSet::of(Masks { masks: vec![Mask { name: "Sky".into(), preset: None, on: true, invert: false, components: vec![component], adjust: Default::default() }] });
         let mut masked = plain.clone();
         masked.settings.masks = masks;
         assert_eq!(masked.digest(), plain.digest());

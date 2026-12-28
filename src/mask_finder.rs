@@ -20,7 +20,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}};
 use gpui_pre::Context;
 
 use crate::app::Laika;
-use crate::catalog::{Origin, PhotoId, load_source};
+use crate::catalog::{Origin, Photo, PhotoId, load_source_with_proxies};
 use crate::imaging::detect::{self, Detect, Map};
 use crate::imaging::masks::{self, MaskSet, Masks, Range, Shape};
 use crate::imaging::SourceImage;
@@ -51,6 +51,7 @@ pub struct Finder {
     running: HashSet<(String, String)>,
     /// Why the last search for a thing came back with nothing.
     pub failed: HashMap<(String, String), String>,
+    failed_photos: HashSet<PhotoId>,
     /// The detectors. (Tests put their own here.)
     pub detector: fn(&Detect, &SourceImage) -> Result<Map, String>,
     pub depth: fn(&Path) -> Option<Map>,
@@ -62,7 +63,7 @@ pub struct Finder {
 
 impl Default for Finder {
     fn default() -> Self {
-        Finder { running: HashSet::new(), failed: HashMap::new(), detector: detect::detect, depth: detect::depth_in, checked: None, warmed: false }
+        Finder { running: HashSet::new(), failed: HashMap::new(), failed_photos: HashSet::new(), detector: detect::detect, depth: detect::depth_in, checked: None, warmed: false }
     }
 }
 
@@ -70,6 +71,7 @@ impl Finder {
     pub(crate) fn clear_catalog(&mut self) {
         self.running.clear();
         self.failed.clear();
+        self.failed_photos.clear();
         self.checked = None;
     }
 
@@ -89,6 +91,34 @@ fn waiting(shape: &Shape, stamp: &str, file: Option<&Path>) -> Option<Wanted> {
         Shape::Detected { what, map, of } if map.is_none() || of != stamp => Some(Wanted::Thing(*what)),
         Shape::Range { range: Range::Depth { .. }, map, of } if map.is_none() || of != stamp => file.map(|f| Wanted::Depth(f.to_path_buf())),
         _ => None,
+    }
+}
+
+/// The names of active areas whose maps still need to be resolved.
+pub(crate) fn unresolved_masks(set: MaskSet, origin: &Origin) -> Vec<String> {
+    if set.is_none() { return Vec::new(); }
+    let stamp = origin.cache_key();
+    set.get().masks.iter().filter(|mask| mask.on && mask.adjust.amount() > 0
+        && mask.components.iter().any(|component| match &component.shape {
+            Shape::Detected { map, of, .. } | Shape::Range { range: Range::Depth { .. }, map, of } =>
+                map.is_none() || *of != stamp,
+            _ => false,
+        })).map(|mask| mask.name.clone()).collect()
+}
+
+pub(crate) fn has_unresolved_masks(photo: &Photo) -> bool {
+    !unresolved_masks(photo.settings.masks, &photo.origin).is_empty()
+}
+
+fn search(want: Wanted, origin: &Origin, detector: fn(&Detect, &SourceImage) -> Result<Map, String>,
+          depth: fn(&Path) -> Option<Map>, proxies: Option<&crate::smart_preview::Proxies>) -> Result<Map, String> {
+    match want {
+        Wanted::Thing(what) => {
+            let edge = if what == Detect::CutoutSubject { detect::CUTOUT_EDGE } else { DETECT_EDGE };
+            let (source, _) = load_source_with_proxies(origin, Some(edge), proxies)?;
+            detector(&what, &source)
+        }
+        Wanted::Depth(path) => depth(&path).ok_or_else(|| "This photo's file has no depth map".to_string()),
     }
 }
 
@@ -168,6 +198,11 @@ impl Laika {
         let after = MaskSet::of(masks);
         if after != before {
             self.replace_masks(id, before, after);
+            if let Some((base_id, base)) = &mut self.auto_sync_base
+                && *base_id == id && base.masks == before
+            {
+                base.masks = after;
+            }
             if id == self.selected {
                 self.request_develop(cx);
             }
@@ -185,16 +220,8 @@ impl Laika {
             let cancel = Arc::new(AtomicBool::new(false));
             let activity = self.start_activity("Find mask", crate::activity::Meter::Unknown(cancel.clone()), cx);
             let name = name.clone();
-            let job = cx.background_executor().spawn(async move {
-                match want {
-                    Wanted::Thing(what) => {
-                        let edge = if what == Detect::CutoutSubject { detect::CUTOUT_EDGE } else { DETECT_EDGE };
-                        let source = load_source(&origin, Some(edge))?;
-                        detector(&what, &source)
-                    }
-                    Wanted::Depth(path) => depth(&path).ok_or_else(|| "This photo's file has no depth map".to_string()),
-                }
-            });
+            let proxies = crate::smart_preview::Proxies::current();
+            let job = cx.background_executor().spawn(async move { search(want, &origin, detector, depth, proxies.as_ref()) });
             cx.spawn(async move |this, cx| {
                 let result = job.await;
                 this.update(cx, |this, cx| {
@@ -207,6 +234,7 @@ impl Laika {
                     if this.generation == generation {
                         this.finder.running.remove(&key);
                         if cancelled {
+                            this.finder.failed_photos.insert(id);
                             this.finder.failed.insert(key, "Search cancelled. Use Find Again to retry.".into());
                         } else { this.found(id, key, result, cx); }
                     }
@@ -216,6 +244,113 @@ impl Laika {
             .detach();
             cx.notify();
         }
+    }
+
+    pub(crate) fn mask_search_running(&self) -> bool { !self.finder.running.is_empty() }
+
+    pub(crate) fn update_selected_masks(&mut self, cx: &mut Context<Self>) {
+        self.update_masks(self.selected_photos(), cx);
+    }
+
+    pub(crate) fn retry_failed_masks(&mut self, cx: &mut Context<Self>) {
+        let ids = self.catalog.photos().iter().filter(|photo| self.finder.failed_photos.contains(&photo.id))
+            .map(|photo| photo.id).collect();
+        self.update_masks(ids, cx);
+    }
+
+    pub(crate) fn update_masks(&mut self, ids: Vec<PhotoId>, cx: &mut Context<Self>) {
+        let mut jobs = Vec::new();
+        let mut requested = Vec::new();
+        for id in ids.iter().copied().filter(|&id| self.catalog.contains(id)) {
+            let photo = self.catalog.photo(id);
+            if photo.settings.masks.is_none() { continue; }
+            let stamp = photo.origin.cache_key();
+            let mut masks = (*photo.settings.masks.get()).clone();
+            masks.masks.retain(|mask| mask.on && mask.adjust.amount() > 0);
+            for want in settle(&mut masks, &stamp, photo.origin.path()) {
+                let key = (stamp.clone(), want.key());
+                requested.push((id, key.clone()));
+                if self.finder.running.insert(key.clone()) {
+                    self.finder.failed.remove(&key);
+                    jobs.push((id, key, want, photo.origin.clone(), photo.name.clone()));
+                }
+            }
+        }
+        // Also apply maps already on file, including maps shared with virtual copies.
+        for &id in &ids {
+            self.ensure_found(id, cx);
+        }
+        if jobs.is_empty() { return; }
+        for &id in &ids {
+            self.finder.failed_photos.remove(&id);
+        }
+        let generation = self.generation;
+        let detector = self.finder.detector;
+        let depth = self.finder.depth;
+        let progress = Arc::new(crate::export::Progress::default());
+        progress.total.store(jobs.len(), Relaxed);
+        let activity = self.start_activity("Update masks", crate::activity::Meter::Files(progress.clone()), cx);
+        let worker_progress = progress.clone();
+        let work = cx.background_executor().spawn(async move {
+            jobs.into_iter().map(|(id, key, want, origin, name)| {
+                let result = if worker_progress.cancelled() { None } else {
+                    let result = search(want.clone(), &origin, detector, depth, None);
+                    worker_progress.done.fetch_add(1, Relaxed);
+                    Some(result)
+                };
+                (id, key, want, name, result)
+            }).collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = work.await;
+            this.update(cx, |this, cx| {
+                let mut failures = Vec::new();
+                let mut notes = Vec::new();
+                let cancelled = progress.cancelled() || this.generation != generation;
+                if this.generation == generation {
+                    for (id, key, want, name, result) in results {
+                        if cancelled {
+                            this.finder.failed.insert(key.clone(), "Mask update cancelled. Use Update Masks to retry.".into());
+                            this.finder.failed_photos.insert(id);
+                        } else {
+                            match result {
+                                Some(Ok(map)) => masks::learn_map(&key.0, &key.1, masks::put_map(map)),
+                                Some(Err(reason)) => {
+                                    if matches!(want, Wanted::Thing(Detect::Sky | Detect::Subject | Detect::Background))
+                                        && detect::empty_region(&reason)
+                                    {
+                                        // An empty selection is a finished detection and exports as it looks.
+                                        let empty = Map { width: 1, height: 1, data: vec![0] };
+                                        masks::learn_map(&key.0, &key.1, masks::put_map(empty));
+                                        notes.push(crate::activity::Note { subject: name, detail: reason });
+                                    } else {
+                                        this.finder.failed.insert(key.clone(), reason.clone());
+                                        failures.push(crate::activity::Failure::new(Some(id), name, reason));
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        this.finder.running.remove(&key);
+                    }
+                    for (id, key) in requested {
+                        if this.finder.failed.contains_key(&key) {
+                            this.finder.failed_photos.insert(id);
+                        }
+                    }
+                    if !cancelled {
+                        for id in ids {
+                            this.ensure_found(id, cx);
+                        }
+                    }
+                }
+                let summary = if cancelled { "Mask update cancelled".to_string() } else {
+                    format!("Masks updated · {} searches found no match · {} failed", notes.len(), failures.len())
+                };
+                this.activity_notes(activity, notes);
+                this.finish_activity(activity, summary, failures, None, cx);
+            }).ok();
+        }).detach();
     }
 
     /// A search came back: keep the map as found for this photo and write it into the masks
@@ -232,11 +367,12 @@ impl Laika {
                 self.finder.look_again();
                 // What was found goes to the catalog with the next write: see that there is one,
                 // even if the mask that asked has been deleted meanwhile.
-                self.dirty.insert(id);
+                if self.catalog.contains(id) { self.dirty.insert(id); }
                 self.save_now(cx);
             }
             Err(message) => {
                 self.finder.failed.insert(key, message.clone());
+                self.finder.failed_photos.insert(id);
                 if id == self.selected {
                     self.show_notice(message, cx);
                 }
@@ -321,7 +457,11 @@ impl Laika {
         };
         let stamp = self.source_stamp(self.selected);
         Some(if map.is_some() && *of == stamp {
-            "Found for this photo".into()
+            if map.and_then(masks::map).is_some_and(|m| m.width == 1 && m.height == 1 && m.data == [0]) {
+                "No matching region".into()
+            } else {
+                "Found for this photo".into()
+            }
         } else if let Some(error) = self.finder.error(&stamp, &key) {
             error.to_string()
         } else {
@@ -344,7 +484,7 @@ mod tests {
 
     fn mask_of(shapes: Vec<Shape>) -> Masks {
         let components = shapes.into_iter().map(|shape| Component { shape, blend: Blend::Add, invert: false }).collect();
-        Masks { masks: vec![Mask { name: "Mask 1".into(), on: true, invert: false, components, adjust: Default::default() }] }
+        Masks { masks: vec![Mask { name: "Mask 1".into(), preset: None, on: true, invert: false, components, adjust: Default::default() }] }
     }
 
     #[test]

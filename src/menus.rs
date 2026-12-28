@@ -297,7 +297,7 @@ impl Laika {
                 Find | SelectAll | ExtendPrevious | ExtendNext | CreateVirtualCopy | TogglePick
                 | Unpick | Reject | Rate0 | Rate1 | Rate2 | Rate3 | Rate4 | Rate5 | LabelRed
                 | LabelYellow | LabelGreen | LabelBlue | LabelPurple | AutoTone | AutoWhiteBalance
-                | ResetSettings | CopySettings | ToggleAutoSync | ToggleQuickCollection
+                | ResetSettings | CopySettings | ToggleAutoSync | ToggleQuickCollection | UpdateMasks | RetryFailedMasks
                 | PreviousPhoto | NextPhoto | PhotoAbove | PhotoBelow | FullScreenPreview
                 | LargerPhotos | SmallerPhotos => has_photo,
             }

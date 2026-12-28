@@ -188,13 +188,32 @@ impl Local {
 }
 
 /// One mask's local adjustments; all zero does nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Adjust {
+    amount: u8,
     values: [f32; 14],
     pub(crate) point_colours: super::point_colour::PointColours,
 }
 
+impl Default for Adjust {
+    fn default() -> Self {
+        Self { amount: 100, values: [0.0; 14], point_colours: Default::default() }
+    }
+}
+
 impl Adjust {
+    pub fn amount(&self) -> u8 {
+        self.amount
+    }
+
+    pub fn set_amount(&mut self, percent: f32) {
+        self.amount = percent.round().clamp(0.0, 200.0) as u8;
+    }
+
+    pub(crate) fn strength(&self) -> f32 {
+        f32::from(self.amount) / 100.0
+    }
+
     pub fn get(&self, l: Local) -> f32 {
         self.values[l.index()]
     }
@@ -219,7 +238,7 @@ impl Adjust {
     }
 
     pub fn is_zero(&self) -> bool {
-        self.sliders_are_zero() && self.point_colours.is_empty()
+        self.amount == 100 && self.sliders_are_zero() && self.point_colours.is_empty()
     }
 }
 
@@ -418,6 +437,7 @@ pub struct Component {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mask {
     pub name: String,
+    pub(crate) preset: Option<String>,
     /// Off: the mask changes nothing, but stays in the list (and can still be shown).
     pub on: bool,
     pub invert: bool,
@@ -571,6 +591,15 @@ impl Masks {
                         hash.real(value + 0.0);
                     }
                 }
+            }
+            if mask.adjust.amount != 100 {
+                hash.word(u64::MAX - 1);
+                hash.bytes(&[mask.adjust.amount]);
+            }
+            if let Some(preset) = &mask.preset {
+                hash.word(u64::MAX - 2);
+                hash.word(preset.len() as u64);
+                hash.bytes(preset.as_bytes());
             }
             hash.word(mask.components.len() as u64);
             for component in &mask.components {
@@ -742,11 +771,17 @@ fn stroke_from_json(v: &Value) -> Option<Stroke> {
 fn mask_to_json(mask: &Mask, stroke: &mut dyn FnMut(&Arc<Stroke>) -> Value) -> Value {
     let mut map = Fields::new();
     map.insert("name".into(), json!(mask.name));
+    if let Some(preset) = &mask.preset {
+        map.insert("preset".into(), json!(preset));
+    }
     if !mask.on {
         map.insert("off".into(), json!(true));
     }
     if mask.invert {
         map.insert("invert".into(), json!(true));
+    }
+    if mask.adjust.amount != 100 {
+        map.insert("amount".into(), json!(mask.adjust.amount));
     }
     let adjust: Fields = Local::ALL.into_iter().filter(|&l| mask.adjust.get(l) != 0.0).map(|l| (l.id().to_string(), number(mask.adjust.get(l)))).collect();
     if !adjust.is_empty() {
@@ -855,6 +890,9 @@ fn masks_from_json(v: &Value, stroke: &dyn Fn(&Value) -> Option<Arc<Stroke>>) ->
     let mask = |v: &Value| {
         let map = v.as_object()?;
         let mut adjust = Adjust::default();
+        if let Some(amount) = real(map.get("amount")) {
+            adjust.set_amount(amount);
+        }
         for (id, value) in map.get("adjust").and_then(Value::as_object).into_iter().flatten() {
             if let (Some(local), Some(value)) = (Local::from_id(id), real(Some(value))) {
                 adjust.set(local, value);
@@ -862,6 +900,7 @@ fn masks_from_json(v: &Value, stroke: &dyn Fn(&Value) -> Option<Arc<Stroke>>) ->
         }
         adjust.point_colours = super::point_colour::PointColours::from_json(&v["point_colours"]);
         Some(Mask {
+            preset: map.get("preset").and_then(Value::as_str).map(str::to_string),
             name: map.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
             on: !map.get("off").and_then(Value::as_bool).unwrap_or(false),
             invert: map.get("invert").and_then(Value::as_bool).unwrap_or(false),
@@ -1799,7 +1838,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn mask(name: &str, components: Vec<Component>, adjust: &[(Local, f32)]) -> Mask {
-        Mask { name: name.into(), on: true, invert: false, components, adjust: Adjust::default().with(adjust) }
+        Mask { name: name.into(), preset: None, on: true, invert: false, components, adjust: Adjust::default().with(adjust) }
     }
 
     /// The backlog's three: a radial on a "face" (a stop brighter), a linear gradient over

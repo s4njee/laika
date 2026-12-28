@@ -334,6 +334,7 @@ mod tests {
         });
         photo.settings.masks = MaskSet::of(Masks {
             masks: vec![Mask {
+                preset: None,
                 name: "Cutout subject".into(),
                 on: true,
                 invert: false,

@@ -12,6 +12,7 @@
 
 mod frame;
 mod preview;
+mod preflight;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -670,7 +671,7 @@ impl ExportPanel {
             return;
         }
         self.app.update(cx, |app, cx| {
-            app.start_export(settings, cx);
+            app.review_export(settings, cx);
             window.focus(&app.focus, cx);
         }).ok();
     }
@@ -1147,16 +1148,37 @@ impl Laika {
                 if let Some(strip) = self.catalog_setting(&crate::settings::EXPORT_STRIP_LOCATION) {
                     settings.strip_location = strip;
                 }
-                self.start_export(settings, cx);
+                self.review_export(settings, cx);
             }
             None => self.export(cx),
         }
     }
 
-    /// Export the selected photos in the background with `settings`, remembering them for
-    /// Export with Previous.
+    fn review_export(&mut self, settings: ExportSettings, cx: &mut Context<Self>) {
+        if self.export_run.is_some() {
+            self.show_notice("An export is already running", cx);
+            return;
+        }
+        if !host::FILES {
+            self.close_export_dialog(cx);
+            return self.export_selection(settings, cx);
+        }
+        self.close_export_dialog(cx);
+        preflight::Review::begin(self, settings.offered(), self.selected_photos(), cx);
+    }
+
+    #[cfg(test)]
     pub fn start_export(&mut self, settings: ExportSettings, cx: &mut Context<Self>) {
         self.close_export_dialog(cx);
+        self.export_selection(settings, cx);
+    }
+
+    fn export_selection(&mut self, settings: ExportSettings, cx: &mut Context<Self>) {
+        let items = self.selected_photos().into_iter().map(|id| Item::from_app(self, id)).collect();
+        self.export_items(settings, items, cx);
+    }
+
+    fn export_items(&mut self, settings: ExportSettings, items: Vec<Item>, cx: &mut Context<Self>) {
         if self.export_run.is_some() {
             self.show_notice("An export is already running", cx);
             return;
@@ -1171,7 +1193,7 @@ impl Laika {
         if let Err(e) = presets.save(&path) {
             self.show_notice(format!("Couldn't remember the export settings: {e}"), cx);
         }
-        let items: Vec<Item> = self.selected_photos().into_iter().map(|id| Item::from_app(self, id)).collect();
+        if items.is_empty() { return; }
         let count = items.len();
         let progress = Arc::new(export::Progress::default());
         progress.total.store(count, std::sync::atomic::Ordering::Relaxed);
