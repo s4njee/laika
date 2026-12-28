@@ -13,3 +13,11 @@ Select photos or open a folder or collection in Library. Choose **File → Expor
 Move the whole exported folder to the other computer and open **Catalog.laika** inside it. When you finish editing, move the folder back and open your main catalog. Choose **File → Import from Catalog…** and select the returned **Catalog.laika** file.
 
 Review the new, changed, and unchanged photos before merging. For each changed photo choose **Replace Settings**, **Keep Both as a Virtual Copy**, or **Skip**. If you changed a photo in both catalogs, Laika defaults to **Skip**. A virtual copy shares the original and keeps its own settings and history.
+
+## Export a portable bundle
+
+In **File → Export as Catalog…**, choose the selection, folder, collection, or entire catalog. Turn on **Include portable XMP, CSV and checksums**. Turn on **Include rendered JPEGs in the portable bundle** to add developed stills. Videos stay in the catalog and can be included as originals.
+
+The folder contains **Catalog.laika**, a metadata CSV, and one XMP packet per photo or virtual copy. The manifest maps every entry to its original, XMP and optional JPEG. With **Include originals** selected, a master's XMP is placed beside its copied original. Separate XMP files let you choose which virtual copy to transfer.
+
+Use the manifest to match files when importing into another editor. From the bundle's folder, run `shasum -a 256 -c VERIFY.txt` to check the manifest. The manifest lists SHA-256 checksums and byte counts for the bundle files.

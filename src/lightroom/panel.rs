@@ -20,6 +20,7 @@ use std::{
 pub(crate) struct ImportDialog {
     pub(crate) dialog: Entity<Dialog>,
     cancel: Arc<AtomicBool>,
+    source: PathBuf,
     _closed: Subscription,
 }
 
@@ -42,6 +43,7 @@ enum Review {
 struct Panel {
     app: WeakEntity<Laika>,
     generation: u64,
+    source: PathBuf,
     review: Review,
     commit_error: Option<String>,
 }
@@ -51,7 +53,7 @@ fn count(n: usize, singular: &str, plural: &str) -> String {
 }
 
 impl Laika {
-    pub(crate) fn pick_lightroom_catalog(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pick_lightroom_catalog(&mut self, cloud: bool, cx: &mut Context<Self>) {
         if self.welcome_pending || self.lightroom_dialog.is_some() {
             return;
         }
@@ -64,10 +66,10 @@ impl Laika {
             return;
         }
         let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !cloud || cx.can_select_mixed_files_and_dirs(),
+            directories: cloud,
             multiple: false,
-            prompt: Some("Choose Lightroom Catalog".into()),
+            prompt: Some(if cloud { "Choose Lightroom Cloud Library" } else { "Choose Lightroom Catalog" }.into()),
         });
         let generation = self.generation;
         cx.spawn(async move |app, cx| {
@@ -85,7 +87,7 @@ impl Laika {
                                     return;
                                 }
                             }
-                            app.review_lightroom_import(path, cx);
+                            app.review_lightroom_import(path, None, cx);
                         }
                     }
                     Ok(Err(e)) => app.show_notice(format!("Couldn't open the file chooser. {e}"), cx),
@@ -97,12 +99,13 @@ impl Laika {
         .detach();
     }
 
-    fn review_lightroom_import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn review_lightroom_import(&mut self, path: PathBuf, originals: Option<PathBuf>, cx: &mut Context<Self>) {
         let generation = self.generation;
         let app = cx.entity().downgrade();
         let panel = cx.new(|_| Panel {
             app,
             generation,
+            source: path.clone(),
             review: Review::Reading,
             commit_error: None,
         });
@@ -121,10 +124,16 @@ impl Laika {
         self.lightroom_dialog = Some(ImportDialog {
             dialog,
             cancel: cancel.clone(),
+            source: path.clone(),
             _closed: closed,
         });
         let scan = cancel.clone();
-        let task = cx.background_spawn(async move { Migration::read(&path, &scan) });
+        let task = cx.background_spawn(async move {
+            match originals {
+                Some(folder) => super::cloud::read(&path, Some(&folder), &scan),
+                None => Migration::read(&path, &scan),
+            }
+        });
         cx.spawn(async move |app, cx| {
             let result = task.await;
             app.update(cx, |app, cx| {
@@ -203,6 +212,30 @@ impl Panel {
             .ok();
     }
 
+    fn locate_originals(&mut self, cx: &mut Context<Self>) {
+        let pick = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose Lightroom Originals Folder".into()),
+        });
+        let source = self.source.clone();
+        let generation = self.generation;
+        cx.spawn(async move |panel, cx| {
+            let Ok(Ok(Some(paths))) = pick.await else { return };
+            let Some(folder) = paths.into_iter().next() else { return };
+            panel.update(cx, |panel, cx| {
+                panel.app.update(cx, |app, cx| {
+                    if app.generation == generation
+                        && app.lightroom_dialog.as_ref().is_some_and(|dialog| dialog.source == source)
+                    {
+                        app.review_lightroom_import(source, Some(folder), cx);
+                    }
+                }).ok();
+            }).ok();
+        }).detach();
+    }
+
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Review::Ready { migration, counts, .. } = &mut self.review else {
             return;
@@ -269,6 +302,16 @@ impl Render for Panel {
                         "{} will be referenced at the recorded location.",
                         count(report.missing, "missing original", "missing originals")
                     )));
+                }
+                if report.unavailable_cloud > 0 {
+                    summary = summary.child(div().child(format!(
+                        "{} could not be matched to a local original.",
+                        count(report.unavailable_cloud, "entry", "entries"),
+                    ))).child(
+                        Button::new("Locate Originals…").id(ui::id("lightroom-locate-originals"))
+                            .variant(Variant::Outline)
+                            .on_click(cx.listener(|panel, _, _, cx| panel.locate_originals(cx))),
+                    );
                 }
                 if report.skipped > 0 {
                     summary = summary.child(div().child(format!(

@@ -1,6 +1,7 @@
 //! Export a portable subset and reconcile its photos with a destination catalog.
 
 mod panel;
+mod portable;
 
 pub(crate) use panel::TransferDialog;
 
@@ -68,10 +69,12 @@ fn catalog_name(folder: &Path) -> String {
         .unwrap_or_else(|| "Exported Catalog".into())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ExportOptions {
     originals: bool,
     previews: bool,
+    portable: bool,
+    rendered_jpegs: bool,
 }
 
 fn export(
@@ -246,6 +249,9 @@ fn export(
         &source_db,
     )?;
     db.finish_export()?;
+    if options.portable || options.rendered_jpegs {
+        portable::write(stage.path(), &catalog, &ids, &bundled, options.rendered_jpegs, source_previews)?;
+    }
     // Reserve the name ourselves. POSIX rename can replace an empty directory, so an
     // existing destination must be rejected before publishing the completed staging folder.
     fs::create_dir(&destination).map_err(|e| io(&destination, e))?;

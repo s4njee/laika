@@ -1,6 +1,8 @@
 //! Read a closed Lightroom Classic catalog and migrate its references into Laika.
 
+mod cloud;
 mod develop;
+mod msgpack;
 mod panel;
 pub(crate) use panel::ImportDialog;
 
@@ -41,6 +43,7 @@ struct Summary {
     smart: usize,
     other_collections: usize,
     unread_develop: usize,
+    unavailable_cloud: usize,
     omitted_develop: BTreeSet<String>,
 }
 
@@ -86,7 +89,7 @@ fn source_stamp(path: &Path) -> Result<(u64, u64, u64, i64, i64), String> {
     }
     let meta = fs::metadata(path).map_err(|e| format!("Couldn't open the Lightroom catalog. {e}"))?;
     if !meta.is_file() {
-        return Err("Choose a Lightroom Classic .lrcat file.".into());
+        return Err("Choose a Lightroom Classic .lrcat file or a Lightroom .lrlibrary package.".into());
     }
     Ok((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
 }
@@ -201,12 +204,15 @@ impl Original {
 
 impl Migration {
     fn read(path: &Path, canceled: &AtomicBool) -> Result<Self, String> {
+        if cloud::is_library(path) {
+            return cloud::read(path, None, canceled);
+        }
         if !path
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|s| s.eq_ignore_ascii_case("lrcat"))
         {
-            return Err("Choose a Lightroom Classic .lrcat file.".into());
+            return Err("Choose a Lightroom Classic .lrcat file or a Lightroom .lrlibrary package.".into());
         }
         let path = path
             .canonicalize()

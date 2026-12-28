@@ -172,6 +172,8 @@ pub mod layout {
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_family = "wasm"))]
 pub const SANS: &str = "IBM Plex Sans";
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_family = "wasm")))]
+pub const SANS: &str = "Segoe UI";
 #[cfg(any(target_os = "macos", target_os = "linux", target_family = "wasm"))]
 pub const MONO: &str = "IBM Plex Mono";
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_family = "wasm")))]

@@ -2,7 +2,7 @@
 
 **A local-first photo library and non-destructive editor.**
 
-[![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-7357b5?style=flat-square)](Cargo.toml)
+[![Version 0.3.0](https://img.shields.io/badge/version-0.3.0-7357b5?style=flat-square)](Cargo.toml)
 [![macOS, Linux, and Windows downloads](https://img.shields.io/badge/desktop-macOS%20%7C%20Linux%20%7C%20Windows-333b46?style=flat-square)](#download)
 [![Rust 1.92 or newer](https://img.shields.io/badge/Rust-1.92%2B-a83f24?style=flat-square&logo=rust)](Cargo.toml)
 [![Project status: in development](https://img.shields.io/badge/status-in_development-976b16?style=flat-square)](backlog-ship.md)
@@ -12,37 +12,35 @@ Laika brings culling, non-destructive editing, and export into one desktop works
 ## Download
 
 <!-- BEGIN GENERATED DOWNLOADS -->
-**[Download Laika 0.2.0](https://github.com/s4njee/laika/releases/tag/v0.2.0)**
+**[Download Laika 0.3.0](https://github.com/s4njee/laika/releases/tag/v0.3.0)**
 
 ### Which download?
 
 | Platform | Download | System requirements | Camera RAW | Other capabilities |
 | --- | --- | --- | --- | --- |
-| Mac with Apple Silicon | [`Laika-0.2.0-macos-arm64.zip`](https://github.com/s4njee/laika/releases/download/v0.2.0/Laika-0.2.0-macos-arm64.zip) | macOS 15 build baseline | Core Image. Check your camera in Apple’s lists for [macOS 15](https://support.apple.com/en-us/120534), [26](https://support.apple.com/en-us/122870) or [27](https://support.apple.com/en-us/127493). | JPEG, PNG, TIFF, HEIC, Apple Photos import, XMP read/write, Trash, Subject and People masks where Vision is available, display profiles, text watermarks, camera cards |
-| Mac with Intel | [`Laika-0.2.0-macos-x64.zip`](https://github.com/s4njee/laika/releases/download/v0.2.0/Laika-0.2.0-macos-x64.zip) | macOS 15 build baseline | Core Image. Check your camera in Apple’s lists for [macOS 15](https://support.apple.com/en-us/120534), [26](https://support.apple.com/en-us/122870) or [27](https://support.apple.com/en-us/127493). | JPEG, PNG, TIFF, HEIC, Apple Photos import, XMP read/write, Trash, Subject and People masks where Vision is available, display profiles, text watermarks, camera cards |
-| Linux x86-64 | [`Laika-0.2.0-linux-x64.tar.gz`](https://github.com/s4njee/laika/releases/download/v0.2.0/Laika-0.2.0-linux-x64.tar.gz) | Ubuntu 24.04-class desktop with Vulkan | Unavailable in this release | JPEG, PNG, TIFF |
-| Windows x86-64 | [`Laika-0.2.0-windows-x64.zip`](https://github.com/s4njee/laika/releases/download/v0.2.0/Laika-0.2.0-windows-x64.zip) | Direct3D 11. Built on Windows Server 2025 | Unavailable in this release | JPEG, PNG, TIFF |
+| Mac with Apple Silicon or Intel | [`Laika-0.3.0-macos-universal.dmg`](https://github.com/s4njee/laika/releases/download/v0.3.0/Laika-0.3.0-macos-universal.dmg) | macOS 15 build baseline | Core Image. Check your camera in Apple’s lists for [macOS 15](https://support.apple.com/en-us/120534), [26](https://support.apple.com/en-us/122870) or [27](https://support.apple.com/en-us/127493). | JPEG, PNG, TIFF, HEIC, Apple Photos import, XMP read/write, Trash, Subject and People masks where Vision is available, display profiles, text watermarks, camera cards |
+| Linux x86-64 | [`Laika-0.3.0-linux-x64.AppImage`](https://github.com/s4njee/laika/releases/download/v0.3.0/Laika-0.3.0-linux-x64.AppImage)<br>[`Laika-0.3.0-linux-x64.tar.gz`](https://github.com/s4njee/laika/releases/download/v0.3.0/Laika-0.3.0-linux-x64.tar.gz) | Ubuntu 24.04-class desktop with Vulkan. FUSE for AppImage | FlashRaw for formats such as NEF, CR2, CR3, ARW, RAF, ORF, RW2 and DNG. Check the [format and capture-mode list](https://github.com/ybouane/flashraw/blob/b589404090c992b051dc314d5cbe638a2c177187/docs/formats.md). | JPEG, PNG, TIFF, XMP read/write, Trash, text watermarks, camera cards |
+| Windows x86-64 | [`Laika-0.3.0-windows-x64.zip`](https://github.com/s4njee/laika/releases/download/v0.3.0/Laika-0.3.0-windows-x64.zip) | Direct3D 11. Built on Windows Server 2025 | FlashRaw for formats such as NEF, CR2, CR3, ARW, RAF, ORF, RW2 and DNG. Check the [format and capture-mode list](https://github.com/ybouane/flashraw/blob/b589404090c992b051dc314d5cbe638a2c177187/docs/formats.md). | JPEG, PNG, TIFF, text watermarks |
 
 Minimum macOS and Windows versions are unverified.
 
 Sky and Object masks are available on all three platforms.
 <!-- END GENERATED DOWNLOADS -->
 
-- **macOS.** Extract the ZIP and move `Laika.app` into Applications. If macOS blocks the
+- **macOS.** Open the DMG and drag `Laika.app` into Applications. If macOS blocks the
   unnotarized app, choose **Done**, open
   **System Settings → Privacy & Security**, scroll to **Security**, then click **Open Anyway**.
   Confirm **Open Anyway** and authenticate if prompted. On macOS 14 and earlier, Control-click
   Laika in Finder, choose **Open**, then click **Open** in the confirmation. Approve only the app
   you downloaded from the Laika release page. [Apple’s first-launch instructions and screenshot](https://support.apple.com/en-us/102445#openanyway)
-- **Linux.** Extract the tarball, then run `./laika` from the extracted `Laika` directory.
-  Keep the included `lensfun` directory beside the executable.
+- **Linux.** Mark the AppImage executable and open it. If you use the tarball, run `./laika`
+  from the extracted `Laika` directory with `lensfun` alongside it.
 - **Windows.** Extract the ZIP, then run `Laika.exe` from the extracted folder with `lensfun`
   alongside it. The executable is unsigned.
 
 ![Apple’s screenshot of the Open Anyway button in Privacy & Security](https://cdsassets.apple.com/live/7WUAS350/images/macos/sequoia/macos-sequoia-system-settings-privacy-and-security-open-app-anyway.png)
 
-The [release notes for builds from this branch](docs/release-notes.md) describe the universal
-macOS DMG and Linux AppImage. See [camera RAW support](docs/raw-support.md) for Linux and browser builds.
+See the [release notes](docs/release-notes.md) and [camera RAW support](docs/raw-support.md).
 Browse [all releases](https://github.com/s4njee/laika/releases).
 
 ## Screenshots
@@ -93,5 +91,6 @@ with Pillow and NumPy installed before bundling.
 
 - [User guide](docs/user-guide.md) — workflows, keyboard shortcuts, and Apple Photos access.
 - [Product site source](site/README.md) — run the local site preview and see how its captures were made.
-- [Shipping roadmap](backlog-ship.md) and [feature backlog](backlog.md) — release priorities and planned editing features.
+- [Photo editing backlog](backlogv4.md) — priorities and acceptance checks for the next editing features.
+- [Shipping roadmap](backlog-ship.md) and [original feature backlog](backlog.md) — release priorities and Lightroom Classic parity.
 - [Browser prototype](webasm/plan.md) — an experimental WebAssembly build, separate from the macOS app.

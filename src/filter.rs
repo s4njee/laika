@@ -334,6 +334,7 @@ pub struct LibraryFilter {
     pub edited: Option<bool>,
     /// Virtual copies or masters; `None` is either.
     pub copies: Option<bool>,
+    pub unresolved_masks: bool,
     pub columns: Vec<Column>,
     pub date_range: Option<crate::dates::DateRange>,
 }
@@ -353,6 +354,7 @@ impl Default for LibraryFilter {
             labels: [false; 6],
             edited: None,
             copies: None,
+            unresolved_masks: false,
             columns: Self::default_columns(),
             date_range: None,
         }
@@ -380,7 +382,7 @@ impl LibraryFilter {
 
     /// Whether the Attribute mode asks for anything.
     fn attribute_active(&self) -> bool {
-        self.attribute_on && (self.flags.contains(&true) || self.rating_active() || self.labels.contains(&true) || self.edited.is_some() || self.copies.is_some())
+        self.attribute_on && (self.flags.contains(&true) || self.rating_active() || self.labels.contains(&true) || self.edited.is_some() || self.copies.is_some() || self.unresolved_masks)
     }
 
     fn metadata_active(&self) -> bool {
@@ -471,6 +473,9 @@ impl LibraryFilter {
             }
         }
         if self.edited.is_some_and(|edited| edited != photo.is_edited()) {
+            return false;
+        }
+        if self.unresolved_masks && !crate::mask_finder::has_unresolved_masks(photo) {
             return false;
         }
         if self.copies.is_some_and(|copies| copies != photo.is_virtual_copy()) {
@@ -564,6 +569,7 @@ impl LibraryFilter {
             "labels": self.labels,
             "edited": self.edited,
             "copies": self.copies,
+            "unresolved_masks": self.unresolved_masks,
             "date_range": self.date_range.map(crate::dates::DateRange::to_json),
             "columns": self.columns.iter().map(|c| json!({ "kind": c.kind.id(), "selected": c.selected })).collect::<Vec<_>>(),
         })
@@ -591,6 +597,7 @@ impl LibraryFilter {
             stars: v.get("stars").and_then(Value::as_u64).unwrap_or(0).min(5) as u8,
             edited: v.get("edited").and_then(Value::as_bool),
             copies: v.get("copies").and_then(Value::as_bool),
+            unresolved_masks: flag("unresolved_masks"),
             date_range: crate::dates::DateRange::from_json(&v["date_range"]),
             ..Default::default()
         };

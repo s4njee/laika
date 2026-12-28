@@ -43,15 +43,16 @@ fn supported_cameras_open_in_the_desktop_pipeline() {
 #[test]
 #[ignore = "fetch the originals with scripts/fetch-raw-fixtures.py"]
 fn native_raw_regions_match_the_whole_frame() {
-    let file = fixtures().join("nikon-z6.nef");
+    // The uncompressed X-T3 fixture supports random access to individual sensor rows.
+    let file = fixtures().join("fujifilm-x-t3.raf");
     let full = raw::decode(&file, None).unwrap();
-    let mut matched = 0;
+    let decoder = raw::tile::Decoder::open(&file).unwrap();
+    assert_eq!(decoder.size(), Some((full.width, full.height)));
     for (x, y) in [(500, 2600), (2500, 2600), (4000, 2900), (2000, 1400), (250, 500)] {
-        let decoder = raw::tile::Decoder::open(&file).unwrap();
-        assert_eq!(decoder.size(), Some((full.width, full.height)));
         let started = std::time::Instant::now();
-        let Some(tile) = decoder.render(x, y, 160, 120) else { continue };
-        println!("Nikon Z 6 sensor window at {x},{y}: {:.2?}", started.elapsed());
+        let tile = decoder.render(x, y, 160, 120)
+            .unwrap_or_else(|| panic!("X-T3 sensor window at {x},{y} required a full-frame decode"));
+        println!("Fujifilm X-T3 sensor window at {x},{y}: {:.2?}", started.elapsed());
         let light = tile.linear.unwrap();
         let mut worst = 0.0f32;
         for (row, tile) in light.chunks_exact(160 * 3).enumerate() {
@@ -61,9 +62,7 @@ fn native_raw_regions_match_the_whole_frame() {
             }
         }
         assert!(worst < 0.004, "tile at {x},{y} differs by {worst}");
-        matched += 1;
     }
-    assert!(matched > 0, "no native-region results exercised");
 }
 
 #[cfg(target_os = "linux")]
@@ -71,6 +70,8 @@ fn native_raw_regions_match_the_whole_frame() {
 #[ignore = "fetch the originals with scripts/fetch-raw-fixtures.py"]
 fn raw_bytes_keep_white_balance_and_camera_reference() {
     let file = fixtures().join("nikon-z6.nef");
+    // The lossless-compressed Z 6 fixture is decoded sequentially.
+    assert_eq!(raw::tile::Decoder::open(&file).unwrap().size(), None);
     let bytes = std::fs::read(&file).unwrap();
     let (preview, size) = super::decode::decode_named("nikon-z6.nef", &bytes, Some(800)).unwrap();
     assert_eq!(size, raw::dimensions(&file).unwrap());

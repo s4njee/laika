@@ -900,6 +900,31 @@ mod io {
         Ok(doc)
     }
 
+    /// Write a portable packet without changing the original or its sidecar.
+    pub(crate) fn portable_packet(photo: &Photo) -> (Vec<u8>, Option<String>) {
+        let (current, warning) = match photo.origin.path().filter(|path| path.is_file()) {
+            Some(path) => match read_packet(path) {
+                Ok(packet) => (packet, None),
+                Err(error) => (Xmp::new(), Some(error)),
+            },
+            None => (Xmp::new(), None),
+        };
+        let mut output = current.clone();
+        apply_with(&current, &mut output, &Managed::of(photo), photo.as_shot, WritePolicy::default());
+        if let Some(date) = photo.capture_time {
+            output.set(CAPTURE_DATE, &date.xmp_date());
+        }
+        let location = photo.location_edit.or_else(|| photo.gps().map(|gps| Location {
+            gps: Some(gps),
+            source: crate::geo::Provenance::File,
+        }));
+        if let Some(location) = location {
+            for field in GPS_FIELDS { output.clear_value(field); }
+            for (field, value) in gps_properties(location) { output.set(field, &value); }
+        }
+        (output.serialize(), warning)
+    }
+
     fn read_document(path: &Path, placement: Placement) -> Result<(Xmp, bool), String> {
         let sidecar = sidecar_path(path);
         if let Some(doc) = read_sidecar(&sidecar)?
@@ -1321,7 +1346,7 @@ mod tests {
         // What a catalog made before masks stored for a photo as imported.
         assert_eq!(plain.digest(), "e09f7b429955c7aba1d3c027");
         let component = Component { shape: Shape::Linear { from: [0.5, 0.1], to: [0.5, 0.5] }, blend: Blend::Add, invert: false };
-        let masks = MaskSet::of(Masks { masks: vec![Mask { name: "Sky".into(), on: true, invert: false, components: vec![component], adjust: Default::default() }] });
+        let masks = MaskSet::of(Masks { masks: vec![Mask { name: "Sky".into(), preset: None, on: true, invert: false, components: vec![component], adjust: Default::default() }] });
         let mut masked = plain.clone();
         masked.settings.masks = masks;
         assert_eq!(masked.digest(), plain.digest());
@@ -1699,8 +1724,11 @@ mod tests {
         let samples = PathBuf::from(std::env::var("RAW_SAMPLES").expect("set RAW_SAMPLES"));
         let dir = temp_dir("dng");
         let path = dir.join("pentax.dng");
-        let fixture = samples.join("pentax-k1m2.dng");
-        let fixture = if fixture.is_file() { fixture } else { samples.join("pentax.dng") };
+        let fixture = ["pentax-k-1-ii.dng", "pentax-k1m2.dng", "pentax.dng"]
+            .map(|name| samples.join(name))
+            .into_iter()
+            .find(|path| path.is_file())
+            .expect("Pentax DNG fixture missing from RAW_SAMPLES");
         std::fs::copy(fixture, &path).unwrap();
         let exif = crate::ingest::probe(&path).unwrap().exif;
         let as_shot = crate::imaging::raw::as_shot(&path);

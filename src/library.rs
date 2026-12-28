@@ -266,6 +266,9 @@ impl Laika {
             "grid-rows",
             row_count,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let start = (range.start * columns).min(visible.len());
+                let end = (range.end * columns).min(visible.len());
+                this.request_visible_thumbs(&visible[start..end], cx);
                 range
                     .map(|row| {
                         let start = row * columns;
@@ -472,7 +475,7 @@ impl Laika {
         // The active photo gets the bright frame; the rest of a multi-selection a quieter one.
         let active = id == self.selected;
         let selected = self.is_selected(id);
-        let image = self.thumb(id, cx);
+        let image = self.thumb_image(id);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let scrub = self.grid_scrub_image(id);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -926,6 +929,9 @@ impl Laika {
                     "Changed in another app".into()
                 },
                 vec![
+                    button("Review differences", "xmp-review", true)
+                        .on_click(cx.listener(|this, _, _, cx| this.review_xmp_differences(cx)))
+                        .into_any_element(),
                     read.into_any_element(),
                     button("Overwrite file", "xmp-overwrite", false)
                         .on_click(cx.listener(|this, _, _, cx| this.save_selected_metadata(cx)))

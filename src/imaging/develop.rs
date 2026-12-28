@@ -1262,7 +1262,7 @@ pub(crate) fn uses_coarse(settings: &Settings) -> bool {
 
 /// Whether a mask that is switched on changes any of these.
 fn local_uses(settings: &Settings, which: &[Local]) -> bool {
-    !settings.masks.is_none() && settings.masks.get().masks.iter().any(|mask| mask.on && which.iter().any(|&local| mask.adjust.get(local) != 0.0))
+    !settings.masks.is_none() && settings.masks.get().masks.iter().any(|mask| mask.on && mask.adjust.amount() > 0 && which.iter().any(|&local| mask.adjust.get(local) != 0.0))
 }
 
 /// What a mask adds, at full weight, to the sliders the pipeline keeps as shares (1 for a
@@ -1353,7 +1353,7 @@ const EDGE: f32 = 0.08;
 pub(crate) struct LocalStage {
     field: Field,
     masks: Vec<LocalMask>,
-    point_colours: Vec<(usize, std::sync::Arc<[super::point_colour::Swatch]>)>,
+    point_colours: Vec<(usize, f32, std::sync::Arc<[super::point_colour::Swatch]>)>,
     /// The mask to tint the photo with, the colour (display values) and how strongly.
     overlay: Option<(usize, [f32; 3], f32)>,
 }
@@ -1376,9 +1376,9 @@ impl LocalStage {
             .masks
             .iter()
             .enumerate()
-            .filter(|(_, mask)| mask.on && !mask.adjust.sliders_are_zero())
+            .filter(|(_, mask)| mask.on && mask.adjust.amount() > 0 && !mask.adjust.sliders_are_zero())
             .map(|(index, mask)| {
-                let d = |local: Local| mask.adjust.get(local);
+                let d = |local: Local| mask.adjust.get(local) * mask.adjust.strength();
                 let s = |local: Local| d(local) / 100.0;
                 let light = (d(Local::Exposure) != 0.0 || d(Local::Temp) != 0.0 || d(Local::Tint) != 0.0).then(|| {
                     let ev = 2f32.powf(d(Local::Exposure));
@@ -1407,8 +1407,8 @@ impl LocalStage {
         let point_colours = if settings.bw || show == Show::PointColourInput {
             Vec::new()
         } else {
-            set.masks.iter().enumerate().filter(|(_, mask)| mask.on)
-                .filter_map(|(index, mask)| Some((index, mask.adjust.point_colours.active()?)))
+            set.masks.iter().enumerate().filter(|(_, mask)| mask.on && mask.adjust.amount() > 0)
+                .filter_map(|(index, mask)| Some((index, mask.adjust.strength(), mask.adjust.point_colours.active()?)))
                 .collect()
         };
         if masks.is_empty() && overlay.is_none() && point_colours.is_empty() {
@@ -1697,8 +1697,8 @@ fn develop_pixels<const LOCAL: bool, const WIDE: bool>(core: Core, settings: &Se
                 }
                 if LOCAL && let Some(local) = local && !local.point_colours.is_empty() {
                     let (fx, fy) = here(x);
-                    for (index, swatches) in &local.point_colours {
-                        let weight = local.field.weight(*index, fx, fy);
+                    for (index, strength, swatches) in &local.point_colours {
+                        let weight = local.field.weight(*index, fx, fy) * strength;
                         if weight > 0.0 {
                             v = super::point_colour::apply(v, swatches, weight);
                         }
@@ -2312,6 +2312,28 @@ pub(crate) mod tests {
             }
         }
         Prepared::new(Arc::new(SourceImage { width: w, height: h, rgb, linear: None, as_shot: None, scale: 1.0, shot: None, reference: None }))
+    }
+
+    #[test]
+    fn photo_backlog_mask_amount_preserves_coverage_and_round_trips() {
+        let source = crate::imaging::scene::sample(0).render(96, 64);
+        let prepared = Prepared::new(std::sync::Arc::new(source));
+        let mut masks = crate::imaging::masks::tests::three();
+        let original = with_masks(masks.clone());
+        let render = |settings| develop(&prepared, &settings, DEFAULT_WHITE).bgra;
+        let baseline = render(original);
+        let mut off = masks.clone();
+        off.masks[0].on = false;
+        masks.masks[0].adjust.set_amount(0.0);
+        assert_eq!(render(with_masks(masks.clone())), render(with_masks(off)));
+        masks.masks[0].adjust.set_amount(200.0);
+        let stronger = with_masks(masks.clone());
+        assert_ne!(render(stronger), baseline);
+        let saved = Masks::from_json(&masks.to_json());
+        assert_eq!(saved, masks.canonical());
+        let mut restored = saved;
+        restored.masks[0].adjust.set_amount(100.0);
+        assert_eq!(with_masks(restored), original);
     }
 
     fn with_masks(masks: Masks) -> Settings {

@@ -17,3 +17,7 @@ node_modules/
 *.sqlite-wal
 *.sqlite-shm
 *.laika-lock
+
+# SQLite runtime files for checked-in catalog fixtures
+/tests/fixtures/catalogs/*.laika-shm
+/tests/fixtures/catalogs/*.laika-wal

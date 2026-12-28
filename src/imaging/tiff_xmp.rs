@@ -315,10 +315,25 @@ pub(crate) fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     read_tag_from(&mut std::io::Cursor::new(bytes), 34675).ok().flatten()
 }
 
+/// Return the XML document without the optional XMP processing instructions.
+pub(super) fn packet_body(mut bytes: &[u8]) -> &[u8] {
+    const XPACKET_START: &[u8] = b"<?xpacket begin=";
+    const XPACKET_END: &[u8] = b"<?xpacket end=";
+    bytes = bytes.trim_ascii();
+    bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
+    while bytes.starts_with(XPACKET_START) && bytes.ends_with(b"?>") {
+        let Some(start) = bytes.windows(2).position(|pair| pair == b"?>") else { break };
+        let Some(end) = bytes.windows(XPACKET_END.len()).rposition(|window| window == XPACKET_END) else { break };
+        let Some(body) = bytes.get(start + 2..end) else { break };
+        bytes = body.trim_ascii();
+    }
+    bytes
+}
+
 /// Wrap serialized XMP in a packet with `padding` bytes of whitespace for in-place updates.
 fn wrap(xmp: &[u8], padding: usize) -> Vec<u8> {
     let mut out = b"<?xpacket begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n".to_vec();
-    out.extend_from_slice(xmp.trim_ascii_end());
+    out.extend_from_slice(packet_body(xmp));
     out.push(b'\n');
     for i in 0..padding {
         out.push(if i % 100 == 99 { b'\n' } else { b' ' });
@@ -327,8 +342,8 @@ fn wrap(xmp: &[u8], padding: usize) -> Vec<u8> {
     out
 }
 
-/// Replace the XMP packet of the TIFF-based file at `path` with `xmp` (serialized XMP, no packet
-/// wrapper). The change is made on a copy that's synced and renamed over the original.
+/// Replace the XMP packet of the TIFF-based file at `path` with serialized XMP.
+/// The change is made on a copy that's synced and renamed over the original.
 pub fn write(path: &Path, xmp: &[u8]) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
@@ -532,9 +547,12 @@ mod tests {
             assert!(first.contains("first") && first.ends_with("<?xpacket end=\"w\"?>"));
             let size = std::fs::metadata(&path).unwrap().len();
             // A packet that fits is rewritten in place: same size, same length.
-            write(&path, b"<x:xmpmeta>second, a little longer</x:xmpmeta>").unwrap();
+            let replacement = b"<x:xmpmeta>second, a little longer</x:xmpmeta>";
+            write(&path, &wrap(replacement, 64)).unwrap();
             let second = String::from_utf8(read(&path).unwrap().unwrap()).unwrap();
             assert!(second.contains("second") && !second.contains("first"));
+            assert_eq!(second.matches("<?xpacket begin=").count(), 1);
+            assert_eq!(packet_body(second.as_bytes()), replacement);
             assert_eq!((second.len(), std::fs::metadata(&path).unwrap().len()), (first.len(), size));
             // One that doesn't is appended with a new IFD0.
             let big = format!("<x:xmpmeta>{}</x:xmpmeta>", "x".repeat(5000));

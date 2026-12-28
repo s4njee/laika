@@ -139,6 +139,7 @@ impl Laika {
             || self.edit_in.dialog.is_some()
             || self.preset_dialog.is_some()
             || self.lightroom_dialog.is_some()
+            || self.xmp_review_dialog.is_some()
             || self.help_dialog.is_some() || self.actions.editor.is_some()
             || self.command_tools.sheet_open();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -182,7 +183,7 @@ impl Laika {
                 };
             }
             match command {
-                OpenFiles | OpenCatalogs | ImportLightroomCatalog | OpenPreferences | UserGuide
+                OpenFiles | OpenCatalogs | ImportLightroomCatalog | ImportLightroomLibrary | OpenPreferences | UserGuide
                 | CheckForUpdates | UpdateSettings | SaveDiagnostics | ToggleFullScreen
                 | MinimizeWindow | ZoomWindow | FocusMenus | OpenCommandPalette | ShowShortcutSheet | Quit => true,
                 Import | ImportApplePhotos => !sample,
@@ -192,7 +193,7 @@ impl Laika {
                 OpenTether => false,
                 ImportCatalogPackage => self.db.is_some() && !sample && !self.importing,
                 ExportCatalogPackage => self.db.is_some() && !sample && !self.importing
-                    && (has_photo || matches!(self.source, crate::catalog::Source::Collection(_) | crate::catalog::Source::Folder(_))),
+                    && !self.catalog.photos().is_empty(),
                 SyncApplePhotos => self.catalog.follows.is_some() && !self.photos_sync.reading,
                 BackUpCatalog => self.db.is_some() && !sample,
                 RestoreFromBackup => !sample,
@@ -244,6 +245,7 @@ impl Laika {
                 ShowInFiles => file && !self.is_missing(self.selected),
                 LocateOriginal => file && self.is_missing(self.selected),
                 SaveMetadata | ReadMetadata => file || several,
+                ReviewXmp => file,
                 EditCaptureTime => has_photo,
                 DeleteRejected => self.has_rejected_in_source(),
                 CycleCropGuides => develops && (self.crop_tool.is_some() || self.masking.on),
@@ -297,7 +299,7 @@ impl Laika {
                 Find | SelectAll | ExtendPrevious | ExtendNext | CreateVirtualCopy | TogglePick
                 | Unpick | Reject | Rate0 | Rate1 | Rate2 | Rate3 | Rate4 | Rate5 | LabelRed
                 | LabelYellow | LabelGreen | LabelBlue | LabelPurple | AutoTone | AutoWhiteBalance
-                | ResetSettings | CopySettings | ToggleAutoSync | ToggleQuickCollection
+                | ResetSettings | CopySettings | ToggleAutoSync | ToggleQuickCollection | UpdateMasks | RetryFailedMasks
                 | PreviousPhoto | NextPhoto | PhotoAbove | PhotoBelow | FullScreenPreview
                 | LargerPhotos | SmallerPhotos => has_photo,
             }

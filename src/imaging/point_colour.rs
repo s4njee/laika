@@ -374,6 +374,7 @@ pub(crate) mod tests {
         assert_eq!(pixel(&shifted, 48), pixel(&before, 48), "skin stays unchanged");
         assert_eq!(pixel(&shifted, 80), pixel(&shifted, 16), "the same red changes everywhere");
         let mut mask = Mask {
+            preset: None,
             name: "Left jacket".into(),
             on: true,
             invert: false,

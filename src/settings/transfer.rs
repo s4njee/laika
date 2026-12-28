@@ -1199,6 +1199,7 @@ mod tests {
             lens: None,
             profile: None,
             vignette_style: None,
+            adaptive_masks: Vec::new(),
         });
         develop.favourites.insert("user-1".into());
         let recipe = ExportSettings {
@@ -1284,6 +1285,7 @@ mod tests {
             lens: None,
             profile: None,
             vignette_style: None,
+            adaptive_masks: Vec::new(),
         });
         let local_keywords = BTreeMap::from([("Locals".into(), vec!["Home".into()])]);
         let mut local_export = ExportSettings::default();

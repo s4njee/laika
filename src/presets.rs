@@ -23,6 +23,8 @@ use crate::imaging::effects::VignetteStyle;
 use crate::imaging::lens::LensSettings;
 use crate::metadata::{CRS_CONSTRAIN, CRS_DEFRINGE_HUES, CRS_PROFILE, CRS_REMOVE_CA, CRS_VIGNETTE_STYLE, crs_params};
 use crate::sync_settings::Group;
+use crate::imaging::detect::Detect;
+use crate::imaging::masks::{Mask, MaskSet, Masks, Shape};
 
 /// The setting groups a preset can capture (everything but the crop).
 pub const PRESET_GROUPS: [Group; 15] = [
@@ -80,9 +82,47 @@ pub struct DevelopPreset {
     pub profile: Option<&'static str>,
     /// How the vignette darkens, if it sets the vignette.
     pub vignette_style: Option<VignetteStyle>,
+    pub(crate) adaptive_masks: Vec<Mask>,
 }
 
 impl DevelopPreset {
+    /// Capture only portable detections. The destination always supplies its own map.
+    pub(crate) fn adaptive_template(mask: &Mask) -> Option<Mask> {
+        let [component] = mask.components.as_slice() else { return None };
+        if mask.invert || component.invert || component.blend != crate::imaging::masks::Blend::Add {
+            return None;
+        }
+        let Shape::Detected { what: Detect::Subject | Detect::Background | Detect::Sky, .. } = component.shape else {
+            return None;
+        };
+        let mut template = mask.clone();
+        template.preset = None;
+        if let Shape::Detected { map, of, .. } = &mut template.components[0].shape {
+            *map = None;
+            of.clear();
+        }
+        Some(template)
+    }
+
+    pub(crate) fn has_adaptive_application(&self, settings: &Settings) -> bool {
+        !self.adaptive_masks.is_empty() && !settings.masks.is_none()
+            && settings.masks.get().masks.iter().any(|mask| mask.preset.as_deref() == Some(self.id.as_str()))
+    }
+
+    fn apply_adaptive(&self, out: &mut Settings, amount: f32) {
+        if self.adaptive_masks.is_empty() || amount == 0.0 { return; }
+        let mut masks = (*out.masks.get()).clone();
+        let index = masks.masks.iter().position(|mask| mask.preset.as_deref() == Some(self.id.as_str()))
+            .unwrap_or(masks.masks.len());
+        masks.masks.retain(|mask| mask.preset.as_deref() != Some(self.id.as_str()));
+        masks.masks.splice(index..index, self.adaptive_masks.iter().cloned().map(|mut mask| {
+            mask.preset = Some(self.id.clone());
+            mask.adjust.set_amount(f32::from(mask.adjust.amount()) * amount);
+            mask
+        }));
+        out.masks = MaskSet::of(masks);
+    }
+
     /// A preset of `groups` from a photo's settings.
     pub fn capture(
         name: impl Into<String>,
@@ -104,6 +144,7 @@ impl DevelopPreset {
             lens: None,
             profile: None,
             vignette_style: None,
+            adaptive_masks: Vec::new(),
         };
         for group in groups {
             match group {
@@ -181,7 +222,7 @@ impl DevelopPreset {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.white_balance.is_none() && self.values.is_empty() && self.bw.is_none() && self.point_colours.is_none() && self.curve.is_none() && self.lens.is_none() && self.profile.is_none()
+        self.white_balance.is_none() && self.values.is_empty() && self.bw.is_none() && self.point_colours.is_none() && self.curve.is_none() && self.lens.is_none() && self.profile.is_none() && self.adaptive_masks.is_empty()
     }
 
     /// `base` with the preset applied, for a photo whose As-shot white is `as_shot`.
@@ -223,6 +264,7 @@ impl DevelopPreset {
             out.set(Param::Temp, temp);
             out.set(Param::Tint, tint);
         }
+        self.apply_adaptive(&mut out, 1.0);
         out
     }
 
@@ -260,13 +302,14 @@ impl DevelopPreset {
             out.lens = full.lens;
             out.profile = full.profile;
             out.effects.style = full.effects.style;
+            self.apply_adaptive(&mut out, amount);
         }
         out
     }
 
     /// Whether `settings` already are what applying it gives.
     pub fn is_applied(&self, settings: &Settings, as_shot: Option<(f32, f32)>) -> bool {
-        !self.is_empty() && close(&self.apply(settings, as_shot), settings)
+        !self.is_empty() && (self.adaptive_masks.is_empty() || self.has_adaptive_application(settings)) && close(&self.apply(settings, as_shot), settings)
     }
 
     pub(crate) fn to_json(&self) -> Value {
@@ -295,6 +338,9 @@ impl DevelopPreset {
         });
         if let Some(points) = self.point_colours {
             record["point_colours"] = points.to_json();
+        }
+        if !self.adaptive_masks.is_empty() {
+            record["adaptive_masks"] = Masks { masks: self.adaptive_masks.clone() }.to_json();
         }
         record
     }
@@ -333,6 +379,7 @@ impl DevelopPreset {
             lens: v.get("lens").filter(|l| l.is_object()).map(crate::db::lens_from_json),
             profile: v.get("profile").and_then(Value::as_str).map(crate::imaging::profile::known),
             vignette_style: v.get("vignette_style").and_then(Value::as_str).and_then(VignetteStyle::from_id),
+            adaptive_masks: Masks::from_json(&v["adaptive_masks"]).masks.iter().filter_map(Self::adaptive_template).collect(),
         })
     }
 }
@@ -400,6 +447,7 @@ pub fn builtin_presets() -> Vec<DevelopPreset> {
                 lens: None,
                 profile: None,
                 vignette_style: Some(full.effects.style),
+                adaptive_masks: Vec::new(),
             }
         })
         .collect()
@@ -943,6 +991,10 @@ fn is_set(name: &str, field: &Field) -> bool {
 }
 
 /// Read a Lightroom (Camera Raw) `.xmp` preset. `fallback_name` names it if the file doesn't.
+mod legacy;
+
+pub(crate) use legacy::{LegacyPreset, read as from_legacy_lightroom};
+
 pub fn from_lightroom(xml: &str, fallback_name: &str) -> Result<Imported, String> {
     let fields = crs_fields(xml).filter(|f| !f.is_empty()).ok_or("it isn't a Lightroom preset")?;
     let imported = from_lightroom_fields(&fields, fallback_name)?;
@@ -1078,6 +1130,7 @@ pub(crate) fn from_lightroom_fields(fields: &[(String, Field)], fallback_name: &
         // Camera Raw's profiles are Adobe's own; a preset that names one says so in `ignored`.
         profile: None,
         vignette_style,
+        adaptive_masks: Vec::new(),
     };
     Ok(Imported { preset, ignored })
 }
@@ -1232,6 +1285,34 @@ mod tests {
         s.bw = true;
         s.crop = crate::imaging::Crop { left: 0.1, top: 0.1, right: 0.9, bottom: 0.8, angle: 2.0 };
         s
+    }
+
+    #[test]
+    fn photo_backlog_adaptive_preset_round_trip_and_reapply() {
+        use crate::imaging::masks::{Blend, Component, Local, tests::{linear, mask}};
+        let mut sky = mask("Blue sky", vec![Component {
+            shape: Shape::Detected { what: Detect::Sky, map: Some(crate::imaging::masks::put_map(
+                crate::mask_finder::flat_map(8, 6, 200)
+            )), of: "source-photo".into() },
+            blend: Blend::Add, invert: false,
+        }], &[(Local::Exposure, -0.5)]);
+        sky.adjust.set_amount(60.0);
+        let mut preset = DevelopPreset::capture("Sky", USER_FOLDER, &Settings::default(), None, &[]);
+        preset.id = "sky-test".into();
+        preset.adaptive_masks = vec![DevelopPreset::adaptive_template(&sky).unwrap()];
+        let preset = DevelopPreset::from_json(&preset.to_json()).unwrap();
+        assert!(!preset.is_empty());
+        let manual = mask("Existing gradient", vec![linear([0.0, 0.0], [1.0, 1.0])], &[(Local::Exposure, 1.0)]);
+        let mut base = Settings::default();
+        base.masks = MaskSet::of(Masks { masks: vec![manual.clone()] });
+        let applied = preset.apply(&base, None);
+        let masks = applied.masks.get();
+        assert_eq!(masks.masks[0], manual);
+        assert_eq!(masks.masks[1].adjust.amount(), 60);
+        assert!(matches!(&masks.masks[1].components[0].shape,
+            Shape::Detected { what: Detect::Sky, map: None, of } if of.is_empty()));
+        assert_eq!(preset.apply(&applied, None), applied);
+        assert_eq!(preset.apply_amount(&base, None, 0.5).masks.get().masks[1].adjust.amount(), 30);
     }
 
     #[test]

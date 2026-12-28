@@ -14,6 +14,8 @@ Capture-time corrections normally go into sidecars. Enable **Embed capture-time 
 
 Choose **Ask** to review changes from other apps. **Read Automatically** applies file-only changes to tracked fields and flags conflicts for review. **Photo → Read Metadata from Files** explicitly reloads the file’s metadata and Develop settings.
 
+When the same photo has changes in both apps, choose **Review differences** in the Metadata panel or **Photo → Review XMP Differences…**. Choose the Laika or file value for each difference. **Apply Choices** saves the combined result to the catalog, then writes the enabled fields to the file or sidecar. If either version changes during review, reopen it to see the latest values.
+
 Choose how portable keyword lists display paths and whether to include parents or synonyms. Lightroom’s hierarchy field keeps its standard path format. Default creator and copyright fill gaps on import. Incoming metadata and explicit import presets keep precedence.
 
 Use **Suggested place names** to review suggestions or accept them automatically. **Export location default** can strip location everywhere or keep it outside private places. Private places stay protected regardless of the export preset. An Original export that needs location removal produces a JPEG copy.

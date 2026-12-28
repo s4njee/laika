@@ -342,6 +342,8 @@ impl Command {
             | Self::ImportCatalogPackage
             | Self::ExportCatalogPackage
             | Self::ImportLightroomCatalog
+            | Self::ImportLightroomLibrary
+            | Self::ReviewXmp
             | Self::CheckForUpdates
             | Self::RestoreFromBackup
             | Self::UpdateSettings
